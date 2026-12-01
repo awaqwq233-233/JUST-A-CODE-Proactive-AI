@@ -667,7 +667,7 @@ Python 3.11，macOS Apple Silicon为当前验证平台。Gateway安装默认准�
 .cache/m0/venv/bin/python verify_memory.py --model
 ```
 
-GUI现有启动命令保持不变，“长期记忆”窗口提供查看来源、更正、删除、清空、自动记忆开关、本次暂停和索引重建。真实语音需要原有转写开启；关闭转写不能自动记住麦克风内容。CLI `--no-memory`只关闭该次CLI；文件回放默认不写实际记忆，显式`--memory-dir`才接隔离存储。
+GUI现有启动命令保持不变，“长期记忆”窗口提供查看来源、更正、删除、清空、自动记忆开关、本次暂停和索引重建。真实语音需要原有转写开启；关闭转写不能自动记住麦克风内容。2026-12-01 的视觉问答需要更新既有引擎，请先停止后端，再从项目根目录执行 `.cache/m0/venv/bin/python new_computer_download/update_native_backend.py --build`。新装使用已登记的完整组合补丁。启动后，旧二进制缺少视觉扩展时 GUI 会显示升级提示。新建 GUI 天气任务原话明确要求桌面时，程序将已核验 Word 增建到系统桌面。目录不可用或目标冲突时请在任务中心选择“另存 Word”。隔离验证不写实际桌面。文件回放的默认任务库按运行隔离在 `.cache/agent/replays/`。CLI `--no-memory`只关闭该次CLI；文件回放默认不写实际记忆，显式`--memory-dir`才接隔离存储。
 
 默认真源`~/.jac/memory/memory-v2/state.json`，Windows默认`%APPDATA%/jac/memory/memory-v2/state.json`。`JAC_MEMORY_DIR`指定父目录。不要将实际记忆放到公开目录；项目内`data/memory/`、`memory-private/`、`memory-data/`、`.jac/`和所有`memory-v2/`均已忽略。模型在`.cache/memory/models/`，独立依赖在`.cache/memory/venv/`。`MEMORY.md`与`daily/*.md`只是视图，应通过GUI更正事实。
 

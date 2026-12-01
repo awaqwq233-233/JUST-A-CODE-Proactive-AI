@@ -104,6 +104,9 @@ class TaskSpeechQueue:
     def _notify(self, state, job, code=None):
         """状态仅携带标识和原因，统计不保存摘要或工具正文。"""
         detail = {"id": job.identifier}
+        if job.purpose == "visual":
+            self.counters["visual_" + state] += 1
+            return
         if job.purpose == "clarification":
             detail["purpose"] = job.purpose
         if code:
@@ -129,6 +132,17 @@ class TaskSpeechQueue:
             self.guards.append(job.cancellation)
             self._notify("queued", job)
 
+    def offer_visual(self, identifier, caption, guard):
+        """只排入已显示、已绑定当前视觉话轮的短句，新句说话即撤销排队音频。"""
+        with self.pipeline.lock:
+            if (self.pending or self.active or guard is not self.pipeline.response_guard
+                    or guard.is_set() or not self.pipeline.current(self.pipeline.generation)):
+                return False
+            self.pending = SpeechJob(identifier, self.pipeline.generation, caption, self.clock() + 12,
+                                     purpose="visual", cancellation=guard)
+            self.guards.append(guard)
+            return True
+
     def cancel(self):
         """会话失效立即取消待发和已入播放队列的任务音频。"""
         with self.pipeline.lock:
@@ -146,7 +160,7 @@ class TaskSpeechQueue:
             now = self.clock()
             for name in ("pending", "active"):
                 job = getattr(self, name)
-                if job and (not self.pipeline.current(job.generation) or now >= job.deadline or not self._memory_current(job)):
+                if job and (job.cancellation.is_set() or not self.pipeline.current(job.generation) or now >= job.deadline or not self._memory_current(job)):
                     job.cancellation.set()
                     setattr(self, name, None)
                     self._notify("skipped", job, "speech_timeout")

@@ -172,6 +172,11 @@ def is_system_request(text):
 def route_task(text):
     """保留原精确单步路由，其他明确任务进入独立 Agent 权限域。"""
     from src.brain.agent.routing import assistant_instruction
+    from src.brain.agent.weather_document import document_query
+    if document_query(text):
+        return ('assistant', text)
+    if perception_request(text):
+        return None
     return route_instruction(text) or assistant_instruction(text)
 
 
@@ -214,6 +219,18 @@ def conversation_retry_key(text):
     return key if re.fullmatch(r"(?:请|请你)?(?:再)?(?:说|讲|描述)?(?:详细|具体)(?:一)?点(?:儿)?|(?:请|请你)?继续(?:说|讲)", key) else None
 
 
+def perception_request(text):
+    """只提前放行明确的当前画面问句，不从自由文字中截取可能附带工具的命令。"""
+    return bool(conversation_retry_key(text) or re.fullmatch(
+        r"(?:请你|请|帮我)?(?:实时|时时|持续)?(?:汇报|描述|告诉我)(?:一下)?(?:他|她|它|这个人|画面中的人)(?:现在)?(?:在干什么|在做什么)",
+        normalize_transcript(text)))
+
+
+def playback_stop(text):
+    """完整匹配面向播放的停止词，保留转写原文，不把同音词解释成工具授权。"""
+    return bool(text and re.fullmatch(r"停{1,4}|停一下|先停一下|停止播报|别说了", normalize_transcript(text)))
+
+
 class TaskPipeline:
     """三个后台线程分别负责 VAD、Whisper 和 Qwen；不占用 Qt/WS 回调。"""
 
@@ -233,13 +250,17 @@ class TaskPipeline:
         self.counters = Counter()
         self.segmenter = None
         self.on_result_speech = self.on_invalidate = None
+        self.on_playback_stop = None
         self.response_sequence, self.response_policy = 0, "allow"
+        self.confirmed_ordinary_sequence = None
         self.response_guard = threading.Event()
+        self.visual_intent = None
         self._last_recognition_notice = float("-inf")
         self.website_pending = None
         self.task_inputs = {}
         self.assistant_submitter = None
         self.task_manager = None
+        self.task_store_root = None
         self.memory = None
         self.memory_refs = {}
         self.memory_invalidated = False
@@ -257,7 +278,7 @@ class TaskPipeline:
             from src.brain.agent.assistant import AssistantTaskRunner
             from src.brain.agent.production import HarnessBrain
             from src.brain.agent.task_store import TaskStore
-            store = TaskStore()
+            store = TaskStore(self.task_store_root)
             self.task_manager = TaskManager(store, DurableTaskRunner(store, AssistantTaskRunner(HarnessBrain(self.brain_url)),
                                             memory_provider=(lambda: self.memory) if self.memory else None),
                                             self.managed_event)
@@ -292,6 +313,7 @@ class TaskPipeline:
         """分配新代次；重新连接不能继承待执行指令或半句话。"""
         with self.lock:
             self.memory_invalidated = False
+            self.visual_intent = None
             self.generation += 1
             self.session, self.sequence, self.active = uuid4().hex, 0, True
             self.response_sequence += 1
@@ -422,11 +444,29 @@ class TaskPipeline:
                 policy = "pending"
             return self.response_sequence, policy, self.response_guard
 
+    def _verify_homophone(self, utterance, text):
+        """在原 PCM 上复核短停词和含混的文档格式，只有重解码明确听出目标才采纳。"""
+        key = normalize_transcript(text)
+        stop_candidate = re.fullmatch("听{2,4}", key)
+        word_candidate = '味的' in key and '文档' in key and not utterance.overlap
+        if not (stop_candidate or word_candidate) or len(utterance.samples) > 187200:
+            return text
+        padded = np.concatenate((np.zeros(4800, dtype='float32'), utterance.samples))
+        second = confirmed_text(self.decoder.transcribe(padded))
+        if second:
+            other = normalize_transcript(second)
+            if stop_candidate and playback_stop(second):
+                return second
+            if word_candidate and 'word' in other and key.replace('味的', 'word') == other:
+                return second
+        return text
+
     def _response_decided(self, utterance, policy):
         """旧转写不能解锁新一句话，也不能跨会话解锁播放。"""
         with self.lock:
             if self.current(utterance.generation) and utterance.response_sequence == self.response_sequence:
                 self.response_policy = policy
+                self.confirmed_ordinary_sequence = utterance.response_sequence if policy == "allow" else None
                 if policy == "block":
                     self.response_guard.set()
 
@@ -501,18 +541,12 @@ class TaskPipeline:
                 continue
             if not self._current_utterance(utterance):
                 continue
-            if utterance.overlap:
-                with self.lock:
-                    if not self._current_utterance(utterance):
-                        continue
-                    self.counters["playback_rejected"] += 1
-                    self._response_decided(utterance, "block")
-                    self._notify("rejected", {"code": "playback_overlap"})
-                continue
             try:
                 segments = self.decoder.transcribe(utterance.samples)
                 text, reason = transcription_quality(segments)
-                if text is None:
+                if text:
+                    text = self._verify_homophone(utterance, text)
+                if text is None and not utterance.overlap:
                     text = self._retry_visual_question(utterance, segments, reason)
                 with self.lock:
                     if not self._current_utterance(utterance):
@@ -521,6 +555,18 @@ class TaskPipeline:
                         self.counters["stale_rejected"] += 1
                         self._response_decided(utterance, "block")
                         self._notify("rejected", {"code": "stale_speech"})
+                        continue
+                    if playback_stop(text):
+                        self._response_decided(utterance, "block")
+                        if self.on_playback_stop:
+                            self.on_playback_stop()
+                        self.callbacks.on_user_transcript(text)
+                        self._notify("playback_stopped", {})
+                        continue
+                    if utterance.overlap:
+                        self.counters["playback_rejected"] += 1
+                        self._response_decided(utterance, "block")
+                        self._notify("rejected", {"code": "playback_overlap"})
                         continue
                     if text is None:
                         self.counters["quality_rejected"] += 1
@@ -531,7 +577,27 @@ class TaskPipeline:
                     self.counters["transcriptions"] += 1
                     self._last_recognition_notice = float("-inf")
                     self.callbacks.on_user_transcript(text)
+                    if perception_request(text):
+                        key = normalize_transcript(text)
+                        watch = bool(re.search('实时|时时|持续', key))
+                        if visual_question_key(text):
+                            kind = 'scene'
+                        elif not conversation_retry_key(text):
+                            kind = 'activity'
+                        elif self.visual_intent and self.visual_intent[0] == utterance.response_sequence - 1:
+                            kind = 'detail'
+                        else:
+                            kind = None
+                        self.visual_intent = (utterance.response_sequence, kind, watch) if kind else None
                 if self.memory is not None:
+                    if perception_request(text) and not route_instruction(text):
+                        # 当轮记忆仍检索，纯视觉问句不需等待记忆队列或后台 Qwen。
+                        with self.lock:
+                            if not self.memory_invalidated:
+                                self._response_decided(utterance, 'allow')
+                        self.memory.offer(text, {'kind': 'voice', 'utterance_id': utterance.identifier,
+                                                'task': False, 'session': self.session}, lambda result: None)
+                        continue
                     self.memory.offer(text, {'kind': 'voice', 'utterance_id': utterance.identifier,
                         'task': bool(route_task(text)), 'session': self.session},
                         lambda result, utterance=utterance, text=text: self._route_confirmed(utterance, text, result))

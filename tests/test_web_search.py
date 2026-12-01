@@ -33,6 +33,49 @@ async def resolver(host, port):
     return ["93.184.216.34"]
 
 
+@pytest.mark.parametrize('fault', ['', 'expired', 'region', 'columns', 'other_day'])
+def test_province_weather_reads_only_matching_published_table(monkeypatch, fault):
+    """省级天气一次读官方表，过期、相邻日期、错省和列变更均保留失败。"""
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo('Asia/Shanghai')).date()
+    stamp = today - timedelta(days=2) if fault == 'expired' else today
+    target = today + timedelta(days=1 if fault == 'other_day' else 0)
+    region = '广东' if fault == 'region' else '海南'
+    headings = ['天气现象', '风向风力', '最高气温', '天气现象', '风向风力', '最低气温']
+    if fault == 'columns':
+        headings.reverse()
+
+    def row(cells):
+        """生成精简 HTML 表格，不保留真实天气页面或媒体。"""
+        return '<tr>' + ''.join('<td>' + cell + '</td>' for cell in cells) + '</tr>'
+
+    day = f'({target.month}月{target.day}日)'
+    html = ('<h1>国内 &gt; ' + region + ' 发布时间：' + stamp.isoformat() + ' 18:00</h1>'
+            + '<div class="conMidtab"><table>' + row(['市', '区/县', day + '白天', day + '夜间', ' '])
+            + row(headings) + row(['海口', '海口', '-', '-', '-', '多云', '东风&lt;3级', '22', '详情'])
+            + row(['三亚', '三亚', '小雨', '东风3级', '27', '晴', '东风3级', '21', '详情'])
+            + '</table></div>')
+    calls = []
+    client = WebSearchClient()
+
+    async def get(url, seconds, limit):
+        """记录正式入口实际读取的唯一 URL 并返回模拟省页。"""
+        calls.append(url)
+        return url, html.encode(), 'text/html'
+
+    monkeypatch.setattr(client, '_get', get)
+    if fault:
+        with pytest.raises(SearchError, match='目标日期'):
+            client.search('海南省今天天气')
+    else:
+        result = client.search('海南省今天天气')
+        passages = result['results'][0]['page']['passages']
+        assert len(passages) == 2 and '白天' not in passages[0]['text']
+        assert '夜间多云，东风<3级，最低22℃' in passages[0]['text']
+        assert '最高27℃' in passages[1]['text'] and '最低21℃' in passages[1]['text']
+    assert calls == ['https://www.weather.com.cn/textFC/hainan.shtml']
+
+
 def client(handler=None, **kwargs):
     """只替换网络，不绕过生产 URL、RSS、正文与取消逻辑。"""
     def handle(request):

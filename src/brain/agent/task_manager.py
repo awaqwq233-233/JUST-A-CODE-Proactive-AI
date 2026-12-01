@@ -24,6 +24,7 @@ class TaskManager:
         self.records = {}
         self.wake, self.closing, self.ready = threading.Event(), threading.Event(), threading.Event()
         self.thread, self.active, self.error = None, None, None
+        self.announced_running = set()
 
     def start(self):
         """后台取得独占锁并恢复任务索引，重复启动不会创建第二个线程。"""
@@ -126,6 +127,7 @@ class TaskManager:
             record['budget']['seconds'] += extra_seconds
             record['budget']['calls'] += extra_calls
             record.update(status='queued', control=None, stalls=0, failures=0, message='')
+            self.announced_running.discard(task_id)
             self.store.save(record)
         self.emit('queued', record)
         self.wake.set()
@@ -195,6 +197,12 @@ class TaskManager:
         """在工作线程读取补充资料，保持既有编号并传播失效依赖。"""
         for supplement in record.get('supplements', []):
             saved = record.get('checkpoint')
+            from .weather_document import document_query
+            forecast = document_query(record['request'])
+            if (forecast and forecast[-1] == '味的' and supplement['note'].strip().casefold() in {'word', 'docx', '可编辑文档'}
+                    and not any(supplement['inputs'].values()) and not supplement['refresh']):
+                record['confirmed_document_format'] = 'Word'
+                continue
             if not saved:
                 existing = record['inputs']
                 extra = supplement['inputs']
@@ -297,7 +305,9 @@ class TaskManager:
             if budget['used_seconds'] >= budget['seconds'] or budget['used_calls'] >= budget['calls']:
                 record.update(status='paused', message='任务预算用尽，已保存；可选择延长预算后继续')
                 return
-            self.emit('running', record)
+            if record['task_id'] not in self.announced_running:
+                self.emit('running', record)
+                self.announced_running.add(record['task_id'])
             self.runner.run_stage(record,
                 should_stop=lambda: self.closing.is_set() or bool(record.get('control')),
                 on_tool_result=lambda entry: self.emit('tool_failed' if entry.get('status') == 'failed' else 'tool_completed', record, **entry),
@@ -323,4 +333,6 @@ class TaskManager:
             if record['status'] in TERMINAL or record['status'] == 'paused':
                 from .browser_tools import close_browser
                 close_browser(record['task_id'])
-            self.emit(record['status'], record)
+            if record['status'] != 'queued':
+                self.announced_running.discard(record['task_id'])
+                self.emit(record['status'], record)

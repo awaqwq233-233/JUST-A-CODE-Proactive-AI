@@ -13,7 +13,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL_DIR = Path.home() / ".cache/jac/models/whisper-small"
-TRANSCRIPTION_VOCABULARY = "查询 电池 电量 CPU 内存 Python GitHub Lightroom Classic Safari"
+TRANSCRIPTION_VOCABULARY = "查询 电池 电量 CPU 内存 Python GitHub Lightroom Classic Safari Word DOCX Excel 文档 停"
 
 
 class StableMelProduct:

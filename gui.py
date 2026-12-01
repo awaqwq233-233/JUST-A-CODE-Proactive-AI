@@ -762,6 +762,9 @@ class MainWindow(QMainWindow):
                       partial="部分搜索结果已保存", failed="任务未完成，执行记录已保存")
         labels["transcription_rejected"] = "未确认"
         labels["conversation_waiting"] = "已识别，暂未收到回复"
+        labels["playback_stopped"] = "已停止当前播报"
+        labels["visual_upgrade"] = "当前后端只支持普通视觉对话；更新并重编译后端可启用视觉补答"
+        labels["visual_unclear"] = "这一帧没有取得清楚的描述"
         labels.update(no_answer="未取得答案，查询记录已保存", needs_input="需要补充信息", deferred="等待云端接入，尚未提交")
         if detail.get("purpose") == "clarification":
             labels.update(speech_queued="追问等待播报", speech_sent="正在准备追问语音", speech_started="原生追问语音处理中",
@@ -775,6 +778,7 @@ class MainWindow(QMainWindow):
                        speech_failed="原生音频或文本校验失败", speech_text_mismatch="结果文本校验失败",
                        speech_backend_failed="原生语音合成失败", speech_audio_mismatch="结果音频校验失败")
         reasons.update(playback_overlap="与助手播放重叠，未执行查询；请等播报结束后重复",
+                       repeated_reply="感知模型连续重复同一句，已切回聆听",
                        stale_speech="转写已过期，未执行查询，请重复", long_speech="语句过长，未执行查询，请简短重说",
                        unsupported_system_request="未匹配系统指令，未执行查询；可说：查一下电池电量",
                        unsupported_web_request="未匹配联网指令；可说：上网搜索上海明天的天气",
@@ -796,7 +800,7 @@ class MainWindow(QMainWindow):
                        "invalid_transcription":"识别结果不完整"}
             message += "（语句 " + str(detail.get("sequence", "")) + "，" + quality.get(detail["reason"], "识别未通过") + "）"
         self._end_reply()
-        source = "语音" if state in {"transcription_rejected", "conversation_waiting"} else "大脑"
+        source = "语音" if state in {"transcription_rejected", "conversation_waiting", "playback_stopped", "visual_upgrade", "visual_unclear"} else "大脑"
         self._insert_text(self.console, "\n\n" + source + " · " + message)
         if state in {'error', 'cancelled', 'rejected', 'paused', 'manager_error'} and detail.get('answer'):
             self._insert_text(self.console, '\n' + detail['answer'])

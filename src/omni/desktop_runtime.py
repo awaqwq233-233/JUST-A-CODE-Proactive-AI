@@ -63,7 +63,7 @@ class DesktopCallbacks(GatewayCallbacks):
         """同步大脑进度和真实报告；错误不宣称任务已完成。"""
         if state == "running":
             self.runtime.context.is_thinking = True
-        elif state in ("completed", "submitted", "partial", "failed", "no_answer", "needs_input", "deferred", "error", "cancelled"):
+        elif state in ("completed", "submitted", "partial", "failed", "no_answer", "needs_input", "deferred", "error", "cancelled", "paused"):
             self.runtime.context.is_thinking = False
         if self.runtime.task_callback:
             self.runtime.task_callback(state, detail)
@@ -216,9 +216,11 @@ class GatewayRuntime:
                 from src.brain.agent.durable import DurableTaskRunner
                 from src.brain.agent.assistant import AssistantTaskRunner
                 from src.brain.agent.production import HarnessBrain
+                from PySide6.QtCore import QStandardPaths
                 store = TaskStore()
                 self.tasks = TaskManager(store, DurableTaskRunner(store,
-                    AssistantTaskRunner(HarnessBrain(self.brain_url)), memory_provider=self.start_memory), self._managed_event)
+                    AssistantTaskRunner(HarnessBrain(self.brain_url)), memory_provider=self.start_memory,
+                    desktop_directory=QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)), self._managed_event)
             self.tasks.start()
         return self.tasks
 

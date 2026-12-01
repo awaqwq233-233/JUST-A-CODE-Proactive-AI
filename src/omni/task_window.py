@@ -1,7 +1,7 @@
 """任务中心：独立于语音连接的进度、恢复控制与资料补充。"""
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl, QSaveFile, QIODevice
 from PySide6.QtGui import QDesktopServices, QPixmap, QPainter, QPen, QColor
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                                QTreeWidget, QTreeWidgetItem, QPlainTextEdit, QCheckBox,
@@ -44,6 +44,9 @@ class TaskCenter(QDialog):
             button.clicked.connect(lambda checked=False, value=action: self.act(value))
             row.addWidget(button)
         layout.addLayout(row)
+        export = QPushButton('另存 Word')
+        export.clicked.connect(self.save_word)
+        layout.addWidget(export)
         emergency = QPushButton('停止电脑操作')
         emergency.clicked.connect(self.manager.stop_computer_actions)
         layout.addWidget(emergency)
@@ -59,6 +62,42 @@ class TaskCenter(QDialog):
         """读取所选稳定任务编号，不把界面行号当执行标识。"""
         item = self.items.currentItem()
         return item.data(0, Qt.UserRole) if item else None
+
+    def save_word(self):
+        """从已发布清单核对 DOCX 哈希，用户用系统另存窗口明确选择交付位置。"""
+        import hashlib
+        from src.brain.agent.materials import read_bytes
+        try:
+            identifier = self.selected()
+            if not identifier:
+                raise ValueError('请先选择已有 Word 结果的任务。')
+            record = self.manager.store.load(identifier)
+            if record['status'] not in {'completed', 'partial'} or not record.get('report'):
+                raise ValueError('该任务尚未发布可导出的 Word。')
+            files = record['publication']['files']
+            names = [name for name in files if name.endswith('.docx') and Path(name).name == name]
+            if not names:
+                raise ValueError('该任务没有 Word 产物。')
+            name = names[0]
+            if len(names) > 1:
+                from PySide6.QtWidgets import QInputDialog
+                name, ok = QInputDialog.getItem(self, '选择 Word', '文件', names, 0, False)
+                if not ok:
+                    return
+            data = read_bytes(Path(record['report']).parent / name)
+            if hashlib.sha256(data).hexdigest() != files[name]:
+                raise ValueError('产物与发布清单不符。')
+            from PySide6.QtCore import QStandardPaths
+            desktop = Path(QStandardPaths.writableLocation(QStandardPaths.DesktopLocation))
+            path, _ = QFileDialog.getSaveFileName(self, '另存 Word', str(desktop / name), 'Word (*.docx)')
+            if not path:
+                return
+            target = QSaveFile(path)
+            if not target.open(QIODevice.WriteOnly) or target.write(data) != len(data) or not target.commit():
+                raise OSError(target.errorString())
+            self.message.setText('已另存到 ' + path)
+        except (KeyError, ValueError, OSError, RuntimeError) as error:
+            self.message.setText(str(error))
 
     def refresh(self):
         """更新轻量状态并保持选择，不读取任何资料文件正文。"""

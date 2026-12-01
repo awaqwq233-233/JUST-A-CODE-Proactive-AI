@@ -1,0 +1,108 @@
+"""在已确认视觉话轮内请求一次原生补答，变化汇报只在本会话短时有效。"""
+import asyncio
+import re
+import time
+
+import numpy as np
+
+
+def scene_sample(jpeg):
+    """在后台从实际发送的 JPEG 生成低分辨率颜色样本，不保存原图。"""
+    import cv2
+    frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_REDUCED_COLOR_8)
+    if frame is not None:
+        return cv2.resize(frame, (40, 30), interpolation=cv2.INTER_AREA).astype(np.int16)
+    return None
+
+
+class VisualReply:
+    """只在 Gateway 线程管理当前代次、请求编号和最近一次对照画面。"""
+
+    def __init__(self, pipeline, clock=time.monotonic):
+        """绑定当前会话的视觉意图，默认不监看。"""
+        self.pipeline, self.clock = pipeline, clock
+        self.sequence = self.guard = self.pending = self.sample = None
+        self.at = self.last_check = self.last_request = 0
+        self.requests = 0
+        self.last_caption = ''
+        self.owns = False
+        self.can_request = True
+        self.retry_empty = self.retried = False
+
+    async def next_input(self, jpeg, gate, busy, remaining):
+        """明确视觉问句绑定当前帧；简短追问给自然回复三秒，持续汇报最多一分钟。"""
+        self.can_request = bool(jpeg) and remaining >= 15
+        with self.pipeline.lock:
+            intent = self.pipeline.visual_intent
+            if not intent or self.pipeline.response_guard.is_set() or self.pipeline.response_policy != 'allow':
+                return None
+            sequence, kind, watch = intent
+            if sequence != self.pipeline.response_sequence:
+                return None
+            guard = self.pipeline.response_guard
+        now = self.clock()
+        if self.sequence != sequence:
+            self.sequence, self.guard, self.at = sequence, guard, now
+            self.owns, self.pending, self.requests, self.sample = False, None, 0, None
+            self.last_caption = ''
+            self.retry_empty = self.retried = False
+            self.last_request = self.last_check = now - 5
+        if self.pending and now - self.last_request > 12:
+            self.pending, self.owns = None, False
+        if not jpeg or busy or remaining < 15 or now - self.at >= 60 or self.requests >= 10:
+            return None
+        if self.pending or gate.sequence != sequence or gate.blocked or not self.pipeline.user_quiet():
+            return None
+        if (kind == 'detail' and now - self.at < 3) or now - self.last_request < (1 if self.retry_empty else 5) or now - self.last_check < 1:
+            return None
+        if not self.retry_empty and not watch and (self.requests or (kind == 'detail' and gate.responded)):
+            return None
+        self.last_check = now
+        if watch:
+            sample = await asyncio.to_thread(scene_sample, jpeg)
+            if sample is None or guard.is_set():
+                return None
+            if not self.retry_empty and self.sample is not None and np.mean(np.max(np.abs(sample - self.sample), axis=2) > 20) < .035:
+                return None
+            self.sample = sample
+        if guard.is_set():
+            return None
+        self.requests += 1
+        self.retried, self.retry_empty = self.retry_empty, False
+        self.pending = f'visual:{sequence}:{self.requests}'
+        self.owns, self.last_request = True, now
+        return {'id': self.pending, 'kind': kind}
+
+    def suppress_ordinary(self):
+        """当前视觉请求接管该轮补答，下一句的 VAD 立即撤销接管。"""
+        with self.pipeline.lock:
+            intent = self.pipeline.visual_intent
+            if self.pipeline.response_guard.is_set() or self.pipeline.response_policy != 'allow':
+                return False
+            if (self.can_request and intent and intent[0] == self.pipeline.response_sequence and intent[1] != 'detail'
+                    and (self.sequence != intent[0] or not self.requests)):
+                return True
+            return self.owns and not self.guard.is_set()
+
+    def caption(self, event):
+        """只接收在途请求的最终结果，丢弃重复、迟到和不安全的播报文字。"""
+        if not self.pending or event.get('id') != self.pending or event.get('state') == 'accepted':
+            return None
+        self.pending = None
+        if self.guard.is_set() or self.clock() - self.last_request > 12:
+            self.owns = False
+            return None
+        if event.get('state') != 'caption':
+            self.retry_empty = event.get('state') == 'empty' and not self.retried and self.requests < 10
+            self.owns = self.retry_empty
+            return None
+        text = event.get('text')
+        if not isinstance(text, str) or not 1 <= len(text.strip()) <= 140 or re.search(r'[<>\x00-\x1f\x7f]', text):
+            self.owns = False
+            return None
+        sentence = re.split(r'(?<=[。！？!?])', text.strip(), maxsplit=1)[0]
+        normal = sentence.rstrip('，。！？.!? ')
+        if not normal or normal == self.last_caption:
+            return None
+        self.last_caption = normal
+        return sentence

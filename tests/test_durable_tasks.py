@@ -267,3 +267,113 @@ def test_unknown_pending_action_never_replays(tmp_path):
     store.save(record)
     runner.run_stage(record)
     assert record['status'] == 'needs_input' and brain.count == 0
+
+
+def test_read_pages_merge_after_json_restore(tmp_path):
+    """恢复旧列表、重复页再读新页，覆盖连续且相同读取不改变进展。"""
+    from src.brain.agent.durable import progress_fingerprint
+    store, runner, brain = build(tmp_path, [])
+    record = store.create('读取资料', {'text': '甲' * 1900})
+    tools = DurableTools(record, store, None)
+    tools.execute('read_source', {'source': 'T1', 'offset': 0})
+    resumed = DurableTools(store.load(record['task_id']), store, None)
+    resumed.execute('read_source', {'source': 'T1', 'offset': 650})
+    assert resumed.read_ranges['T1'] == [[0, 1350]]
+    before = progress_fingerprint(resumed)
+    resumed.execute('read_source', {'source': 'T1', 'offset': 200})
+    assert progress_fingerprint(resumed) == before
+
+
+def test_budget_pause_and_replanning_do_not_spam_or_count_as_progress(tmp_path):
+    """反复耗尽单阶段预算也须熔断，UI 只收到一次排队和开始。"""
+    plan = ('plan_task', {'steps_json': '["整理"]', 'criteria_json': '{}'})
+    store, runner, brain = build(tmp_path, [plan] * 13)
+    events = []
+    manager = TaskManager(store, runner, lambda state, detail: events.append(state))
+    try:
+        identifier = manager.submit('整理资料')
+        wait_state(manager, identifier, {'paused'})
+        assert brain.count == 1
+        assert events.count('running') == events.count('queued') == 1
+        assert events.count('tool_completed') == 1
+    finally:
+        manager.close()
+
+
+@pytest.mark.parametrize('case', ['dated', 'homepage', 'homophone', 'private', 'desktop', 'desktop_gui', 'collision', 'recovery', 'old_search'])
+def test_single_forecast_document_requires_dated_source(tmp_path, case):
+    """一次真实工具分派校验原文并生成可读 Word；无证据、未知格式、私有资料均不发布。"""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from src.brain.agent.materials import office_text
+    date = datetime.now(ZoneInfo('Asia/Shanghai')).date()
+    passage = f'{date.isoformat()} 海南省天气预报：局地有小雨，最高温度为28℃。'
+    if case == 'homepage':
+        passage = '海南省人民政府网。今日海南要闻、信息公开。'
+    class Search:
+        """记录请求次数并提供可重现的网页快照。"""
+        def __init__(self):
+            """实际搜索由夹具替代。"""
+            self.calls = []
+        def search(self, query, should_stop=None):
+            """只返回页面真实包含的段落。"""
+            self.calls.append(query)
+            return {'results': [{'url': 'https://example.org/weather', 'page': {'text': passage,
+                        'status': 'read', 'passages': [{'id': 1, 'text': passage}]}}]}
+    store, runner, brain = build(tmp_path, [])
+    runner.runner.search_client = search = Search()
+    form = '味的' if case == 'homophone' else 'Word'
+    desktop = case in {'desktop', 'desktop_gui', 'collision', 'recovery'}
+    dest = '到桌面的' if desktop else '为'
+    text = f'搜索海南省今天的天气，把结果保存{dest}{form}文档中'
+    record = store.create(text, {'text': '私有资料'} if case == 'private' else {})
+    if case == 'old_search':
+        from types import SimpleNamespace
+        old = SimpleNamespace(search=lambda *args, **kwargs: {'provider': 'cn.bing.com', 'results': []})
+        DurableTools(record, store, None, search_client=old).execute('web_search', {'query': '海南省今天的天气'})
+        record = store.load(record['task_id'])
+    if desktop and case != 'desktop':
+        runner.desktop_directory = tmp_path / 'Desktop'
+        runner.desktop_directory.mkdir()
+        copy = runner.desktop_directory / ('海南省天气预报-' + record['task_id'][4:12] + '.docx')
+        if case == 'collision':
+            copy.write_bytes(b'user document')
+        if case == 'recovery':
+            record['desktop_delivery_started'] = True
+    result = runner.run_stage(record)
+    assert brain.count == 0
+    assert len(search.calls) == (0 if case in ('homophone', 'private') else 1)
+    if case in {'dated', 'old_search'} or desktop:
+        assert result.status == ('partial' if case in {'desktop', 'collision', 'recovery'} else 'completed')
+        doc = next(result.path.parent.glob('*.docx'))
+        assert passage in office_text(doc.read_bytes(), '.docx')
+        assert 'https://example.org/weather' in office_text(doc.read_bytes(), '.docx')
+        if case == 'desktop_gui':
+            assert copy.read_bytes() == doc.read_bytes() and str(copy) == record['delivered_word']
+        if case == 'collision':
+            assert copy.read_bytes() == b'user document' and '桌面交付失败' in result.answer
+        if case == 'recovery':
+            assert not copy.exists() and '桌面交付失败' in result.answer
+    else:
+        assert record['status'] == 'needs_input' and not record.get('publication')
+
+
+def test_gui_export_uses_verified_published_document(tmp_path, monkeypatch):
+    """另存按钮只复制发布清单中的 Word，修改过的源文件不得冒充核验产物。"""
+    from types import SimpleNamespace
+    from src.omni.task_window import TaskCenter, QFileDialog
+    store, runner, _ = build(tmp_path, [('write_document', {'name': '天气.docx', 'title': '测试',
+                                             'paragraphs_json': '["这是合成验证资料。"]'}), finish('')])
+    record = store.create('创建一份Word报告')
+    result = runner.run_stage(record)
+    path = result.path.parent / '天气.docx'
+    target = tmp_path / '桌面副本.docx'
+    messages = []
+    view = SimpleNamespace(selected=lambda: record['task_id'], manager=SimpleNamespace(store=store),
+                           message=SimpleNamespace(setText=messages.append))
+    monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *args: (str(target), 'Word'))
+    TaskCenter.save_word(view)
+    assert target.read_bytes() == path.read_bytes() and '已另存到' in messages[-1]
+    path.write_bytes(b'changed')
+    TaskCenter.save_word(view)
+    assert '清单不符' in messages[-1] and target.read_bytes() != path.read_bytes()
