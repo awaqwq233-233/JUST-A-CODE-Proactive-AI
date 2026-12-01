@@ -653,3 +653,54 @@ def test_range_download_retries_transient_transport(tmp_path):
         download_in_ranges(client, "https://example.com/model", path, len(data), part_size=100)
     assert path.read_bytes() == data
     assert all(count == 2 for key, count in attempts.items() if key != "bytes=0-0")
+
+
+def test_spoken_stop_during_playback_only_interrupts_audio():
+    """重叠语音只可停止播报，仍维持工具与普通音频封锁。"""
+    class StopDecoder(Decoder):
+        """模拟模型明确识别三次停词。"""
+        def transcribe(self, samples):
+            """输出通过原质量门槛的停止词。"""
+            return [dict(text='停 停 停', avg_logprob=-.1, no_speech_prob=.01, compression_ratio=1)]
+    pipeline = TaskPipeline(Callbacks(), decoder_factory=StopDecoder)
+    interrupted = threading.Event()
+    pipeline.on_playback_stop = interrupted.set
+    try:
+        pipeline.start()
+        pipeline.segmenter.detector = Detector()
+        pipeline.begin_session()
+        pipeline.offer_audio(audio(12), overlap=True)
+        pipeline.offer_audio(audio(20, False))
+        assert interrupted.wait(2)
+        assert pipeline.response_state()[1] == 'block' and pipeline.tasks.empty()
+    finally:
+        pipeline.stop()
+
+
+def test_visual_turn_releases_while_background_brain_and_memory_are_busy():
+    """待处理的记忆回调与忙碌的大脑都不占用显式视觉问句的播放权限。"""
+    recognized = threading.Event()
+    class VisionDecoder(Decoder):
+        """提供第一轮验收中的视觉请求。"""
+        def transcribe(self, samples):
+            """模拟通过质量门槛的视觉问句。"""
+            return [dict(text='请你实时汇报他现在在干什么', avg_logprob=-.1, no_speech_prob=.01, compression_ratio=1)]
+    class Memory:
+        """接收检索请求但故意不返回结果。"""
+        def offer(self, text, source, callback):
+            """记录请求已入队。"""
+            recognized.set()
+    pipeline = TaskPipeline(Callbacks(), decoder_factory=VisionDecoder, runner_factory=lambda: None)
+    try:
+        pipeline.start()
+        pipeline.memory = Memory()
+        pipeline.begin_session()
+        pipeline.busy = True
+        pipeline.segmenter.detector = Detector()
+        pipeline.offer_audio(audio(12))
+        pipeline.offer_audio(audio(20, False))
+        assert recognized.wait(2)
+        assert pipeline.response_state()[1] == 'allow' and pipeline.tasks.empty()
+    finally:
+        pipeline.busy = False
+        pipeline.stop()

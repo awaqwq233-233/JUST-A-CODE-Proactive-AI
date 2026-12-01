@@ -102,6 +102,11 @@ class TaskStore:
                   'plan': [], 'acceptance': {}, 'notes': [], 'authorization': 'local-read-and-new-artifacts-v1'}
         if selected:
             record.update(authorization=VERSION, action_scope=selected)
+        else:
+            from .weather_document import document_query
+            forecast = document_query(record['request'])
+            if forecast and forecast[2]:
+                record['requested_desktop_word'] = True
         self.save(record)
         return record
 

@@ -8,7 +8,7 @@ A local-first multimodal Proactive AI Butler inspired by JARVIS.
 
 J.A.C. aims to perceive its surroundings, plan ahead, warn of hazards and perform tasks proactively. Smart glasses and MR are optional terminals; the core product is the AI system and service framework. Development primarily targets macOS on Apple Silicon.
 
-**Development paused on 2026-11-04 at the user's request.** The local multimodal Agent prototype includes recoverable tasks, scoped computer actions and production long-term memory. Real OpenClaw execution, proactive to-dos/reminders and hazard-response loops remain unfinished. The pause snapshot, acceptance limits and suggested restart order are recorded in [CHANGELOG Appendix A8](CHANGELOG.md#pause-snapshot-20261104). The first recommended restart milestone is integrated live-device acceptance of the existing capabilities.
+**Development resumed on 2026-12-01.** Live acceptance is focused on voice and task reliability. Explicit scene questions bind to the current frame. Requested live descriptions check for visible changes for up to one minute. Repeated ordinary speech is interrupted, task stage transitions stay in the task center, and simple dated weather-to-Word requests use one public search and require a matching forecast excerpt. Dated provincial requests read the China Weather Network forecast table directly. A new GUI task that explicitly requests the desktop creates and verifies a uniquely named Word copy there. The task center also supports “另存 Word”. OpenClaw integration follows these fixes. [November baseline](CHANGELOG.md#pause-snapshot-20261104)
 
 ### Long-term memory (2026-11-02)
 
@@ -174,7 +174,7 @@ Dynamic mappings live in ignored `.cache/sites/resolutions.json` (up to 128 entr
 
 ## 中文说明
 
-**2026-11-04 按 boss 要求暂停开发。** 当前成果是具备可恢复任务、受限电脑操作和长期记忆的本地多模态 Agent 原型。真实 OpenClaw、主动待办/提醒及危险预警/应急闭环仍未完成。阶段成果、验收边界、保留清单与恢复顺序见 [CHANGELOG 附 A8](CHANGELOG.md#pause-snapshot-20261104)；恢复后的首个建议目标是现有能力的真人综合验收。
+**2026-12-01 已恢复开发，当前优先修复真人验收问题。** 明确画面问句绑定当前帧，主动要求的实时汇报最多一分钟，画面变化且间隔至少五秒才再次汇报，空字幕可重试一次。普通回复连续三次重复同一句时切回聆听，开放任务在任务中心显示阶段进度。单一地区、日期明确的天气转 Word 请求可一次查询并引用核验过的预报，缺少证据时会说明原因。明确省名的预报直接读取中国天气网分市县表。新建 GUI 任务明确要求保存到桌面时会自动生成并核验独立副本，任务中心也可「另存 Word」。真实 OpenClaw 接入排在本轮修复后。[暂停时的阶段基线](CHANGELOG.md#pause-snapshot-20261104)
 
 ### 长期记忆（2026-11-02）
 

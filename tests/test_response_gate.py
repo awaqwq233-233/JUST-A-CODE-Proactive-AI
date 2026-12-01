@@ -241,3 +241,92 @@ def test_real_pipeline_blocks_early_model_answer_and_delivers_evidenced_native_a
     assert expected in "".join(events.texts) and "百分之百" not in "".join(events.texts)
     evidence = next(detail for state, detail in events.tasks if state == "tool_completed")
     assert evidence["queried_at"] and expected in evidence["output"]
+
+
+def test_fragmented_repeated_reply_interrupts_audio_until_new_turn():
+    """文本和音频分流到达时，重复句只中断本话轮，旧音频取消且新问题可回答。"""
+    gate, state, _, events = gate_fixture()
+    state[1] = 'allow'
+    signals = []
+    gate.request_listen = lambda: signals.append(True)
+    pcm = np.ones(1200, dtype='float32')
+    assert gate.offer('audio', pcm)
+    for fragment in ['他现在正看', '着正前方。', '他现在正看着正前方。他现在', '正看着正前方。']:
+        gate.offer('text', fragment)
+    assert signals == [True] and state[2].is_set()
+    assert not gate.offer('audio', pcm)
+    assert events.tasks == [('playback_stopped', {'code': 'repeated_reply'})]
+    state[:] = [2, 'allow', threading.Event()]
+    assert gate.offer('text', '现在举起了手。')
+
+
+def test_visual_request_is_once_bound_to_turn_and_changed_frame():
+    """固定画面不重发，新画面限频，迟到字幕不能进入新话轮。"""
+    from src.omni.visual_reply import VisualReply
+    import cv2
+    now = [0.]
+    guard = threading.Event()
+    pipeline = SimpleNamespace(lock=threading.RLock(), visual_intent=(7, 'activity', True),
+                               response_guard=guard, response_sequence=7, response_policy='allow', user_quiet=lambda: True)
+    visual = VisualReply(pipeline, lambda: now[0])
+    gate = SimpleNamespace(sequence=7, blocked=False, responded=False)
+    frame = cv2.imencode('.jpg', np.zeros((64, 64, 3), np.uint8))[1].tobytes()
+    changed = cv2.imencode('.jpg', np.full((64, 64, 3), 255, np.uint8))[1].tobytes()
+    async def exercise():
+        """模拟异步缩图、重复回执和新 VAD。"""
+        first = await visual.next_input(frame, gate, False, 60)
+        assert first['kind'] == 'activity'
+        assert visual.caption({'id': 'old', 'state': 'caption', 'text': '错代次'}) is None
+        assert visual.caption({'id': first['id'], 'state': 'caption', 'text': '黑色画面。'}) == '黑色画面。'
+        now[0] = 9.
+        assert await visual.next_input(frame, gate, False, 51) is None
+        now[0] += 1
+        second = await visual.next_input(changed, gate, False, 50)
+        assert second['id'] != first['id'] and visual.suppress_ordinary()
+        guard.set()
+        assert visual.caption({'id': second['id'], 'state': 'caption', 'text': '旧答案。'}) is None
+        assert not visual.suppress_ordinary()
+    asyncio.run(exercise())
+
+
+def test_pending_audio_without_confirmed_turn_does_not_report_missing_answer():
+    """短噪声或 VAD 队列暂忙不能在十几秒后产生虚假的已识别提示。"""
+    gate, state, clock, events = gate_fixture()
+    gate.pipeline.confirmed_ordinary_sequence = None
+    gate.poll()
+    state[1] = 'allow'
+    gate.poll()
+    clock[0] = 20
+    assert gate.poll() == [] and events.tasks == []
+
+
+@pytest.mark.parametrize('watch', [False, True])
+def test_visual_empty_retries_same_frame_only_once(watch):
+    """空帧保留普通输出；原生空答最多重试同帧一次，再次空答归还话轮。"""
+    import cv2
+    from src.omni.visual_reply import VisualReply
+
+    now = [0.]
+    pipeline = SimpleNamespace(lock=threading.RLock(), visual_intent=(4, 'scene', watch),
+                               response_guard=threading.Event(), response_sequence=4,
+                               response_policy='allow', user_quiet=lambda: True)
+    visual = VisualReply(pipeline, lambda: now[0])
+    gate = SimpleNamespace(sequence=4, blocked=False, responded=False)
+    jpeg = cv2.imencode('.jpg', np.zeros((40, 40, 3), np.uint8))[1].tobytes()
+
+    async def exercise():
+        """模拟没有画面、取得首帧和两次有效但空白的模型回执。"""
+        assert await visual.next_input(None, gate, False, 60) is None
+        assert not visual.suppress_ordinary()
+        first = await visual.next_input(jpeg, gate, False, 60)
+        visual.caption({'id': first['id'], 'state': 'empty'})
+        assert visual.retry_empty and visual.suppress_ordinary()
+        now[0] = 1.
+        second = await visual.next_input(jpeg, gate, False, 59)
+        assert second['id'] != first['id']
+        visual.caption({'id': second['id'], 'state': 'empty'})
+        assert not visual.retry_empty and not visual.suppress_ordinary()
+        now[0] = 10.
+        assert await visual.next_input(jpeg, gate, False, 50) is None
+
+    asyncio.run(exercise())

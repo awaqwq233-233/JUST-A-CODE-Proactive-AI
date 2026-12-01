@@ -86,6 +86,8 @@ class DurableTools(AssistantTools):
         self.reuse, self.dependencies = {}, {}
         self.base_seconds = record['budget']['used_seconds']
         self.stage_calls = 0
+        self.unchanged_calls = 0
+        self.last_reuse = None
         saved = record.get('checkpoint')
         if saved:
             for name in ('trace', 'read_ranges', 'finished', 'web_calls', 'allow_web', 'reuse', 'dependencies'):
@@ -96,14 +98,16 @@ class DurableTools(AssistantTools):
 
     def _record_read(self, result):
         """合并实际读取的重叠区间，保留精确覆盖而不重复堆积上下文。"""
-        super()._record_read(result)
+        key, start = result['id'], result['offset']
+        ranges = self.read_ranges.get(key, [])
         merged = []
-        for start, end in sorted(self.read_ranges[result['id']]):
+        # JSON 检查点保存列表，旧故障记录还可能含多次未合并的重复页。
+        for start, end in sorted([*ranges, [start, start + len(result['text'])]], key=lambda pair: (pair[0], pair[1])):
             if merged and start <= merged[-1][1]:
                 merged[-1][1] = max(merged[-1][1], end)
             else:
                 merged.append([start, end])
-        self.read_ranges[result['id']] = merged
+        self.read_ranges[key] = merged
         return result
 
     def schemas(self):
@@ -137,9 +141,17 @@ class DurableTools(AssistantTools):
             raise MemoryChanged('任务引用的记忆已更正或删除，旧草稿已失效；请重新发布任务')
         if self.should_stop and self.should_stop():
             raise TaskPause('任务已在安全点保存')
+        if self.unchanged_calls >= 3:
+            raise TaskPause('连续三次仅重复同一结果或计划，任务已暂停')
         elapsed = time.monotonic() - self.started
         if elapsed >= 180 or self.base_seconds + elapsed >= self.record['budget']['seconds']:
             raise TaskPause('执行时间预算到达，已保存进度')
+
+    def record_reuse(self, signature):
+        """重复读缓存或提交相同计划时有限反馈，连续三次则停在当前检查点。"""
+        self.unchanged_calls = self.unchanged_calls + 1 if signature == self.last_reuse else 1
+        self.last_reuse = signature
+        self.check()
 
     def save(self):
         """提交原子检查点并计入已用时间；崩溃时未核销阶段租约保守计入预算。"""
@@ -169,6 +181,7 @@ class DurableTools(AssistantTools):
                 key in self.artifacts and hashlib.sha256(self.artifacts[key]).hexdigest() == value
                 for key, value in cached.get('artifacts', {}).items()):
             self.save()
+            self.record_reuse(signature)
             return self.reuse[signature]['output']
         entry = {'name': name, 'arguments': copy.deepcopy(args), 'task_id': self.task_id,
                  'tool_call_id': self.call_identity(), 'stage': self.record['stage'],
@@ -229,7 +242,11 @@ class DurableTools(AssistantTools):
         self.record.pop('effect_started', None)
         self.record['pending'] = None
         self.save()
-        if self.on_tool_result:
+        if name == 'plan_task' and result.get('unchanged'):
+            self.record_reuse(signature)
+        else:
+            self.last_reuse, self.unchanged_calls = None, 0
+        if self.on_tool_result and not (name == 'plan_task' and result.get('unchanged')):
             self.on_tool_result(copy.deepcopy(entry))
         self.check()
         return entry['output']
@@ -244,6 +261,8 @@ class DurableTools(AssistantTools):
             raise AgentRefused('验收条件须为有界JSON对象')
         from .verification import validate_criteria
         validated = validate_criteria(criteria)
+        if self.record['plan'] == steps and self.record['acceptance'] == validated:
+            return {'saved': True, 'unchanged': True, 'authorization_changed': False}
         self.record['plan'] = steps
         self.record['acceptance'] = validated
         return {'saved': True, 'authorization_changed': False}
@@ -299,10 +318,11 @@ class DurableTools(AssistantTools):
 class DurableTaskRunner:
     """一次运行一个有界阶段；由 TaskManager 决定继续、暂停或等待补充。"""
 
-    def __init__(self, store, runner=None, memory_provider=None):
+    def __init__(self, store, runner=None, memory_provider=None, desktop_directory=None):
         """复用现有本机模型、受控工具与原子产物发布，不安装新运行时。"""
         self.store, self.runner = store, runner or AssistantTaskRunner()
         self.memory_provider = memory_provider
+        self.desktop_directory = desktop_directory
 
     def run_stage(self, record, should_stop=None, on_tool_result=None, publication_lock=None):
         """从已保存检查点续跑；异常与已完成工具证据分开处理。"""
@@ -359,6 +379,15 @@ class DurableTaskRunner:
         reason = cloud_reason(record['request'], bool(tools.materials.inventory()))
         memory_run_dir = None
         try:
+            from .weather_document import document_query, prepare_weather_document
+            forecast = document_query(record['request'])
+            if forecast and not reason and not scope(record) and not record.get('publication'):
+                if tools.finished is None:
+                    problem = prepare_weather_document(tools, forecast)
+                    if problem:
+                        record.update(status='needs_input', message=problem)
+                        return None
+                return self.publish(record, tools, should_stop, publication_lock)
             with serial_task():
                 if reason:
                     return self.handoff(record, tools, reason, should_stop, publication_lock)
@@ -379,7 +408,7 @@ class DurableTaskRunner:
                     brain.current_call, brain.runtime = None, None
                     tools.call_identity = lambda: getattr(brain, 'current_call', None)
                     try:
-                        brain._run(tools.context(), PERSONA + '长任务可跨阶段。先用plan_task保存步骤和验收要求，复用已保存结果。'
+                        brain._run(tools.context(), PERSONA + '长任务可跨阶段。已有计划请直接执行下一步，仅在计划改变时保存。'
                                    '遇到失败修正参数或换一种已授权方法；不重复无进展调用。',
                                    tools.schemas(), tools.execute, should_stop,
                                    min(180, max(1, record['budget']['seconds'] - tools.base_seconds)), 12,
@@ -391,6 +420,8 @@ class DurableTaskRunner:
                             raise ApprovalRequired(record['action_request']['detail']) from error
                         if should_stop and should_stop():
                             raise TaskPause('已保存进度') from error
+                        if tools.unchanged_calls >= 3:
+                            raise TaskPause('连续三次仅重复已有结果或计划，任务已暂停') from error
                         if tools.finished is None:
                             record['message'] = str(error)[:500]
                             record.setdefault('stage_errors', []).append({'stage': record['stage'], 'error': str(error)[:500]})
@@ -399,12 +430,7 @@ class DurableTaskRunner:
                 tools.check()
                 if tools.finished is not None:
                     return self.publish(record, tools, should_stop, publication_lock)
-                progress = progress_fingerprint(tools)
-                record['stalls'] = record['stalls'] + 1 if progress == old_progress else 0
-                record['status'] = 'paused' if record['stalls'] >= 2 else 'queued'
-                if record['status'] == 'paused':
-                    record['message'] = '连续两阶段没有新证据或产物，已暂停；可补充要求后继续' + (
-                        '。最近错误：' + record['stage_errors'][-1]['error'] if record.get('stage_errors') else '')
+                record['status'] = 'queued'
         except MemoryChanged as error:
             record.update(status='needs_input', message=str(error))
             tools.finished = None
@@ -413,7 +439,7 @@ class DurableTaskRunner:
         except ApprovalRequired as error:
             record.update(status='needs_input', message='需要确认具体操作：' + str(error))
         except TaskPause as error:
-            record.update(status='paused' if (should_stop and should_stop()) else 'queued', message=str(error))
+            record.update(status='paused' if tools.unchanged_calls >= 3 or (should_stop and should_stop()) else 'queued', message=str(error))
         except BrainCancelled:
             if references and not tools.memory_guard():
                 record.update(status='needs_input', message='引用的记忆已变化，旧结果未交付；请重新发布任务')
@@ -421,6 +447,14 @@ class DurableTaskRunner:
             else:
                 record.update(status='paused', message='任务已保存，可继续')
         finally:
+            if record['status'] == 'queued' and not (should_stop and should_stop()):
+                record['stalls'] = record['stalls'] + 1 if progress_fingerprint(tools) == old_progress else 0
+                errors = record.get('stage_errors', [])
+                repeated = (len(errors) >= 2 and errors[-1]['stage'] == record['stage']
+                            and errors[-2]['stage'] == record['stage'] - 1 and errors[-1]['error'] == errors[-2]['error'])
+                if record['stalls'] >= 2 or repeated:
+                    record.update(status='paused', message='连续两阶段无进展或遇到同一错误，已暂停。'
+                                  + (errors[-1]['error'] if errors else '请核对已有结果后继续。'))
             tools.save()
             record['lease_seconds'] = 0
             self.store.save(record)
@@ -464,6 +498,25 @@ class DurableTaskRunner:
                            for entry in unresolved[-5:]]
                 answer += '\n未解决的工具错误（保留已生成结果）：\n' + '\n'.join(details)
             files = dict(tools.artifacts)
+            name = tools.finished.get('desktop_weather_document')
+            if name and name in files:
+                from .weather_document import deliver_weather_word
+                if record.get('requested_desktop_word') and self.desktop_directory:
+                    tools.check()
+                    verify_only = bool(record.get('desktop_delivery_started'))
+                    record['desktop_delivery_started'] = True
+                    tools.save()
+                    try:
+                        destination = deliver_weather_word(self.desktop_directory, name, files[name], record['task_id'],
+                                                           verify_only=verify_only)
+                        record['delivered_word'] = str(destination)
+                        answer += '\n已保存到桌面：' + destination.name
+                    except (OSError, AgentRefused) as error:
+                        status = 'partial'
+                        answer += '\n桌面交付失败，可在任务中心选择“另存 Word”。' + str(error)
+                else:
+                    status = 'partial'
+                    answer += '\n要交付到桌面，请在任务中心选择“另存 Word”。'
             report = 'J.A.C. 任务报告\n状态：' + status + '\n任务：' + record['request'] + '\n\n' + answer
             evidence = {'task_id': record['task_id'], 'model': MODEL, 'tools': tools.trace,
                         'sources': tools.materials.sources, 'read_ranges': tools.read_ranges,

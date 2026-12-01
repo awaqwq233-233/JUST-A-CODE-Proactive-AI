@@ -55,7 +55,8 @@ class AssistantTools:
         self.wechat_reader, self.search_client = wechat_reader, search_client
         self.trace, self.artifacts, self.read_ranges = [], {}, {}
         self.finished, self.web_calls = None, 0
-        self.allow_web = bool(re.search(r"联网|上网|网上|网络|搜索|调研|评测|哪个好|哪个更好|如何选择|怎么选择", task)) and "微信" not in task and not materials.inventory()
+        from .weather_document import document_query
+        self.allow_web = bool(document_query(task) or re.search(r"联网|上网|网上|网络|搜索|调研|评测|哪个好|哪个更好|如何选择|怎么选择", task)) and "微信" not in task and not materials.inventory()
         self.started = time.monotonic()
         self.task_id, self.call_identity = None, lambda: None
 
