@@ -10,7 +10,7 @@
   },
   "模型来源": {
     "感知": "仓库外固定版本 GGUF；按 backend.lock.json 校验，旧 :9060 / LM Studio 判断模型不再支持",
-    "大脑": "LM Studio qwen/qwen3.6-35b-a3b，127.0.0.1:12345；Gateway 升级链待接入",
+    "大脑": "LM Studio qwen/qwen4-35b-a3b，127.0.0.1:12345，上下文 15000 token，默认 high 思考，支持图文输入",
     "云端": "OpenClaw + DeepSeek API，待接入"
   },
   "说明": "不下载模型到项目内；GUI 仅原生 Gateway 音视频，启动前需勾选同意并戴好耳机。"

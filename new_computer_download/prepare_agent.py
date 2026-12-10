@@ -60,6 +60,7 @@ def self_test():
     """在隔离 home 检查版本及实际插件加载，不请求模型、不执行文件工具。"""
     sys.path.insert(0, str(ROOT))
     from deepseek_harness import DeepSeekHarness
+    from src.brain.model_config import CONTEXT_LIMIT, harness_output_limit, reasoning_effort
     from src.brain.agent.profile import MODEL, build_patch
     from src.brain.agent.worker import ShutdownAck
     lock = json.loads(LOCK.read_text(encoding="utf-8"))
@@ -76,20 +77,20 @@ def self_test():
     work = CACHE / "self-test" / uuid.uuid4().hex
     work.mkdir(parents=True)
     patch = work / "patch.json"
-    patch.write_text(json.dumps(build_patch(8192), ensure_ascii=False), encoding="utf-8")
+    patch.write_text(json.dumps(build_patch(CONTEXT_LIMIT), ensure_ascii=False), encoding="utf-8")
     with DeepSeekHarness(dsh_home=str(work / "home"), cwd=str(work), profile="sdk-minimal",
                          patches=(str(patch),), provider="jac-local", model=MODEL,
-                         reasoning_effort="off", max_tokens=768, initialize_timeout_seconds=20,
+                         reasoning_effort=reasoning_effort(), max_tokens=harness_output_limit(CONTEXT_LIMIT), initialize_timeout_seconds=20,
                          env={"JAC_LOCAL_KEY": "local-no-secret", "DO_NOT_TRACK": "1",
                               "PKG_NATIVE_CACHE_PATH": str(CACHE / "native-cache")}) as harness:
         harness.client.request("shutdown", None, response_model=ShutdownAck, timeout_seconds=8)
     voice_config = work / "voice-tools.json"
     voice_config.write_text(json.dumps({"tools": [], "max_steps": 2, "session_id": "self-test"}), encoding="utf-8")
-    patch.write_text(json.dumps(build_patch(8192, persona="仅初始化检查", plugin="production_plugin.mjs"),
+    patch.write_text(json.dumps(build_patch(CONTEXT_LIMIT, persona="仅初始化检查", plugin="production_plugin.mjs"),
                                ensure_ascii=False), encoding="utf-8")
     with DeepSeekHarness(dsh_home=str(work / "voice-home"), cwd=str(work), profile="sdk-minimal",
                          patches=(str(patch),), provider="jac-local", model=MODEL,
-                         reasoning_effort="off", max_tokens=768, initialize_timeout_seconds=20,
+                         reasoning_effort=reasoning_effort(), max_tokens=harness_output_limit(CONTEXT_LIMIT), initialize_timeout_seconds=20,
                          env={"JAC_LOCAL_KEY": "local-no-secret", "DO_NOT_TRACK": "1",
                               "JAC_VOICE_CONFIG": str(voice_config),
                               "PKG_NATIVE_CACHE_PATH": str(CACHE / "native-cache")}) as harness:

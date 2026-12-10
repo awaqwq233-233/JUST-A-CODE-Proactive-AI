@@ -12,7 +12,7 @@
   },
   "plugin": {
     "path": "src/brain/agent/plugin.mjs",
-    "sha256": "fc4f6bfbdf49fd2545962713a7b0d14ee8cd0f53d22da504e83cb4355e81d2dc"
+    "sha256": "f8f469135fe58e29c9bd6416d86573d71530d3f3771097a98ef37087bd9606cb"
   },
   "packages": [
     {
@@ -68,7 +68,11 @@
   "production_plugins": [
     {
       "path": "src/brain/agent/production_plugin.mjs",
-      "sha256": "bf4e7fc1c3711f6e3349aa11397fdac01f0353002ee9c94f9cf1907161afa43d"
+      "sha256": "2c231bd8e5e30f85b0ad37ec4b8f21554606fd14a91239551b5ddbc2d20ed344"
+    },
+    {
+      "path": "src/brain/agent/visible_stream.mjs",
+      "sha256": "f744c6033367190a08b103e03079b1c687905864ab0497aac43d0b8d9022f545"
     }
   ]
 }

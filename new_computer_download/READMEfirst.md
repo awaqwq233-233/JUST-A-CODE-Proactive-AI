@@ -265,9 +265,9 @@ M1 采集层、原生播放、GUI 预览与手动启停已于 2026-10-07 获 bo 
 
 ### 11 M2a：独立 Qwen 只读任务与文件验证
 
-This independent check needs LM Studio 0.4.8+ and the exact loaded instance `qwen/qwen3.6-35b-a3b` at `http://127.0.0.1:12345`. It uses the existing Python 3.11/httpx environment, opens no devices, and does not connect Gateway voice escalation. Reports stay under ignored `output/m2/qwen/`.
+This independent check needs a Qwen4-compatible LM Studio with a 15000-token context and the exact loaded instance `qwen/qwen4-35b-a3b` at `http://127.0.0.1:12345`. It uses the existing Python 3.11/httpx environment, opens no devices, and does not connect Gateway voice escalation. Reports stay under ignored `output/m2/qwen/`.
 
-在 LM Studio 0.4.8+ 加载 `qwen/qwen3.6-35b-a3b`，启用本机 `http://127.0.0.1:12345`。安装器已增加大脑模块导入自检，无新依赖或模型下载阶段；不能用“清单第一项”替代目标已加载实例。探针仅查询时间、电池、CPU、内存，结果是本机 UTF-8 Markdown 文件，不开启设备。
+在支持 Qwen4 的 LM Studio 中以 15000 token 上下文加载 `qwen/qwen4-35b-a3b`，启用本机 `http://127.0.0.1:12345`。安装器已增加大脑模块导入自检，无新依赖或模型下载阶段；不能用“清单第一项”替代目标已加载实例。探针仅查询时间、电池、CPU、内存，结果是本机 UTF-8 Markdown 文件，不开启设备。
 
 从项目根执行默认三项验收（macOS/Linux）：
 
@@ -278,7 +278,7 @@ This independent check needs LM Studio 0.4.8+ and the exact loaded instance `qwe
 显式只读任务示例，仍仅允许系统状态查询：
 
 ```bash
-.cache/m0/venv/bin/python verify_toolcall.py --url http://127.0.0.1:12345 --model qwen/qwen3.6-35b-a3b --task "查询电脑状态并生成中文报告"
+.cache/m0/venv/bin/python verify_toolcall.py --url http://127.0.0.1:12345 --model qwen/qwen4-35b-a3b --task "查询电脑状态并生成中文报告"
 ```
 
 Windows 的独立大脑入口使用其项目解释器（不代表 Metal 后端已在 Windows 验收）：
@@ -470,7 +470,7 @@ Qwen 仅能按本句调用一次对应工具，不能扩大路径或改写目标
 /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/agent/venv/bin/python /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/new_computer_download/prepare_agent.py --self-test
 ```
 
-先在 LM Studio 加载精确 `qwen/qwen3.6-35b-a3b` 并保持服务端口 12345。探针读取实际上下文，拒绝未加载、模型不符或未声明关闭思考/工具能力；不自动换模型。首版每份输入最多 768 UTF-8 字节，仅接受工作目录内单个文件名，拒绝链接与越界路径。
+先在 LM Studio 加载精确 `qwen/qwen4-35b-a3b`，上下文设为 15000 token，端口为 12345。项目默认请求 high 思考档。探针读取实际上下文，拒绝未加载、模型不符或未声明视觉、工具或所选思考档位；不自动换模型。首版每份输入最多 768 UTF-8 字节，仅接受工作目录内单个文件名，拒绝链接与越界路径。
 
 当前机器的合成示例已放在忽略的 `output/agent-fixture/`。运行后会生成新报告目录，Ctrl+C 可取消：
 
@@ -661,7 +661,7 @@ Python 3.11，macOS Apple Silicon为当前验证平台。Gateway安装默认准�
 .cache/m0/venv/bin/python new_computer_download/prepare_memory.py --self-test-only
 ```
 
-先在LM Studio加载精确的`qwen/qwen3.6-35b-a3b`、启动本机12345服务，再执行隔离文字验收：
+先在LM Studio加载精确的`qwen/qwen4-35b-a3b`、启动本机12345服务，再执行隔离文字验收：
 
 ```bash
 .cache/m0/venv/bin/python verify_memory.py --model

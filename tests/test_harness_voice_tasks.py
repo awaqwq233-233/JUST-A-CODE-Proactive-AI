@@ -59,6 +59,9 @@ def model_server(mode="normal", final="bo s s，电池电量为 80%。"):
                       {"id": "mock", "object": "chat.completion.chunk", "model": MODEL,
                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
                        "usage": {"prompt_tokens": 500, "completion_tokens": 30, "total_tokens": 530}}]
+            if mode == "normal":
+                chunks.insert(0, {**chunks[0], "choices": [{"index": 0, "finish_reason": None,
+                                 "delta": {"reasoning_content": "仅供模型内部使用"}}]})
             raw = ("".join("data: " + json.dumps(c) + "\n\n" for c in chunks) + "data: [DONE]\n\n").encode()
             try:
                 self.send_response(200)
@@ -110,7 +113,7 @@ def test_live_sdk_system_evidence_and_identity(installed, tmp_path, monkeypatch)
         return "电池电量：80%"
     monkeypatch.setattr("src.brain.task_runner.execute_tool", execute)
     with model_server() as (url, requests):
-        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 8192), output_dir=tmp_path)
+        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 15000), output_dir=tmp_path)
         result = job.run("查一下电池电量", info_types=("battery",), task_context={"utterance_id": "u1", "generation": 8},
                          on_tool_result=evidence.append)
     assert len(invoked) == 1 and len(requests) == 2
@@ -118,7 +121,7 @@ def test_live_sdk_system_evidence_and_identity(installed, tmp_path, monkeypatch)
     assert evidence[0]["tool_call_id"] == "call-1"
     assert "80%" in speech_summary(result, ("battery",))
     assert '"generation": 8' in result.path.read_text()
-    assert all(r["reasoning_effort"] == "none" and r["max_tokens"] == 768 for r in requests)
+    assert all(r["reasoning_effort"] == "high" and r["max_tokens"] == 2048 for r in requests)
     assert any(m["role"] == "tool" and "80%" in str(m["content"]) for m in requests[1]["messages"])
     from src.brain.agent.runner import inspect_session
     assert inspect_session(result.task_id)["actions_replayed"] is False
@@ -128,7 +131,7 @@ def test_local_proposal_only_dispatches_once_after_completion(installed, tmp_pat
     """模型的成功文字不会执行动作，完整核验后外层只派发一次并使用实际状态。"""
     executor = Executor()
     with model_server(final="已打开页面且加载完成。") as (url, requests):
-        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 8192), output_dir=tmp_path, local_executor=executor)
+        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 15000), output_dir=tmp_path, local_executor=executor)
         fields = local_instruction("打开Safari")
         result = job.run("打开Safari", local_action=fields)
     assert len(executor.calls) == 1 and len(requests) == 1
@@ -144,7 +147,7 @@ def test_bad_model_turn_never_dispatches_local_action(installed, tmp_path, mode)
     """有多调用、越权、截断或重复提议时整任务拒绝，零系统副作用。"""
     executor = Executor()
     with model_server(mode) as (url, requests):
-        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 8192), output_dir=tmp_path, local_executor=executor)
+        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 15000), output_dir=tmp_path, local_executor=executor)
         with pytest.raises(BrainError):
             job.run("打开Safari", local_action=local_instruction("打开Safari"))
     assert not executor.calls and not list(tmp_path.iterdir())
@@ -154,7 +157,7 @@ def test_cancelled_proposal_cannot_dispatch(installed, tmp_path):
     """取消模型 HTTP 等待后及时回收进程，不在迟到回复后执行动作。"""
     executor, cancelled = Executor(), threading.Event()
     with model_server("slow") as (url, requests):
-        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 8192), output_dir=tmp_path, local_executor=executor)
+        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 15000), output_dir=tmp_path, local_executor=executor)
         timer = threading.Timer(.4, cancelled.set)
         timer.start()
         try:
@@ -169,7 +172,7 @@ def test_proposal_stops_before_model_can_repeat(installed, tmp_path):
     """即使模型每次都提议相同动作，登记后拒绝进入第二步，只执行一次。"""
     executor = Executor()
     with model_server("repeat") as (url, requests):
-        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 8192), output_dir=tmp_path, local_executor=executor)
+        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 15000), output_dir=tmp_path, local_executor=executor)
         result = job.run("打开Safari", local_action=local_instruction("打开Safari"))
     assert result.status == "submitted" and len(requests) == len(executor.calls) == 1
     assert job.brain.runtime["steps"] == 1
@@ -182,7 +185,7 @@ def test_runtime_timeout_reclaims_worker_without_tools(installed, tmp_path):
              "parameters": {"type": "object", "properties": {"info_type": {"type": "string", "enum": ["battery"]}},
                             "required": ["info_type"]}}}]
     with model_server("slow") as (url, requests):
-        brain = HarnessBrain(url, lambda: 8192)
+        brain = HarnessBrain(url, lambda: 15000)
         brain.task_id, brain.run_dir = "timeout-test", tmp_path
         started = time.monotonic()
         with pytest.raises(BrainCancelled, match="超时"):
@@ -203,7 +206,7 @@ def test_cancel_after_dispatch_retains_action_evidence_without_report(installed,
             return result
     executor = CancelAfterDispatch()
     with model_server() as (url, requests):
-        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 8192), output_dir=tmp_path, local_executor=executor)
+        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 15000), output_dir=tmp_path, local_executor=executor)
         with pytest.raises(BrainCancelled):
             job.run("打开Safari", local_action=local_instruction("打开Safari"), should_stop=stopped.is_set)
     state = json.loads((job.run_dir / "state.json").read_text())
@@ -216,7 +219,7 @@ def test_unapproved_read_batch_executes_nothing(installed, tmp_path, monkeypatch
     called = []
     monkeypatch.setattr("src.brain.task_runner.execute_tool", lambda *args: called.append(args))
     with model_server("extra") as (url, requests):
-        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 8192), output_dir=tmp_path)
+        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 15000), output_dir=tmp_path)
         with pytest.raises(BrainError):
             job.run("查一下电池电量", info_types=("battery",))
     assert not called and not list(tmp_path.iterdir())
@@ -299,7 +302,7 @@ def test_default_pipeline_uses_harness_and_invalidates_late_result(installed, tm
     with model_server("slow") as (url, requests):
         def factory(base_url):
             """仅替换系统动作与容量读取，仍让管线走默认 JACBrain 构造分支。"""
-            return original(brain=HarnessBrain(base_url, lambda: 8192), output_dir=tmp_path, local_executor=executor)
+            return original(brain=HarnessBrain(base_url, lambda: 15000), output_dir=tmp_path, local_executor=executor)
         monkeypatch.setattr(production, "JACBrainTaskRunner", factory)
         callbacks = GatewayCallbacks()
         callbacks.on_task_event = lambda state, detail: events.append((state, detail))
@@ -342,7 +345,7 @@ def test_harness_website_ask_then_gui_choice_is_single_owner(installed, tmp_path
             assert url == candidate["url"] and not stop()
     executor, events, speech = Executor(), [], []
     with model_server(final="请用户确认。") as (url, requests):
-        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 8192), output_dir=tmp_path / "reports",
+        job = JACBrainTaskRunner(brain=HarnessBrain(url, lambda: 15000), output_dir=tmp_path / "reports",
                                 website_search=Search(), website_cache=WebsiteCache(tmp_path / "cache.json"), local_executor=executor)
         callbacks = GatewayCallbacks()
         callbacks.on_task_event = lambda state, detail: events.append((state, detail))

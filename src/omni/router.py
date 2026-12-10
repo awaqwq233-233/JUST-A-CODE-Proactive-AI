@@ -2,7 +2,7 @@
 import logging
 
 from src.brain.llm import LocalBrain
-from src.brain.lm_studio import check_cancelled
+from src.brain.lm_studio import MODEL, check_cancelled
 from src.tools.registry import get_tool_schemas
 from src.tools.executor import execute_tool
 from .prompts import TOOL_SYSTEM_PROMPT
@@ -40,12 +40,12 @@ def parse_call_qwen(text: str):
 class EscalationRouter:
     """保留的独立只读路由草案，Gateway 尚未接线。
 
-    与 omni 解耦：持有自己的 LocalBrain 实例（lm_studio / qwen3.6-35b），
+    与 omni 解耦：持有自己的 LocalBrain 实例（lm_studio / Qwen4 35B A3B），
     不依赖 omni 的全双工会话；因此可在任意线程独立运行（调用方负责放到后台线程）。
     """
 
     def __init__(self, backend: str = "lm_studio",
-                 lm_studio_model: str = "qwen/qwen3.6-35b-a3b"):
+                 lm_studio_model: str = MODEL):
         """核对已加载的大脑实例，不自行加载模型；须由后台线程构造。"""
         self.brain = LocalBrain(backend=backend, lm_studio_model=lm_studio_model)
 

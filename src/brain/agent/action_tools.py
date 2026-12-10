@@ -63,7 +63,7 @@ def require_approval(tools, action, detail, preview=None):
 
 
 def action_schemas(record):
-    """按用户明确选择装入工具，控制 schema 大小以适配实际8192上下文。"""
+    """按用户明确选择装入工具，控制 schema 大小以适配已加载的上下文。"""
     selected = scope(record)
     specs = []
     if selected.get('workspace'):

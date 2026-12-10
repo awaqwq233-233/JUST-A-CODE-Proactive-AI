@@ -285,10 +285,10 @@ def test_real_harness_multistep_stops_on_validated_finish(tmp_path):
     calls = [('read_source', {'source': 'T1', 'offset': 0}),
              ('write_text', {'name': '结果.txt', 'content': '用户提供测试资料。'}), finish()]
     with scripted_model(calls) as (url, requests):
-        result = AssistantTaskRunner(HarnessBrain(url, lambda: 8192), tmp_path).run('总结资料', inputs={'text': '测试资料'})
+        result = AssistantTaskRunner(HarnessBrain(url, lambda: 15000), tmp_path).run('总结资料', inputs={'text': '测试资料'})
     assert result.status == 'completed' and len(requests) == 3
     assert (result.path.parent / '结果.txt').read_text() == '用户提供测试资料。'
-    assert all(request['reasoning_effort'] == 'none' for request in requests)
+    assert all(request['reasoning_effort'] == 'high' for request in requests)
 
 
 def test_real_harness_recovers_read_precondition_and_reuses_success(tmp_path):
@@ -303,7 +303,7 @@ def test_real_harness_recovers_read_precondition_and_reuses_success(tmp_path):
     calls = [compare, ('read_source', {'source': 'F1', 'offset': 0}),
              ('read_source', {'source': 'F2', 'offset': 0}), compare, write, write, finish(citations='F1,F2')]
     with scripted_model(calls) as (url, requests):
-        result = AssistantTaskRunner(HarnessBrain(url, lambda: 8192), tmp_path / 'out').run(
+        result = AssistantTaskRunner(HarnessBrain(url, lambda: 15000), tmp_path / 'out').run(
             '比较两份文件', inputs={'files': [before, after]})
     assert result.status == 'completed' and len(requests) == 7
     assert (result.path.parent / 'summary.txt').read_text() == '由旧版改为新版。'
@@ -316,7 +316,7 @@ def test_real_harness_rejected_finish_can_recover(tmp_path):
         pytest.skip('独立SDK未安装')
     calls = [finish(), ('read_source', {'source': 'T1', 'offset': 0}), finish()]
     with scripted_model(calls) as (url, requests):
-        result = AssistantTaskRunner(HarnessBrain(url, lambda: 8192), tmp_path).run('总结资料', inputs={'text': '测试资料'})
+        result = AssistantTaskRunner(HarnessBrain(url, lambda: 15000), tmp_path).run('总结资料', inputs={'text': '测试资料'})
     assert result.status == 'completed' and len(requests) == 3
 
 

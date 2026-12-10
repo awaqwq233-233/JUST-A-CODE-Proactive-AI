@@ -29,7 +29,7 @@ Option B was approved on 2026-10-06. The three model tiers remain:
 | Tier | Runtime | Responsibility |
 | --- | --- | --- |
 | Perception and proactive judgment | MiniCPM-o-4_5, local C++ Metal | Full-duplex audio/video understanding and native voice output |
-| Local brain | qwen/qwen3.6-35b-a3b, LM Studio at 127.0.0.1:12345 | Decisions, tool calls, coding and file output |
+| Local brain | qwen/qwen4-35b-a3b, LM Studio at 127.0.0.1:12345 | Decisions, tool calls, coding and file output |
 | Cloud | OpenClaw with DeepSeek API | Complex or long-running tasks and file output |
 
 The local perception chain is J.A.C. → MiniCPM-o-Demo Gateway → Worker → llama.cpp-omni. The app connects to `ws://127.0.0.1:8006/v1/realtime?mode=video`. Repository commits, model revision and SHA256 hashes are pinned in [backend.lock.json](backend.lock.json).
@@ -48,9 +48,9 @@ The pinned Gateway limits video sessions to 300 seconds and audio sessions to 60
 
 ### JACBrain independent prototype verified on 2026-10-18
 
-The independent prototype uses official `deepseek-harness-sdk==0.2.1rc2`, its matching runtime and a J.A.C. plugin with the exact local `qwen/qwen3.6-35b-a3b`. `agent.lock.json` pins the official source tag, platform wheels and plugin SHA256. Production voice/GUI now uses the unified JACBrain task interface described below; desktop permissions remain bounded.
+The independent prototype uses official `deepseek-harness-sdk==0.2.1rc2`, its matching runtime and a J.A.C. plugin with the exact local `qwen/qwen4-35b-a3b`. `agent.lock.json` pins the official source tag, platform wheels and plugin SHA256. Production voice/GUI now uses the unified JACBrain task interface described below; desktop permissions remain bounded.
 
-`verify_agent.py` accepts an explicit workspace and two filenames, each at most 768 UTF-8 bytes. The Agent reads them, obtains a program-generated diff and submits a Chinese summary. The controller verifies tool evidence, unchanged input hashes, successful runtime shutdown and cancellation before atomically publishing the report and evidence. Default shell, filesystem and cloud tools are disabled. Tasks run serially with 120-second default deadlines, at most 8 model requests / 8 tool calls, and bounded context/output. An explicit provider maps reasoning off to `reasoning_effort="none"`; unexpected thinking output fails closed. The actual loaded model context is checked at startup, without changing models or loading settings.
+`verify_agent.py` accepts an explicit workspace and two filenames, each at most 768 UTF-8 bytes. The Agent reads them, obtains a program-generated diff and submits a Chinese summary. The controller verifies tool evidence, unchanged input hashes, successful runtime shutdown and cancellation before atomically publishing the report and evidence. Default shell, filesystem and cloud tools are disabled. Tasks run serially with 120-second default deadlines, at most 8 model requests / 8 tool calls, and bounded context/output. Load Qwen4 in LM Studio with a 15000-token context. Harness uses the smaller of the loaded context and 15000 tokens. Requests default to high reasoning. Set `JAC_BRAIN_REASONING_EFFORT` to `off`, `low`, `high` or `xhigh` before launch to select a level supported by the loaded instance. Reports and subsequent tool turns receive only final text and structured tool calls.
 
 Install through `setup_new_computer.py --only agent`; this first-stage installer supports macOS 14+ arm64 and Python 3.11. It uses hash-checked wheels, a domestic mirror with official PyPI fallback, and an isolated `.cache/agent/venv`. The plain JavaScript plugin loads directly into the bundled runtime, so no additional Node/pnpm build is needed. Session state, native extraction caches and reports remain under ignored `.cache/agent/` and `output/agent/`. `--inspect-session` restores history for inspection only, without resuming actions.
 
@@ -136,9 +136,9 @@ Existing installations must rebuild the updated combined patch. `new_computer_do
 
 ### M2a: independent Qwen brain
 
-With `qwen/qwen3.6-35b-a3b` loaded in LM Studio at `http://127.0.0.1:12345`, run `.cache/m0/venv/bin/python verify_toolcall.py` from the project root. It verifies the exact loaded instance, executes real time/battery/status queries and writes UTF-8 Markdown reports plus `verification.json` under ignored `output/m2/qwen/`. An explicit `--task` is supported but exposes only `get_system_info`; it does not enable computer actions or voice routing. No camera, microphone or speaker is opened.
+With `qwen/qwen4-35b-a3b` loaded in LM Studio at `http://127.0.0.1:12345`, run `.cache/m0/venv/bin/python verify_toolcall.py` from the project root. It verifies the exact loaded instance, executes real time/battery/status queries and writes UTF-8 Markdown reports plus `verification.json` under ignored `output/m2/qwen/`. An explicit `--task` is supported but exposes only `get_system_info`; it does not enable computer actions or voice routing. No camera, microphone or speaker is opened.
 
-LM Studio 0.4.8+ is required for the native model capability check and `reasoning_effort="none"`. The older `chat_template_kwargs` request still produced reasoning on this machine; the new setting produced zero reasoning tokens and real structured tool calls. See the [official release notes](https://lmstudio.ai/changelog/lmstudio/lmstudio-v0.4.8). Malformed arguments, unlisted tools, incomplete output, missing models, timeouts and cancellation fail explicitly. Each tool execution checks cancellation first. The agent loop returns its final answer once rather than making a second generation request. Ordinary chat still supports SSE; the independent task runner publishes a completed answer as a file.
+Use a version of LM Studio that serves Qwen4 and exposes vision, tool use and the selected reasoning level in its native model list. The existing local image input uses the same model. Malformed arguments, unlisted tools, incomplete output, missing models, timeouts and cancellation fail explicitly. Each tool execution checks cancellation first. The agent loop returns its final answer once rather than making a second generation request. Ordinary chat still supports SSE; the independent task runner publishes a completed answer as a file.
 
 The three native validation cases completed in 2.02 / 1.69 / 6.04 seconds, each with one real tool call. These are standalone Qwen measurements, not concurrent MiniCPM/Qwen or live voice performance. macOS memory reports use `vm_stat`'s actual page size and label active+wired pages separately from total memory usage. No new runtime dependency is needed; the installer checks the independent Qwen imports without network or device access.
 
@@ -195,7 +195,7 @@ J.A.C. 是一个本地优先的多模态主动 AI 管家，灵感来自 JARVIS�
 | 层级 | 运行位置 | 职责 |
 | --- | --- | --- |
 | MiniCPM-o-4_5 感知和主动判断 | 本地 C++ Metal | 全双工音视频理解、主动介入、原生语音输出 |
-| qwen/qwen3.6-35b-a3b 本地大脑 | LM Studio 127.0.0.1:12345 | 复杂决策、工具调用、控制电脑、文件输出 |
+| qwen/qwen4-35b-a3b 本地大脑 | LM Studio 127.0.0.1:12345 | 复杂决策、工具调用、控制电脑、文件输出 |
 | 云端 OpenClaw | 服务器接入 DeepSeek API | 复杂或长时间任务、文件输出 |
 
 第一层客户端连接 `ws://127.0.0.1:8006/v1/realtime?mode=video`，经 Worker 调用 C++ 引擎。固定 commit、模型 revision、SHA256 与端口见 [backend.lock.json](backend.lock.json)。
@@ -210,9 +210,9 @@ J.A.C. 是一个本地优先的多模态主动 AI 管家，灵感来自 JARVIS�
 
 ### JACBrain Agent 独立原型已验证（2026-10-18）
 
-独立原型已接通官方 `deepseek-harness-sdk==0.2.1rc2`、同版本运行时和 J.A.C. 专用插件，继续使用本机精确 `qwen/qwen3.6-35b-a3b`。`agent.lock.json` 锁定官方源码标签、平台 wheel 和插件 SHA256。生产语音/GUI 已使用下述统一 JACBrain 任务接口，桌面权限保持原边界。
+独立原型已接通官方 `deepseek-harness-sdk==0.2.1rc2`、同版本运行时和 J.A.C. 专用插件，继续使用本机精确 `qwen/qwen4-35b-a3b`。`agent.lock.json` 锁定官方源码标签、平台 wheel 和插件 SHA256。生产语音/GUI 已使用下述统一 JACBrain 任务接口，桌面权限保持原边界。
 
-`verify_agent.py` 接收显式工作目录和两个文件名，每份最多 768 UTF-8 字节。Agent 实际读取、取得程序生成的逐行差异、提交中文摘要；控制器复核工具证据、输入哈希、运行时正常落盘关闭和取消状态后，原子发布报告及证据。禁用默认 shell、文件系统及云端工具。单任务串行，默认 120 秒、最多 8 次模型请求/8 次工具调用，并限制上下文与输出。专用 provider 将关闭思考映射为 `reasoning_effort="none"`，意外思考输出明确失败；启动时读取实际加载容量，不自动换模型或改加载参数。
+`verify_agent.py` 接收显式工作目录和两个文件名，每份最多 768 UTF-8 字节。Agent 实际读取、取得程序生成的逐行差异、提交中文摘要；控制器复核工具证据、输入哈希、运行时正常落盘关闭和取消状态后，原子发布报告及证据。禁用默认 shell、文件系统及云端工具。单任务串行，默认 120 秒、最多 8 次模型请求/8 次工具调用，并限制上下文与输出。在 LM Studio 中以 15000 token 上下文加载 Qwen4。Harness 读取实例容量并取其与 15000 的较小值。思考默认 `high`，启动前可用 `JAC_BRAIN_REASONING_EFFORT` 选择 `off`、`low`、`high` 或 `xhigh`。报告与后续工具回合只接收最终回答及结构化工具调用。
 
 安装入口为 `setup_new_computer.py --only agent`，首版支持 macOS 14+ arm64 / Python 3.11，全部 wheel 校验 SHA256，国内镜像失败回退官方源。环境独立放入 `.cache/agent/venv`；纯 JavaScript 插件由捆绑运行时直接加载，无需额外 Node/pnpm 构建。状态、原生组件缓存与报告均在忽略的 `.cache/agent/`、`output/agent/`。`--inspect-session` 仅恢复历史供检查，不重放或继续旧动作。
 
@@ -298,9 +298,9 @@ GUI 独立显示用户原话、任务进度，完成后可点“打开最新报�
 
 ### M2a：独立 Qwen 大脑
 
-在 LM Studio 加载精确实例 `qwen/qwen3.6-35b-a3b` 并启动 `http://127.0.0.1:12345` 后，从项目根运行 `.cache/m0/venv/bin/python verify_toolcall.py`。脚本核对已加载实例，真实查询时间、电池和系统状态，生成 UTF-8 Markdown 报告及 `verification.json`，默认保存在已忽略的 `output/m2/qwen/`。支持显式 `--task`，但仅开放 `get_system_info`；该脚本是独立终端验收入口，生产 GUI/语音路由由上述 M2b 提供。脚本不打开摄像头、麦克风或扬声器。
+在 LM Studio 加载精确实例 `qwen/qwen4-35b-a3b` 并启动 `http://127.0.0.1:12345` 后，从项目根运行 `.cache/m0/venv/bin/python verify_toolcall.py`。脚本核对已加载实例，真实查询时间、电池和系统状态，生成 UTF-8 Markdown 报告及 `verification.json`，默认保存在已忽略的 `output/m2/qwen/`。支持显式 `--task`，但仅开放 `get_system_info`；该脚本是独立终端验收入口，生产 GUI/语音路由由上述 M2b 提供。脚本不打开摄像头、麦克风或扬声器。
 
-需要 LM Studio 0.4.8+。本机旧 `chat_template_kwargs` 仍产生思考，现统一使用实测有效的 `reasoning_effort="none"`；不把思考正文恢复为答案，不回退其他模型。畸形参数、任务白名单外工具、截断响应、未加载模型、超时与取消明确失败。每次执行工具前检查取消；最终回答直接交付一次，不重复请求。普通聊天仍支持 SSE，独立任务完成后发布报告文件。
+使用支持 Qwen4 的 LM Studio 版本，原生模型清单须声明视觉、工具和所选思考档位。已有本机图片入口使用同一个模型。畸形参数、任务白名单外工具、截断响应、未加载模型、超时与取消明确失败。每次执行工具前检查取消；最终回答直接交付一次，不重复请求。普通聊天仍支持 SSE，独立任务完成后发布报告文件。
 
 真实三项验证各调用一次工具，耗时 2.02 / 1.69 / 6.04 秒；它们只代表独立 Qwen，不代表双模型并行或语音升级延迟。内存查询改用 `vm_stat` 实际页大小，明确活跃与有线页合计不等于完整占用。复用已有 httpx，无新增依赖；安装自检已加入大脑/任务模块。M2b 已接入上述旁路与路由，真机文字结果已获用户确认；原生任务结果播报现已接入。
 
