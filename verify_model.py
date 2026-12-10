@@ -4,11 +4,11 @@ from src.brain.lm_studio import LMStudioClient, BrainError
 
 
 def verify():
-    """验证已加载目标与零思考回答，不回退 Ollama 或清单首项。"""
+    """验证已加载目标与最终回答，不回退 Ollama 或清单首项。"""
     try:
         client = LMStudioClient()
         print(f'[模型] {client.require_loaded_model()}')
-        reply = client.complete([{'role': 'user', 'content': '用一句简体中文介绍你自己。'}], max_tokens=256)
+        reply = client.complete([{'role': 'user', 'content': '用一句简体中文介绍你自己。'}], max_tokens=1024)
         print(reply.content)
         print('[通过] Qwen 独立大脑可用；Gateway 语音任务与原生播报须通过各自闭环验证。')
         return 0

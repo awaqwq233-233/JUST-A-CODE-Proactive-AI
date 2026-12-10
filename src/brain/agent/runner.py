@@ -16,13 +16,14 @@ from urllib.parse import urlsplit
 import uuid
 
 from .boundary import AgentRefused, TaskBoundary, atomic_json, open_directory
+from ..model_config import CONTEXT_LIMIT, harness_output_limit, reasoning_effort, supports_brain
 from .profile import MODEL, ROOT, build_patch
 
 CACHE = ROOT / ".cache/agent"
 
 
 def loaded_context(base_url="http://127.0.0.1:12345"):
-    """只读取本机原生清单，核对精确已加载实例及实际上下文/工具/关闭思考能力。"""
+    """只读取本机原生清单，核对精确已加载实例、实际上下文和模型能力。"""
     url = urlsplit(base_url)
     if (url.scheme != "http" or url.hostname not in {"127.0.0.1", "localhost", "::1"}
             or url.username or url.password or url.query or url.fragment or url.path not in {"", "/"}):
@@ -36,8 +37,8 @@ def loaded_context(base_url="http://127.0.0.1:12345"):
             if instance.get("id") != MODEL or model.get("key") != MODEL:
                 continue
             caps = model.get("capabilities", {})
-            if not caps.get("trained_for_tool_use") or "off" not in caps.get("reasoning", {}).get("allowed_options", []):
-                raise AgentRefused("精确模型未声明工具和关闭思考能力")
+            if not supports_brain(caps, reasoning_effort()):
+                raise AgentRefused("精确模型未声明视觉、工具或所选思考档位")
             length = instance.get("config", {}).get("context_length")
             if type(length) is not int or length < 4096:
                 raise AgentRefused("无法确认已加载模型上下文，或容量不足 4096")
@@ -136,7 +137,8 @@ def child_environment(boundary, server, context):
     """仅传必需系统变量和本机工具凭据，不继承云端密钥、代理或 Node 注入。"""
     env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "TMPDIR", "LANG") if key in os.environ}
     env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONPATH=str(ROOT),
-               JAC_OWNER_PID=str(os.getpid()), JAC_LOCAL_KEY="local-no-secret", JAC_CONTEXT_LIMIT=str(min(context, 8192)),
+               JAC_OWNER_PID=str(os.getpid()), JAC_LOCAL_KEY="local-no-secret", JAC_CONTEXT_LIMIT=str(min(context, CONTEXT_LIMIT)),
+               JAC_BRAIN_REASONING_EFFORT=reasoning_effort(), JAC_MAX_TOKENS=str(harness_output_limit(context)),
                JAC_TOOL_URL=f"http://127.0.0.1:{server.server_port}", JAC_TOOL_TOKEN=server.token,
                NO_PROXY="127.0.0.1,localhost", DO_NOT_TRACK="1", XDG_CACHE_HOME=str(CACHE / "native-cache"), PKG_NATIVE_CACHE_PATH=str(CACHE / "native-cache"))
     return env
@@ -180,8 +182,8 @@ def run_comparison(workspace, before, after, *, output=ROOT / "output/agent", ti
             atomic_json(patch, build_patch(context))
             config = {"dsh_home": str(run_dir / "home"), "profile": "sdk-minimal",
                       "patches": [str(patch)], "cwd": boundary.workspace, "runtime_cwd": str(ROOT),
-                      "provider": "jac-local", "model": MODEL, "reasoning_effort": "off",
-                      "max_tokens": 768, "request_timeout_seconds": min(timeout, 90),
+                      "provider": "jac-local", "model": MODEL, "reasoning_effort": reasoning_effort(),
+                      "max_tokens": harness_output_limit(context), "request_timeout_seconds": min(timeout, 90),
                       "initialize_timeout_seconds": 20, "shutdown_timeout_seconds": 1,
                       "session_id": task_id}
             atomic_json(run_dir / "worker.json", config)

@@ -1,5 +1,6 @@
 /** 生产任务插件：只加载本次授权 schema，完整模型回合经 Python 核验后才释放。 */
 import { readFileSync } from 'node:fs';
+import { visibleStream } from './visible_stream.mjs';
 export const name = 'jac-tools';
 export const inject = ['tools', 'llm'];
 
@@ -41,11 +42,13 @@ export function apply(ctx) {
     });
   }
   ctx.tools.guard(exec => allowed.includes(exec.name) ? undefined : 'JAC unauthorized tool');
-  let steps = 0, tokens = 0, bytes = 0;
+  let steps = 0, tokens = 0;
+  const outputBudget = { bytesLeft: 262144 };
   /** 缓冲整个流，校验 finish 与整批参数后才让 Harness 执行任何工具。 */
   ctx.on('llm/stream', async function* (options, next) {
-    if (options.provider !== 'jac-local' || options.model !== 'qwen/qwen3.6-35b-a3b'
-        || options.reasoningEffort !== 'off' || options.maxTokens !== 768
+    if (options.provider !== 'jac-local' || options.model !== 'qwen/qwen4-35b-a3b'
+        || options.reasoningEffort !== process.env.JAC_BRAIN_REASONING_EFFORT
+        || options.maxTokens !== Number(process.env.JAC_MAX_TOKENS)
         || ++steps > config.max_steps) throw new Error('JAC model contract or step budget');
     if ((options.tools || []).some(tool => !allowed.includes(tool.name)))
       throw new Error('JAC unexpected schema');
@@ -54,13 +57,10 @@ export function apply(ctx) {
     const estimate = config.domain === 'assistant'
       ? Math.ceil(input.replace(/[^\x00-\x7f]/g, '').length / 2) + (input.match(/[^\x00-\x7f]/g) || []).length * 2
       : Buffer.byteLength(input);
-    if (estimate > Number(process.env.JAC_CONTEXT_LIMIT) - 1536) throw new Error('JAC context budget');
+    if (estimate > Number(process.env.JAC_CONTEXT_LIMIT) - options.maxTokens - 768) throw new Error('JAC context budget');
     const chunks = [], calls = [];
     let finish;
-    for await (const chunk of next()) {
-      if ((chunk.type === 'reasoning-delta' && chunk.text)
-          || (chunk.type === 'block-end' && chunk.block.type === 'reasoning')
-          || (chunk.type === 'usage' && chunk.usage.reasoningTokens)) throw new Error('JAC reasoning enabled');
+    for await (const chunk of visibleStream(next(), outputBudget)) {
       if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') {
         calls.push({ id: chunk.block.id, name: chunk.block.name, arguments: JSON.parse(chunk.block.arguments) });
       }
@@ -69,8 +69,6 @@ export function apply(ctx) {
           + (chunk.usage.cacheReadTokens || 0) + (chunk.usage.cacheWriteTokens || 0));
         if (tokens > (config.domain === 'assistant' ? 64000 : 24000)) throw new Error('JAC token budget');
       }
-      bytes += Buffer.byteLength(JSON.stringify(chunk));
-      if (bytes > 262144) throw new Error('JAC output budget');
       if (finish) throw new Error('JAC data after finish');
       if (chunk.type === 'finish') finish = chunk.reason.kind;
       chunks.push(chunk);

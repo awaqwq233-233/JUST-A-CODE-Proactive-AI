@@ -112,3 +112,6 @@ data/memory/
 memory-data/
 memory-private/
 **/memory-v2/
+
+# 本地变更日志入口，共用仓库根目录的 CHANGELOG.md
+/docs/

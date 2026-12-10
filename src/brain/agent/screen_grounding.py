@@ -24,7 +24,7 @@ def locate(tools, app, description):
         {'role': 'user', 'content': [
             {'type': 'text', 'text': f"定位目标中心：{description}。返回0到1000归一化坐标。"},
             {'type': 'image_url', 'image_url': {'url': 'data:image/jpeg;base64,'+picture['image']}}]}],
-        max_tokens=128, temperature=0, should_stop=tools.should_stop)
+        max_tokens=1024, temperature=0, should_stop=tools.should_stop)
     content = reply.content.strip()
     if content.startswith('```json\n') and content.endswith('\n```'):
         content = content[8:-4]

@@ -14,6 +14,7 @@ from src.brain.lm_studio import BrainCancelled, BrainError, LMStudioClient, chec
 from src.brain.task_runner import BrainTaskRunner
 from src.tools.validation import validate_arguments
 from .boundary import atomic_json
+from ..model_config import harness_output_limit, reasoning_effort
 from .profile import ROOT, MODEL, build_patch
 from .runner import CACHE, ToolServer, child_environment, loaded_context, serial_task, stop_child
 
@@ -240,7 +241,7 @@ class HarnessBrain:
                                        "proposal_only": execute is None, "domain": domain, "stop_tool": stop_tool})
             config = {"dsh_home": str(self.run_dir / "home"), "profile": "sdk-minimal", "patches": [str(patch)],
                       "cwd": str(self.run_dir), "runtime_cwd": str(ROOT), "provider": "jac-local", "model": MODEL,
-                      "reasoning_effort": "off", "max_tokens": 768, "request_timeout_seconds": min(timeout, 90),
+                      "reasoning_effort": reasoning_effort(), "max_tokens": harness_output_limit(context), "request_timeout_seconds": min(timeout, 90),
                       "initialize_timeout_seconds": 10, "shutdown_timeout_seconds": 1, "session_id": self.task_id,
                       "prompt": prompt, "production": True}
             atomic_json(self.run_dir / "worker.json", config)

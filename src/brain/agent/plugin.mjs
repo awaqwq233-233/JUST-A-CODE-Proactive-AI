@@ -1,4 +1,5 @@
 /** J.A.C. 专用插件：模型只能访问三项有界文本工具；本机 Python 持有权限真源。 */
+import { visibleStream } from './visible_stream.mjs';
 export const name = 'jac-tools';
 export const inject = ['tools', 'llm'];
 const allowed = ['jac_read_text', 'jac_compare_texts', 'jac_stage_report'];
@@ -37,30 +38,26 @@ export function apply(ctx) {
   }
   /** 拒绝通过隐藏或未来新增工具绕过 JAC 工具边界。 */
   ctx.tools.guard(exec => allowed.includes(exec.name) ? undefined : 'JAC tool not authorized');
-  let steps = 0, tokens = 0, bytes = 0;
-  /** 每次推理前核验模型和工具，拒绝思考输出并限制完整任务预算。 */
+  let steps = 0, tokens = 0;
+  const outputBudget = { bytesLeft: 262144 };
+  /** 每次推理前核验模型和工具，隔离思考正文并限制完整任务预算。 */
   ctx.on('llm/stream', async function* (options, next) {
-    if (options.provider !== 'jac-local' || options.model !== 'qwen/qwen3.6-35b-a3b'
-        || options.reasoningEffort !== 'off' || options.maxTokens !== 768)
+    if (options.provider !== 'jac-local' || options.model !== 'qwen/qwen4-35b-a3b'
+        || options.reasoningEffort !== process.env.JAC_BRAIN_REASONING_EFFORT
+        || options.maxTokens !== Number(process.env.JAC_MAX_TOKENS))
       throw new Error('JAC model contract mismatch');
     if (++steps > 8 || tokens > 24000) throw new Error('JAC model budget exceeded');
     if ((options.tools || []).some(tool => !allowed.includes(tool.name)))
       throw new Error('JAC unexpected tool schema');
     // UTF-8 字节数作为保守容量门槛；不把字符数冒充模型 tokenizer 的精确计数。
-    if (Buffer.byteLength(JSON.stringify({messages: options.messages, tools: options.tools, system: options.system})) > Number(process.env.JAC_CONTEXT_LIMIT) - 1536)
+    if (Buffer.byteLength(JSON.stringify({messages: options.messages, tools: options.tools, system: options.system})) > Number(process.env.JAC_CONTEXT_LIMIT) - options.maxTokens - 768)
       throw new Error('JAC context budget exceeded');
-    for await (const chunk of next()) {
-      if ((chunk.type === 'reasoning-delta' && chunk.text)
-          || (chunk.type === 'block-end' && chunk.block.type === 'reasoning')
-          || (chunk.type === 'usage' && chunk.usage.reasoningTokens))
-        throw new Error('JAC reasoning was not disabled');
+    for await (const chunk of visibleStream(next(), outputBudget)) {
       if (chunk.type === 'usage') {
         tokens += chunk.usage.totalTokens ?? (chunk.usage.inputTokens + chunk.usage.outputTokens
           + (chunk.usage.cacheReadTokens || 0) + (chunk.usage.cacheWriteTokens || 0));
         if (tokens > 24000) throw new Error('JAC token budget exceeded');
       }
-      bytes += Buffer.byteLength(JSON.stringify(chunk));
-      if (bytes > 262144) throw new Error('JAC output budget exceeded');
       yield chunk;
     }
   });

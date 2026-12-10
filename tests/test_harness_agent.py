@@ -208,6 +208,9 @@ def fake_model(mode="normal"):
                       dict(id="mock", object="chat.completion.chunk", model=MODEL,
                            choices=[dict(index=0, delta={}, finish_reason=finish)],
                            usage={"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120})]
+            if mode == "normal":
+                chunks.insert(0, {**chunks[0], "choices": [{"index": 0, "finish_reason": None,
+                                 "delta": {"reasoning_content": "仅供模型内部使用"}}]})
             raw = ("".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks)
                    + "data: [DONE]\n\n").encode()
             try:
@@ -240,15 +243,16 @@ def test_real_sdk_wire_and_failures(tmp_path, monkeypatch, mode):
     with fake_model("slow" if mode == "cancel" else mode) as (endpoint, requests):
         monkeypatch.setattr(runner, "build_patch", lambda context: build_patch(context, endpoint))
         result = runner.run_comparison(tmp_path, "a.txt", "b.txt", output=tmp_path / "reports",
-                                      context_reader=lambda: 8192, timeout=0.8 if mode == "slow" else 20,
+                                      context_reader=lambda: 15000, timeout=0.8 if mode == "slow" else 20,
                                       should_stop=lambda: mode == "cancel" and time.monotonic() - started > 0.8)
     if mode == "normal":
         assert result["status"] == "completed", result
         assert len(requests) == 5
         for request in requests:
+            assert "仅供模型内部使用" not in json.dumps(request["messages"], ensure_ascii=False)
             assert request["model"] == MODEL
-            assert request["reasoning_effort"] == "none"
-            assert request["max_tokens"] == 768
+            assert request["reasoning_effort"] == "high"
+            assert request["max_tokens"] == 2048
             assert {tool["function"]["name"] for tool in request["tools"]} == set(TOOLS)
             assert request["messages"][0]["role"] == "system"
         restored = runner.inspect_session(result["task_id"])
@@ -303,3 +307,16 @@ def test_false_completion_and_tool_auth(boundary, tmp_path):
         finally:
             server.shutdown()
             thread.join()
+
+
+@pytest.mark.parametrize("loaded,expected", [(8192, 8192), (15000, 15000), (15104, 15000)])
+def test_context_window_matches_plugin_guard(loaded, expected, boundary):
+    """LM Studio 可对齐加载长度，provider 和插件都取目标与实际窗口的较小值。"""
+    patch = build_patch(loaded)
+    provider = patch[-1]["insert"][0]["config"]["providers"]["jac-local"]
+    model = provider["models"][0]
+    with runner.ToolServer(boundary) as server:
+        env = runner.child_environment(boundary, server, loaded)
+    assert model["contextWindow"] == int(env["JAC_CONTEXT_LIMIT"]) == expected
+    assert model["maxTokens"] == int(env["JAC_MAX_TOKENS"])
+    assert model["input"] == ["text", "image"]

@@ -1,4 +1,4 @@
-"""本机 LM Studio 契约：精确模型、零思考输出、有限请求与协作取消。"""
+"""本机 LM Studio 契约：精确模型、分离思考与回答、有限请求与协作取消。"""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-MODEL = "qwen/qwen3.6-35b-a3b"
+from .model_config import MODEL, REASONING_EFFORTS, reasoning_effort, supports_brain
 
 
 class BrainError(RuntimeError):
@@ -57,21 +57,23 @@ class LMStudioClient:
         self.base_url, self.model = base_url.rstrip("/"), model
         self.timeout, self.transport = timeout, transport
         self.last_usage = {}
+        self.reasoning_effort = reasoning_effort()
 
     def require_loaded_model(self):
-        """通过原生清单核对目标实例已加载且支持工具和关闭思考。"""
+        """通过原生清单核对目标实例已加载且支持视觉、工具和所选思考档位。"""
         try:
             with httpx.Client(trust_env=False, transport=self.transport, timeout=5) as client:
                 response = client.get(self.base_url + "/api/v1/models")
                 response.raise_for_status()
                 models = response.json()["models"]
             for model in models:
+                if self.model == MODEL and model.get("key") != MODEL:
+                    continue
                 for instance in model.get("loaded_instances", []):
                     if instance.get("id") == self.model:
                         caps = model.get("capabilities", {})
-                        if (not caps.get("trained_for_tool_use")
-                                or "off" not in caps.get("reasoning", {}).get("allowed_options", [])):
-                            raise BrainError("目标模型未声明工具或关闭思考能力")
+                        if not supports_brain(caps, self.reasoning_effort):
+                            raise BrainError("目标模型未声明视觉、工具或所选思考档位")
                         return self.model
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
             raise BrainError("无法核对 LM Studio 已加载模型；需要支持 /api/v1/models 的版本") from exc
@@ -80,7 +82,7 @@ class LMStudioClient:
     def payload(self, messages, temperature, max_tokens, tools=None, stream=False):
         """统一使用实测有效的 reasoning_effort，尊重调用者的 token 上限。"""
         body = dict(model=self.model, messages=messages, temperature=temperature,
-                    max_tokens=max_tokens, stream=stream, reasoning_effort="none")
+                    max_tokens=max_tokens, stream=stream, reasoning_effort=REASONING_EFFORTS[self.reasoning_effort])
         if tools:
             body.update(tools=tools, tool_choice="auto")
         return body
@@ -92,9 +94,6 @@ class LMStudioClient:
             choice = data["choices"][0]
             message = choice["message"]
             usage = data.get("usage") or {}
-            reasoning_tokens = (usage.get("completion_tokens_details") or {}).get("reasoning_tokens", 0)
-            if message.get("reasoning_content") or reasoning_tokens:
-                raise BrainError("关闭思考未生效，拒绝将思考内容当作任务结果")
             content = message.get("content") or ""
             calls = message.get("tool_calls") or []
             if not isinstance(content, str) or not isinstance(calls, list):
@@ -144,12 +143,12 @@ class LMStudioClient:
         return asyncio.run(self.acomplete(messages, temperature, max_tokens, tools, should_stop))
 
     def stream(self, messages, temperature=0.2, max_tokens=1024):
-        """保留普通聊天 SSE；要求完整结束、零思考，流连接退出时释放。"""
+        """保留普通聊天 SSE；仅输出回答并要求完整结束，流连接退出时释放。"""
         body = self.payload(messages, temperature, max_tokens, stream=True)
         deadline, finished, received = time.monotonic() + self.timeout, False, False
         try:
             with httpx.Client(trust_env=False, transport=self.transport,
-                              timeout=httpx.Timeout(min(self.timeout, 15), connect=5)) as client:
+                              timeout=httpx.Timeout(self.timeout, connect=5)) as client:
                 with client.stream("POST", self.base_url + "/v1/chat/completions", json=body) as response:
                     response.raise_for_status()
                     for line in response.iter_lines():
@@ -163,8 +162,8 @@ class LMStudioClient:
                         event = json.loads(raw)
                         for choice in event.get("choices", []):
                             delta = choice.get("delta") or {}
-                            if delta.get("reasoning_content") or delta.get("tool_calls"):
-                                raise BrainError("普通聊天流返回了思考或工具请求")
+                            if delta.get("tool_calls"):
+                                raise BrainError("普通聊天流返回了工具请求")
                             if choice.get("finish_reason") is not None:
                                 if choice["finish_reason"] != "stop":
                                     raise BrainError("大脑文本流被截断")

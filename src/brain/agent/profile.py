@@ -1,8 +1,9 @@
 """固定 Harness 版本及本机 Qwen 的最小权限配置。"""
 from pathlib import Path
 
+from ..model_config import MODEL, CONTEXT_LIMIT, harness_output_limit, REASONING_EFFORTS
+
 ROOT = Path(__file__).resolve().parents[3]
-MODEL = "qwen/qwen3.6-35b-a3b"
 VERSION = "0.2.1rc2"
 TOOLS = ("jac_read_text", "jac_compare_texts", "jac_stage_report")
 
@@ -30,10 +31,9 @@ def build_patch(context_length, endpoint="http://127.0.0.1:12345/v1", *, persona
                     "compat": {"supportsStore": False, "supportsDeveloperRole": False,
                                "supportsReasoningEffort": True, "maxTokensField": "max_tokens",
                                "thinkingFormat": "openai"},
-                    "models": [{"id": MODEL, "contextWindow": context_length,
-                                "maxTokens": 768, "input": ["text"],
-                                # 上游要求至少一个非 off 声明；插件只允许实际选择 off。
-                                "reasoningEfforts": {"off": "none", "high": "high"}}]}}}},
+                    "models": [{"id": MODEL, "contextWindow": min(context_length, CONTEXT_LIMIT),
+                                "maxTokens": harness_output_limit(context_length), "input": ["text", "image"],
+                                "reasoningEfforts": REASONING_EFFORTS}]}}}},
             {"id": "jac-tools", "name": str(ROOT / "src/brain/agent" / plugin)},
         ]}]
     return patch

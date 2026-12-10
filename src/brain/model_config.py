@@ -1,0 +1,26 @@
+"""直连客户端和独立 Harness 共用的本机大脑配置，无第三方依赖。"""
+import os
+
+MODEL = "qwen/qwen4-35b-a3b"
+CONTEXT_LIMIT = 15000
+REASONING_EFFORTS = {"off": "none", "low": "low", "high": "high", "xhigh": "xhigh"}
+
+
+def reasoning_effort():
+    """读取 J.A.C. 思考档位，拼写有误时明确报错。"""
+    effort = os.environ.get("JAC_BRAIN_REASONING_EFFORT", "high")
+    if effort not in REASONING_EFFORTS:
+        raise ValueError("JAC_BRAIN_REASONING_EFFORT 可选 off、low、high、xhigh")
+    return effort
+
+
+def supports_brain(capabilities, effort):
+    """核对 LM Studio 声明的视觉、工具调用和所选原生思考档位。"""
+    return (capabilities.get("vision") is True
+            and capabilities.get("trained_for_tool_use") is True
+            and effort in capabilities.get("reasoning", {}).get("allowed_options", []))
+
+
+def harness_output_limit(context_length):
+    """小上下文沿用原输出预算，完整窗口为思考和工具参数预留更多生成空间。"""
+    return 768 if context_length <= 8192 else 2048

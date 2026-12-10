@@ -29,22 +29,22 @@ def call(info_type="time", name="get_system_info", identifier="one"):
             "function": {"name": name, "arguments": json.dumps({"info_type": info_type})}}
 
 
-def test_request_disables_reasoning_and_preserves_token_limit():
+def test_request_uses_high_reasoning_and_preserves_token_limit():
     """小 token 上限不能被偷偷扩大；真实请求不能带无效旧思考参数。"""
     def handle(request):
         """检查网络边界并返回可交付内容。"""
         body = json.loads(request.content)
-        assert body["reasoning_effort"] == "none"
+        assert body["reasoning_effort"] == "high"
         assert "chat_template_kwargs" not in body
         assert body["max_tokens"] == 100 and body["model"] == MODEL
-        return httpx.Response(200, json=response())
+        return httpx.Response(200, json=response(reasoning="内部推理"))
 
     client = LMStudioClient(transport=httpx.MockTransport(handle))
     assert client.complete([{"role": "user", "content": "查询"}], max_tokens=100).content == "真实回答"
 
 
 @pytest.mark.parametrize("data", [
-    response(reasoning="不能交付的思考"), response(content="", finish="stop"),
+    response(content="", reasoning="不能交付的思考"), response(content="", finish="stop"),
     response(content="截断", finish="length"), response(calls=[call()], finish="length"),
     {"choices": []}, response(content=23),
 ])
@@ -60,7 +60,7 @@ def test_requires_exact_loaded_model(loaded):
     def handle(request):
         """提供包含干扰模型的原生清单。"""
         entry = {"key": MODEL, "loaded_instances": [{"id": MODEL}] if loaded else [],
-                 "capabilities": {"trained_for_tool_use": True, "reasoning": {"allowed_options": ["off", "on"]}}}
+                 "capabilities": {"vision": True, "trained_for_tool_use": True, "reasoning": {"allowed_options": ["low", "high"]}}}
         return httpx.Response(200, json={"models": [
             {"loaded_instances": [{"id": "qwen/similar-model"}], "capabilities": {}}, entry]})
 
@@ -242,3 +242,31 @@ def test_memory_uses_vm_stat_page_size(monkeypatch):
     monkeypatch.setattr(system_info.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(system_info.subprocess, "run", command)
     assert "1.0 GiB / 共 16.0 GiB" in system_info._get_memory()
+
+
+@pytest.mark.parametrize("selected,wire", [("off", "none"), ("low", "low"), ("xhigh", "xhigh")])
+def test_reasoning_effort_override(monkeypatch, selected, wire):
+    """所选原生档位映射为 Chat Completions 的对应请求值。"""
+    monkeypatch.setenv("JAC_BRAIN_REASONING_EFFORT", selected)
+    assert LMStudioClient().payload([], 0, 100)["reasoning_effort"] == wire
+
+
+def test_stream_discards_reasoning_and_keeps_final_text():
+    """同一 SSE 增量同时含有思考和回答时只交付回答。"""
+    lines = [
+        {"choices": [{"delta": {"reasoning_content": "不可见"}}]},
+        {"choices": [{"delta": {"reasoning_content": "仍不可见", "content": "答复"}, "finish_reason": "stop"}]},
+    ]
+    stream = "".join("data: " + json.dumps(line) + "\n\n" for line in lines) + "data: [DONE]\n\n"
+    client = LMStudioClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, text=stream)))
+    assert list(client.stream([])) == ["答复"]
+
+
+def test_requires_selected_effort_before_start():
+    """模型只声明开关时，拒绝把普通开启当作 high 档。"""
+    entry = {"key": MODEL, "loaded_instances": [{"id": MODEL}],
+             "capabilities": {"vision": True, "trained_for_tool_use": True,
+                              "reasoning": {"allowed_options": ["off", "on"]}}}
+    client = LMStudioClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={"models": [entry]})))
+    with pytest.raises(BrainError, match="档位"):
+        client.require_loaded_model()

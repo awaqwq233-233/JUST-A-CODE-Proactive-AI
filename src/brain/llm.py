@@ -9,7 +9,7 @@ import platform
 import base64
 import time
 
-from .lm_studio import LMStudioClient, BrainError, check_cancelled
+from .lm_studio import MODEL, LMStudioClient, BrainError, check_cancelled
 from src.tools.validation import validate_arguments
 from dataclasses import dataclass, field
 
@@ -82,7 +82,7 @@ class LocalBrain:
         self.active_model_id = None
         self._explicit_lm_model = lm_studio_model
         # 当前本机实例须精确匹配，不依赖模型列表的排列顺序。
-        self.brain_model_name = "qwen/qwen3.6-35b-a3b"
+        self.brain_model_name = MODEL
 
         self.lm_client = LMStudioClient(lm_studio_url, lm_studio_model or self.brain_model_name)
         self.lm_studio_url = self.lm_client.base_url + "/v1/chat/completions"
