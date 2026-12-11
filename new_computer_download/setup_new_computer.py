@@ -497,8 +497,8 @@ def step_verify(args):
     log(f"[自检] ffmpeg：{'找到 ' + found if found else '未找到（请检查步骤 3）'}")
 
     # 模型由外部软件（LM Studio / Voicebox）管理，项目内不再落盘模型文件，
-    # 故不再做本地模型自检；运行前请确保对应外部软件已加载所需模型（见 READMEfirst.md）。
-    log("[自检] 模型由外部软件管理，跳过本地模型文件检查（详见 READMEfirst.md）。")
+    # 故不再做本地模型自检；运行前请确保对应外部软件已加载所需模型（见 docs/INSTALL.md）。
+    log("[自检] 模型由外部软件管理，跳过本地模型文件检查（详见 docs/INSTALL.md）。")
     return True
 
 
@@ -603,7 +603,7 @@ def step_m0(args):
         return False
     log("[自检通过] Gateway、GUI、后端控制和独立 Qwen 依赖已就绪；未联网或打开设备。")
     log(f"GUI 启动：{m0_python} {os.path.join(PROJECT_ROOT, 'main.py')} --gateway --gui")
-    log("仍须按 READMEfirst.md 配置仓库外模型并启动固定版本后端。")
+    log("仍须按 docs/INSTALL.md 配置仓库外模型并启动固定版本后端。")
     log("音色前端资源安装：prepare_native_voice.py --model-dir <GGUF目录>/voice-frontend --download-models --self-test")
     log(f"Qwen 独立只读验证：{m0_python} {os.path.join(PROJECT_ROOT, 'verify_toolcall.py')}")
     if not args.skip_transcription_model:

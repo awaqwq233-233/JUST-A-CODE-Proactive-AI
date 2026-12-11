@@ -1,4 +1,6 @@
-# J.A.C. Setup Guide
+# J.A.C. 桌面基线安装与分项验证 / Setup Guide
+
+新电脑从[主页的逐步安装](../README.md#install)开始。本文提供已交付组件的分项说明、旧版本升级与诊断。除明确切换目录的步骤，命令均从仓库根目录执行。胸前手机、百炼实时语音和眼镜的交付状态见[当前计划](PLAN.md)。
 
 [中文安装指南](#中文安装指南)
 
@@ -26,15 +28,12 @@ Run `main.py` without arguments (or `main.py --gateway --gui`), click Start Back
 
 `verify_soak_duplex.py --consent-devices` measures 1,800 input seconds across eight 225-second video sessions while keeping the same backend running. It samples local health endpoints and process RSS, and saves aggregate/per-session counts even on failure. Devices restart between sessions; cross-session context restoration is not tested.
 
-Publishing policy: the template `voices/silverwalf_voice.wav` is authorized for GitHub. Model binaries, runtime recordings and the local `brainstorming_projectPLAN/` architecture directory are excluded; cloning the repository does not include that directory.
 
-Planning update approved on 2026-10-11: local to-do tracking and proactive reminders are scheduled after the existing core migrations and are not implemented or installed by this guide. The proposed 45-minute silent review interval is configurable and separate from explicit reminder times. MiniCPM structured events, persistence and notification scheduling still require implementation and verification. No new dependencies, model downloads, backend build steps or scheduler setup are required for this documentation update; do not treat the plan as an available feature. See AGENTS.md and CHANGELOG Appendix A6.
 
 ## 中文安装指南
 
-发布边界：模板 `voices/silverwalf_voice.wav` 已获准推送；模型、实际测试录音录像和本机 `brainstorming_projectPLAN/` 架构目录不提交、不推送。架构目录只在本机维护，克隆 GitHub 仓库不会取得该目录。
 
-方案 B 已于 2026-10-06 确认。M0 已由 bo s s 接受并免做 30 分钟长测，当前进入 M1。独立 Python 3.11 环境已支持后端、探针及生产 Gateway CLI/GUI；`requirements-m0.txt` 新增已验证的 PySide6 6.11.2，安装器推荐 `--only gateway`（兼容 `--only m0`），安装后自检客户端、GUI 与后端控制依赖，不打开设备。现有 `.venv` 保留但不用于当前主程序；默认安装 Gateway，根依赖清单共用固定版本，旧 MiniCPM 运行模式已移除。
+方案 B 已于 2026-10-06 确认。M0 已由 boss 接受并免做 30 分钟长测。独立 Python 3.11 环境已支持后端、探针及生产 Gateway CLI/GUI；`requirements-m0.txt` 新增已验证的 PySide6 6.11.2，安装器推荐 `--only gateway`（兼容 `--only m0`），安装后自检客户端、GUI 与后端控制依赖，不打开设备。现有 `.venv` 保留但不用于当前主程序；默认安装 Gateway，根依赖清单共用固定版本，旧 MiniCPM 运行模式已移除。
 
 ### 1 安装 Python 3.11
 
@@ -178,7 +177,7 @@ hf download openbmb/MiniCPM-o-4_5-gguf --revision db25077c33951fe163b42986fba013
 
 在第二个终端、J.A.C. 根目录运行。参考 WAV 通过 voice 字段转换成 16k float32 PCM；不需要 .pt、NVIDIA GPU 或 Voicebox。以下探针只发送仓库已有音频文件，不打开麦克风、摄像头或扬声器。
 
-客户端在开启设备前验证 `session.created.voice_conditioning` 中的参考 PCM 哈希；旧二进制未提供确认时明确拒绝。生产 Gateway URL 仍为 video 模式，文件回放验证该路径时应附测试 JPEG。`--require-audio` 只检查原生语音存在，听感相似度需另外试听；技术验证记录见 CHANGELOG 附 A4。
+客户端在开启设备前验证 `session.created.voice_conditioning` 中的参考 PCM 哈希；旧二进制未提供确认时明确拒绝。生产 Gateway URL 仍为 video 模式，文件回放验证该路径时应附测试 JPEG。`--require-audio` 只检查原生语音存在，听感相似度需另外试听；技术验证记录见 HISTORY.md 附 A4。
 
 ```bash
 .cache/m0/venv/bin/python verify_duplex.py --mode audio --audio /absolute/中文提问.wav --voice voices/silverwalf_voice.wav --chunks 25 --require-audio --require-realtime
@@ -214,15 +213,14 @@ hf download openbmb/MiniCPM-o-4_5-gguf --revision db25077c33951fe163b42986fba013
 
 ### 8 验收与后续迁移
 
-M0 已根据真实模型/设备验证与 bo s s 明确确认标记通过，30 分钟长测免测。报告中的 `processing_p95_ms=null` 仍不能视为实时性能通过；已执行的数据和用户验收决策分别记录。
+M0 已根据真实模型/设备验证与 boss 明确确认标记通过，30 分钟长测免测。报告中的 `processing_p95_ms=null` 仍不能视为实时性能通过；已执行的数据和用户验收决策分别记录。
 
-2026-10-06 已完成 40 秒真机测试、10 次启停与两段各 225 秒验证；bo s s 已确认效果良好并接受 M0。两段累计上行 450 秒、P95 678.662/891.148ms、原生音频收播各合计 176.2 秒；音频队列峰值 1、播放队列峰值 3、设备异常均 0，16 次健康采样通过。原始报告保持实测范围，30 分钟未测但已由用户豁免，不再作为进入 M1 的前置阻塞项。
+2026-10-06 已完成 40 秒真机测试、10 次启停与两段各 225 秒验证；boss 已确认效果良好并接受 M0。两段累计上行 450 秒、P95 678.662/891.148ms、原生音频收播各合计 176.2 秒；音频队列峰值 1、播放队列峰值 3、设备异常均 0，16 次健康采样通过。原始报告保持实测范围，30 分钟未测但已由用户豁免，不再作为进入 M1 的前置阻塞项。
 
-固定 Gateway 视频会话 300 秒、音频会话 600 秒。后续客户端必须实现受控重连、重新注入记忆和上下文；旧 /ws/duplex 页面不作为当前客户端协议依据。
+固定 Gateway 视频会话 300 秒、音频会话 600 秒。现有客户端会受控轮换并重新注入有界上下文；旧 /ws/duplex 页面不作为当前客户端协议依据。
 
-M1 采集层、原生播放、GUI 预览与手动启停已于 2026-10-07 获 bo s s 真机验收，反馈为「这次完全正常」。专项回归 57 项通过；这不增加未测的长测时长或循环次数。M2b 已接入并行 VAD/Whisper 与 Gateway 明确系统任务，见第 12 节；原生结果播报已接入，ChromaDB 和 OpenClaw 仍待接入。Qwen 继续使用 LM Studio 127.0.0.1:12345；基础听看说无需加载 Qwen 或启动云端。
+M1 采集层、原生播放、GUI 预览与手动启停已于 2026-10-07 获 boss 真机验收，反馈为「这次完全正常」。专项回归 57 项通过；这不增加未测的长测时长或循环次数。M2b 已接入并行 VAD/Whisper 与 Gateway 明确系统任务，见第 12 节；原生结果播报与 ChromaDB 长期记忆已接入，真实 OpenClaw 尚未接入。Qwen 继续使用 LM Studio 127.0.0.1:12345；基础听看说无需加载 Qwen 或启动云端。
 
-**末期规划（2026-10-11 已确认，尚未实现）**：现有核心迁移完成后再落实待办清单、当前活动记忆、进度同步与主动提醒；可选外设不作为前置条件。默认 45 分钟静默巡检可调整，明确提醒时间独立调度；MiniCPM 结构化事件通道、本地持久化和提醒调度均须后续实现与验证。当前安装器不提供该功能，本次文档更新不新增依赖、模型下载、后端编译或定时任务配置；无需因本规划重装或重编译。详见 AGENTS.md 与 CHANGELOG 附 A6。
 
 ### 9 M1 生产入口
 
@@ -232,7 +230,7 @@ M1 采集层、原生播放、GUI 预览与手动启停已于 2026-10-07 获 bo 
 .cache/m0/venv/bin/python main.py --gateway --gui
 ```
 
-界面为 Qt 绘制的深蓝渐变科技风格，摄像头保持真实比例且无黑边，对话区连续显示回复，顶部单个状态提示，连接日志单独折叠。点击顶部「启动后端」，等待后端就绪，再戴好耳机并点「启动语音」。设备同意已按 bo s s 要求默认开启，控制区不再显示复选框；GUI 打开或启动后端本身不启用采集。「调节参数」按钮展开时高亮、收起时暗色，并有按压反馈。首次需要通过高级区「后端路径设置」选择固定 Demo、已编译引擎和仓库外模型目录，可启用模型 SHA256 校验；本机已有有效路径已保存到忽略的 `.cache/gui/backend.json`，新机器需自己选择，也可设置 `JAC_DEMO_DIR` / `JAC_ENGINE_DIR` / `JAC_MODEL_DIR`。启动期间可取消，停止后端会先结束音视频会话再回收所属三进程，退出窗口同样等待。外部已运行后端显示为「外部后端已就绪」，可直接启动语音，GUI 不会停止该服务。右侧仅保留有效 Gateway 参数：设备、相机编号、麦克风增益、5–10fps 采集、5–240 秒会话轮换、重连次数、本机 Gateway 与参考 WAV，启动前调整、运行中锁定。分辨率固定 640×480、每秒上行最新 1 帧。旧 MiniCPM 与传统入口已删除；`main.py --gui` / `python -m src.omni --gui` 同样可用。
+界面为 Qt 绘制的深蓝渐变科技风格，摄像头保持真实比例且无黑边，对话区连续显示回复，顶部单个状态提示，连接日志单独折叠。点击顶部「启动后端」，等待后端就绪，再戴好耳机并点「启动语音」。设备同意已按 boss 要求默认开启，控制区不再显示复选框；GUI 打开或启动后端本身不启用采集。「调节参数」按钮展开时高亮、收起时暗色，并有按压反馈。首次需要通过高级区「后端路径设置」选择固定 Demo、已编译引擎和仓库外模型目录，可启用模型 SHA256 校验；本机已有有效路径已保存到忽略的 `.cache/gui/backend.json`，新机器需自己选择，也可设置 `JAC_DEMO_DIR` / `JAC_ENGINE_DIR` / `JAC_MODEL_DIR`。启动期间可取消，停止后端会先结束音视频会话再回收所属三进程，退出窗口同样等待。外部已运行后端显示为「外部后端已就绪」，可直接启动语音，GUI 不会停止该服务。右侧仅保留有效 Gateway 参数：设备、相机编号、麦克风增益、5–10fps 采集、5–240 秒会话轮换、重连次数、本机 Gateway 与参考 WAV，启动前调整、运行中锁定。分辨率固定 640×480、每秒上行最新 1 帧。旧 MiniCPM 与传统入口已删除；`main.py --gui` / `python -m src.omni --gui` 同样可用。
 
 如果仅需终端中的语音交流：
 
@@ -246,7 +244,7 @@ M1 采集层、原生播放、GUI 预览与手动启停已于 2026-10-07 获 bo 
 
 ### 10 在 VS Code 中启动 GUI
 
-打开 J.A.C. 项目文件夹。按 `Cmd+Shift+P` → `Python: Select Interpreter` → `Enter interpreter path`，选择项目内 `.cache/m0/venv/bin/python`，不要选择系统 `/opt/homebrew/bin/python3.11` 或旧 `.venv`。已选择过解释器的工作区需要手动切换一次，单改 `python.defaultInterpreterPath` 不会替换已缓存的选择。
+打开 J.A.C. 项目文件夹。按 `Cmd+Shift+P` → `Python: Select Interpreter` → `Enter interpreter path`，选择项目内 `.cache/m0/venv/bin/python`，不要选择系统 `python3.11` 或旧 `.venv`。已选择过解释器的工作区需要手动切换一次，单改 `python.defaultInterpreterPath` 不会替换已缓存的选择。
 
 本机已在忽略的 `.vscode/launch.json` 配置「J.A.C. · Gateway GUI」：明确指定项目解释器、`main.py`、`--gateway --gui`、工作目录与集成终端。在「运行和调试」中选择该配置，按 F5 启动；GUI 默认设备许可，戴好耳机并点击「启动语音」后开始采集。固定后端可通过 GUI 的「启动后端」按钮启动，也可独立运行。
 
@@ -256,7 +254,7 @@ M1 采集层、原生播放、GUI 预览与手动启停已于 2026-10-07 获 bo 
 
 - `git rev-parse HEAD` 返回 128 /「后端源码目录缺失或 Git 仓库不完整」：核对「后端路径设置」中的 Demo/引擎目录。目录存在不代表源码完整；如果是临时目录，按第 3–5 节在长期目录重新克隆锁定 commit、应用完整组合补丁并编译，补齐音色前端；保留并核验现有大模型，不跳过 Git/SHA 校验。第 6 节预检通过后，再保存 GUI 路径并重开窗口。此错误属于本机安装损坏，不撤销已有 M0 用户验收。
 
-- 停止后画面两侧残留、第二次启动报 RuntimeError / session_failed：2026-10-07 已完善整控件清屏与关闭握手，bo s s 已确认真实 GUI 恢复正常。旧客户端会过早断链；固定版本上游还会在 C++ 清理完成前报告关闭。手动停止现先停采集、保留 8 秒接收尾窗，等待关闭确认与连接关闭，再冷却 1 秒；GUI 显示「停止中…」并禁用启动，约 9 秒后恢复，超时则提供「重试停止」。退出窗口同样等待清理，不强制结束进程。旧版本升级时须先重启已受影响的后端，再按第 9 节重开 GUI；无需重装依赖或模型。该收尾窗口是固定版本兼容处理，不代表上游竞争或长期稳定性已验证。
+- 停止后画面两侧残留、第二次启动报 RuntimeError / session_failed：2026-10-07 已完善整控件清屏与关闭握手，boss 已确认真实 GUI 恢复正常。旧客户端会过早断链；固定版本上游还会在 C++ 清理完成前报告关闭。手动停止现先停采集、保留 8 秒接收尾窗，等待关闭确认与连接关闭，再冷却 1 秒；GUI 显示「停止中…」并禁用启动，约 9 秒后恢复，超时则提供「重试停止」。退出窗口同样等待清理，不强制结束进程。旧版本升级时须先重启已受影响的后端，再按第 9 节重开 GUI；无需重装依赖或模型。该收尾窗口是固定版本兼容处理，不代表上游竞争或长期稳定性已验证。
 - 模型 SHA256 不符：保留原文件，检查是否有匹配的备份或重新下载固定 revision。禁止仅改文件名绕过校验。
 - queue_done 超时：检查 Worker 已注册、三个健康接口正常，以及 output/m0 下的日志。
 - 无 audio 增量：原生 TTS 验收尚未通过，检查全部 Token2Wav / TTS 模块和参考音。
@@ -289,7 +287,7 @@ Windows 的独立大脑入口使用其项目解释器（不代表 Metal 后端�
 
 成功以退出码 0 和 `verification.json` 的 `passed=true` 为准；失败退出码 2，失败报告保留，不能只看模型回复。默认三项还核对回答保留真实工具数值；自定义 `--task` 只证明执行/交付，数值核对标为未做。Ctrl+C 取消在途 HTTP 与后续工具/文件发布，已开始的只读系统查询按自身超时返回。单次 HTTP 上限 90 秒，整个任务 120 秒，最多 4 轮。日志/报告不加入 Git，未请求任何模型或测试媒体上传。
 
-普通聊天 SSE 与独立 agent 文件输出分别处理；不把思考正文当答案、截断输出当成功，也不重复生成已经完成的回答。下一阶段才接并行转写、用户任务来源校验及 GUI/Gateway 升级；当前不能直接对语音助手使用这项能力。固定后端、音色补丁、原模型哈希和权威目标架构不变。
+普通聊天 SSE 与独立 agent 文件输出分别处理；不把思考正文当答案、截断输出当成功，也不重复生成已经完成的回答。生产语音链路见第 12 节，独立探针只验证自己的调用结果。
 
 ### 12 M2b：并行转写与 Gateway 系统任务
 
@@ -327,7 +325,7 @@ python3.11 new_computer_download/setup_new_computer.py --only gateway --skip-tra
 
 GUI 内先启动后端再启动语音，戴耳机。第一轮使用明确短句：“查询电脑状态”“查一下电池电量”“查询本机当前时间”“生成一份系统状态报告”。界面应出现独立用户转写、大脑任务状态和可打开的真实报告。报告含该条任务转写及实际工具证据，仅在本机 output/m2/qwen/；一般转写只在内存，音视频不落盘。完成的单项查询会通过现有原生音色播报实际工具证据，综合报告播报完成提示。完整结果仍保留在界面和报告；文件探针只收不播放，听感单独验收。
 
-2026-10-08，bo s s 反馈“测试成功，能正常输出文字结果”，真机语音任务文字结果按用户反馈验收通过。此次未新增具体指令、次数、时长、延迟或报告内容核对记录，音色听感仍单独确认。原生任务结果播报已接入；依赖版本与模型不变，旧后端需按下方步骤更新补丁并重新编译。
+2026-10-08，boss 反馈“测试成功，能正常输出文字结果”，真机语音任务文字结果按用户反馈验收通过。此次未新增具体指令、次数、时长、延迟或报告内容核对记录，音色听感仍单独确认。原生任务结果播报已接入；依赖版本与模型不变，旧后端需按下方步骤更新补丁并重新编译。
 
 旧安装升级原生播报：先在 GUI 点击“停止后端”并等待清理完成，再关闭 GUI。已保存后端路径的机器从项目根执行：
 
@@ -343,7 +341,7 @@ GUI 内先启动后端再启动语音，戴耳机。第一轮使用明确短句�
 
 普通回复在 VAD/Whisper 判定前有界暂存，系统查询丢弃模型抢答；普通聊天判定后恢复，因此回复会增加转写等待。识别成其他电池说法、播放重叠或识别失败会显示“未执行查询”，请按界面原话/原因复验，程序不会自动把同音错字改成工具指令。转写异常时感知上行保持，未核验播报暂停，请停止后重启。已播放的设备块无法收回。工具原始证据和调用参数/时间同时保存在报告，可点击“打开最新报告”核对。
 
-2026-10-09 bo s s 已确认电池实际查询和原生结果播报正确。短 VAD 候选不足 300ms 有声时静默过滤，不再反复显示“任务未执行：没有听清”；完整句的识别失败单独显示“语音 · 未确认：没有听清，请重复”，连续失败十秒最多一次，成功转写后重置。它表示另一段输入没被确认，并不表示已经运行的查询失败。有效音频仍完整保存到有界内存供转写，工具白名单、置信度和禁猜限制没有放宽；无需新依赖或后端编译，重开 GUI 即可使用。音色相似度/长时稳定性没有由该次反馈验证。
+2026-10-09 boss 已确认电池实际查询和原生结果播报正确。短 VAD 候选不足 300ms 有声时静默过滤，不再反复显示“任务未执行：没有听清”；完整句的识别失败单独显示“语音 · 未确认：没有听清，请重复”，连续失败十秒最多一次，成功转写后重置。它表示另一段输入没被确认，并不表示已经运行的查询失败。有效音频仍完整保存到有界内存供转写，工具白名单、置信度和禁猜限制没有放宽；无需新依赖或后端编译，重开 GUI 即可使用。音色相似度/长时稳定性没有由该次反馈验证。
 
 仅基础听看说的完整命令：
 
@@ -458,24 +456,24 @@ Qwen 仅能按本句调用一次对应工具，不能扩大路径或改写目标
 
 首版独立环境支持 **macOS 14+ Apple Silicon、Python 3.11**。官方 SDK 和运行时同为 `0.2.1rc2`，对应 `dsh-v0.2.1-rc.2` / commit `687f282e8625c6b8d11ff58211a90524be2e4317`；固定 wheel 与插件 SHA256 在 `agent.lock.json`，依赖在 `requirements-agent.txt`。纯 MJS 插件直接由捆绑运行时加载，无需系统 Node/pnpm、源码构建或额外模型下载。Windows/Linux 暂未开放这一安装阶段。
 
-在项目根目录安装；默认清华镜像，失败回退官方 PyPI，下载和离线安装均强制 SHA256 校验。其他机器应先进入其自己的项目目录。下列命令在当前 bo s s 的环境可直接执行，每项单独运行。
+在项目根目录安装；默认清华镜像，失败回退官方 PyPI，下载和离线安装均强制 SHA256 校验。其他机器应先进入其自己的项目目录。下列命令从仓库根目录逐条执行。
 
 ```bash
-/opt/homebrew/bin/python3.11 /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/new_computer_download/setup_new_computer.py --only agent
+python3.11 new_computer_download/setup_new_computer.py --only agent
 ```
 
 只检查安装与插件加载，不请求模型或设备：
 
 ```bash
-/Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/agent/venv/bin/python /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/new_computer_download/prepare_agent.py --self-test
+.cache/agent/venv/bin/python new_computer_download/prepare_agent.py --self-test
 ```
 
 先在 LM Studio 加载精确 `qwen/qwen4-35b-a3b`，上下文设为 15000 token，端口为 12345。项目默认请求 high 思考档。探针读取实际上下文，拒绝未加载、模型不符或未声明视觉、工具或所选思考档位；不自动换模型。首版每份输入最多 768 UTF-8 字节，仅接受工作目录内单个文件名，拒绝链接与越界路径。
 
-当前机器的合成示例已放在忽略的 `output/agent-fixture/`。运行后会生成新报告目录，Ctrl+C 可取消：
+请先在忽略的 `output/agent-fixture/` 建立示例工作区，放入 `before.txt` 和 `after.txt` 两份简短的 UTF-8 文本。运行后会生成新报告目录，Ctrl+C 可取消：
 
 ```bash
-/Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/agent/venv/bin/python /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/verify_agent.py --workspace /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/output/agent-fixture --before before.txt --after after.txt
+.cache/agent/venv/bin/python verify_agent.py --workspace output/agent-fixture --before before.txt --after after.txt
 ```
 
 其他机器请提供自己的两份文本，再将上述 `--workspace` 改成实际目录、文件名改成真实名称。工具只读输入、生成差异和提交内存草稿；报告由程序验证输入哈希、真实工具证据、取消及运行时关闭落盘确认后，原子发布到 `output/agent/<task_id>/`。摘要标注模型生成，逐行差异由程序生成。默认总限 120 秒、最多 8 次模型请求/8 次工具调用，首版单任务串行；思考、超预算或缺证据明确失败。
@@ -483,7 +481,7 @@ Qwen 仅能按本句调用一次对应工具，不能扩大路径或改写目标
 `--inspect-session` 只恢复历史检查，不向模型发送提示、不重放动作。当前本机已完成任务的恢复示例：
 
 ```bash
-/Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/agent/venv/bin/python /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/verify_agent.py --inspect-session jac-e2faa994777c4217aa51ab3c19bc9eb5
+.cache/agent/venv/bin/python verify_agent.py --inspect-session jac-e2faa994777c4217aa51ab3c19bc9eb5
 ```
 
 运行状态/完整会话/失败记录仅本地存于 `.cache/agent/runs/`，原生缓存通过 `PKG_NATIVE_CACHE_PATH` 放入 `.cache/agent/native-cache/`，不改用户 HOME。默认 shell、文件系统、云端、遥测插件未启用；子进程不继承云密钥或代理。关闭时显式核对官方 shutdown，避免把未落盘会话误报为可恢复。中断后不自动续跑，先检查任务记录和实际报告；完成状态以报告证据为准。
@@ -491,7 +489,7 @@ Qwen 仅能按本句调用一次对应工具，不能扩大路径或改写目标
 三组独立真实 Qwen 文本任务和历史恢复已通过。2026-10-20 生产语音/GUI 已迁移到统一 JACBrain/Harness：`--only gateway` 也会准备 `.cache/agent/venv`，已有安装运行上方 `--only agent` 即可补齐。启动语音前检查 Python 3.11、全部固定包版本和两个插件哈希，缺失或不符明确失败，不自动下载或回落。主进程不导入 SDK；Gateway 依赖、MiniCPM 模型哈希/上游 commit/协议及日常启动命令不变。原生回归修复了任务汉字跨 decode 被替换成“�”的问题，组合补丁与旧版本升级摘要已登记。已有安装除 Agent 环境外还须关闭后端，再执行以下更新构建；只接受锁定 commit 的干净源码或登记旧补丁，不覆盖未知修改。
 
 ```bash
-/Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/m0/venv/bin/python /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/new_computer_download/update_native_backend.py --build
+.cache/m0/venv/bin/python new_computer_download/update_native_backend.py --build
 ```
 
 更新器默认读取 GUI 保存的引擎目录。新机器按前文应用最新完整补丁构建即可。合成文件已用于原生链路和短时同跑验证，真人设备听感和长时稳定性仍分别验收。
@@ -499,7 +497,7 @@ Qwen 仅能按本句调用一次对应工具，不能扩大路径或改写目标
 通过当前生产接口检查系统查询，不打开音视频设备：
 
 ```bash
-/Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/m0/venv/bin/python /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/verify_brain_tasks.py --task "查一下电池电量"
+.cache/m0/venv/bin/python verify_brain_tasks.py --task "查一下电池电量"
 ```
 
 生产报告保存到 `output/m2/qwen/`，统一任务来源、授权和调用证据在 `.cache/agent/runs/<task_id>/`。探针的应用/网址指令会实际执行；网站候选确认只能回到原语音/GUI 会话。只读查询有界多回合，单动作提议登记后由官方 pre-step 钩子暂停，运行时 blocked 为预期提议状态；工具实际执行结果才决定 completed/submitted 等业务状态。停止/重连取消旧任务与播报，不支持跨轮换续跑。实际输入、会话、报告、模型与规划 DOCX 均不提交 Git。三层架构、长期记忆与末期提醒顺序保持。
@@ -507,7 +505,7 @@ Qwen 仅能按本句调用一次对应工具，不能扩大路径或改写目标
 
 ### 18 真人反馈修复复验（2026-10-22）
 
-**本轮可靠性追加**：当前完整补丁还修复了强制聆听跳过异步配对处理的输入滞后/队列堵塞，并移除双工 TTS 重复 audio BOS。已有安装仍使用本节的更新构建命令，无新增依赖、模型下载或端口。短间隔合成追问已能承接并展开；35 秒间隔仍沉默，视觉标签细节有误。bo s s 已确认两条固定测试播报内容完整、无明显停顿、音色接近参考；这是对应样本的试听验收，下文先前反馈保留为历史证据。安装后的离线自检已增加原生回归探针导入，但不会自动运行模型或打开设备。
+**本轮可靠性追加**：当前完整补丁还修复了强制聆听跳过异步配对处理的输入滞后/队列堵塞，并移除双工 TTS 重复 audio BOS。已有安装仍使用本节的更新构建命令，无新增依赖、模型下载或端口。短间隔合成追问已能承接并展开；35 秒间隔仍沉默，视觉标签细节有误。boss 已确认两条固定测试播报内容完整、无明显停顿、音色接近参考；这是对应样本的试听验收，下文先前反馈保留为历史证据。安装后的离线自检已增加原生回归探针导入，但不会自动运行模型或打开设备。
 
 本轮客户端修复无新依赖或模型下载；原生任务播报另修复字面文本送完后提前重置 TTS 尾段及视频滑窗误清理任务 TTS 缓存的问题。已有安装先停止语音和后端，按下方命令更新完整登记补丁并编译；新机器继续应用当前组合补丁构建。原有 Agent 安装与 10 月 20 日 UTF-8 修复保持。关闭并重开 GUI，保持“本地转写与电脑任务”开启，戴耳机，每句等播放结束再说。
 
@@ -520,10 +518,10 @@ Qwen 仅能按本句调用一次对应工具，不能扩大路径或改写目标
 当前开发机使用以下完整命令更新；默认使用 GUI 保存的引擎目录，不覆盖未登记源码改动。
 
 ```bash
-/Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/m0/venv/bin/python /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/new_computer_download/update_native_backend.py --build
+.cache/m0/venv/bin/python new_computer_download/update_native_backend.py --build
 ```
 
-2026-10-23 bo s s 已确认两条固定播报完整、无明显停顿、音色接近参考，并在更新后的 GUI 确认第一问正常、短追问能接续展开。本轮按该组真人反馈与四次会话同跑验证交付；下面是新机器复验和剩余边界的检查顺序，不要求已完成该项的用户重复验收：
+2026-10-23 boss 已确认两条固定播报完整、无明显停顿、音色接近参考，并在更新后的 GUI 确认第一问正常、短追问能接续展开。本轮按该组真人反馈与四次会话同跑验证交付；下面是新机器复验和剩余边界的检查顺序，不要求已完成该项的用户重复验收：
 
 1. 先复验 Lightroom、混合语言指令、停止/取消，以及“你看到了什么”后的短追问；转写通过和真正接续回答分别记结果。
 2. 原生播报先核对文字中的数值、状态是否完整读出，再评估停顿和音色相似度。当前漏读疑点和上下文追问未解决前，不据“音频已接收”扩大验收结论。
@@ -536,13 +534,13 @@ Qwen 仅能按本句调用一次对应工具，不能扩大路径或改写目标
 当前开发机可直接执行：
 
 ```bash
-/Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/m0/venv/bin/python /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/verify_native_reliability.py
+.cache/m0/venv/bin/python verify_native_reliability.py
 ```
 
 需要人工试听固定测试句时显式保存生成音频，文件与报告默认留在忽略的 `output/reliability/`，不得将实际测试媒体混入模板目录。此选项不保存任何真实采集媒体。
 
 ```bash
-/Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/m0/venv/bin/python /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/verify_native_reliability.py --save-generated-audio
+.cache/m0/venv/bin/python verify_native_reliability.py --save-generated-audio
 ```
 
 
@@ -557,15 +555,15 @@ GUI「任务与资料」支持任务文字、文件选择、目录首层及粘�
 微信直读只支持macOS。安装阶段使用已有Apple Command Line Tools构建并本地签名 `.cache/agent/native/JACWeChatReader.app`，不新增Python依赖或下载模型。已有机器执行以下完整命令更新Agent组件；不需重编译MiniCPM后端。
 
 ```bash
-/Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/m0/venv/bin/python /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/new_computer_download/setup_new_computer.py --only agent
+.cache/m0/venv/bin/python new_computer_download/setup_new_computer.py --only agent
 ```
 
-首次使用需在「系统设置 → 隐私与安全性 → 辅助功能」（部分新版本名为「设备控制和数据访问」）添加并开启 `JACWeChatReader.app`。选择器可用Command+Shift+G输入完整路径 `/Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/agent/native/JACWeChatReader.app`。系统授权须由用户完成；检查不会自动授予权限，也不会继承其他工具的授权。运行时经 LaunchServices 启动同一组件。若升级早期构建后仍显示无权限，可移除旧条目并重新添加同一路径；可能需要触控 ID。当前构建使用稳定本地签名标识，源码哈希和构建自检仍独立核对。
+首次使用需在「系统设置 → 隐私与安全性 → 辅助功能」（部分新版本名为「设备控制和数据访问」）添加并开启 `JACWeChatReader.app`。选择器可用Command+Shift+G输入项目根目录下 `.cache/agent/native/JACWeChatReader.app` 的绝对路径。系统授权须由用户完成；检查不会自动授予权限，也不会继承其他工具的授权。运行时经 LaunchServices 启动同一组件。若升级早期构建后仍显示无权限，可移除旧条目并重新添加同一路径；可能需要触控 ID。当前构建使用稳定本地签名标识，源码哈希和构建自检仍独立核对。
 
 仅检查组件、权限及微信是否运行，不读取消息：
 
 ```bash
-/Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/m0/venv/bin/python /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/verify_assistant.py --check-wechat
+.cache/m0/venv/bin/python verify_assistant.py --check-wechat
 ```
 
 在任务中明确写出“微信”和完整会话名，例如“总结微信「完整群名」的已加载消息”。名称带“的”时仍须完整保留，多会话分别加引号；不明确的范围会请求补充。当前会话或当前侧栏中精确同名条目可直接读取，其他会话先在微信打开。程序前后核对标题，只读已加载消息列表；图片、表情、文件附件是占位，未显示的发送者不猜测。比较微信附件正文时先保存附件并通过资料选择器授权。没有发送消息、输入草稿、解密数据库、全量同步能力；有限分页尚待实际历史翻页验收。
@@ -573,7 +571,7 @@ GUI「任务与资料」支持任务文字、文件选择、目录首层及粘�
 纯本地文字/产物验证，无设备、无微信读取：
 
 ```bash
-/Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/m0/venv/bin/python /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/verify_assistant.py --task "总结资料并生成任务表格" --text "任务：检查设计；负责人：小王；截止：10月28日。"
+.cache/m0/venv/bin/python verify_assistant.py --task "总结资料并生成任务表格" --text "任务：检查设计；负责人：小王；截止：10月28日。"
 ```
 
 需要云端的任务只生成 `handoff.json`，状态 `deferred`，明确未提交、手机未发送；无自动重试或后台补交。`src/brain/agent/cloud.py` 的 `OpenClawAdapter` 是J.A.C.适配协议，提供submit/status/cancel及独立交付回执。未来绑定实际OpenClaw部署版本、认证、幂等/取消、明确获准附件与手机接收方后再联调；不能把该接口当成已经接好的服务器，也不能假定官方提供同名HTTP端点。当前实现不自动上传私有资料，不把全历史或模型口头完成当成执行证据。
@@ -590,19 +588,19 @@ GUI「任务与资料」支持任务文字、文件选择、目录首层及粘�
 已有机器更新Gateway依赖和安装自检（也准备Agent组件）；无需重编译MiniCPM：
 
 ```bash
-/Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/m0/venv/bin/python /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/new_computer_download/setup_new_computer.py --only gateway --skip-transcription-model
+.cache/m0/venv/bin/python new_computer_download/setup_new_computer.py --only gateway --skip-transcription-model
 ```
 
 无设备的持久化任务验证：
 
 ```bash
-/Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/m0/venv/bin/python /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/verify_long_tasks.py --task "根据资料制作Excel任务表" --text "任务：检查设计；负责人：小王。"
+.cache/m0/venv/bin/python verify_long_tasks.py --task "根据资料制作Excel任务表" --text "任务：检查设计；负责人：小王。"
 ```
 
 只列出持久化任务，不启动模型：
 
 ```bash
-/Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/.cache/m0/venv/bin/python /Users/awaqwq233/Desktop/work/coding/JUST-A-CODE-Proactive-AI/verify_long_tasks.py --list
+.cache/m0/venv/bin/python verify_long_tasks.py --list
 ```
 
 开发验证可指定 `--store` 和 `--output` 隔离目录；`--resume` 使用实际列表中的原任务号，`--refresh`确认重新读取变化输入，`--extend`延长一次预算。通常直接使用GUI任务中心，无须复制任务号。程序检查不证明主观内容完全正确；当前自动附件下载、可靠逐消息时间范围、完整微信历史及真实OpenClaw/手机交付均未开放。

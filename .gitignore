@@ -86,10 +86,9 @@ node_modules/
 # Local AI assistant memory & config (do not commit to GitHub)
 .workbuddy/
 
-# 用户手动维护的项目笔记（不进 GitHub，由用户手写，避免误发到开源仓库）
+# 已退役的私人目录名仍忽略，避免从备份恢复时误传
 codinglog_by_awaqwq233/
 
-# 架构方案仅在本机维护；2026-10-06 起停止跟踪和推送。
 brainstorming_projectPLAN/
 
 # Claude local config (do not commit)
@@ -112,6 +111,3 @@ data/memory/
 memory-data/
 memory-private/
 **/memory-v2/
-
-# 本地变更日志入口，共用仓库根目录的 CHANGELOG.md
-/docs/

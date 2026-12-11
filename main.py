@@ -26,9 +26,9 @@ def ensure_runtime():
             print("[启动] 切换到项目 Python 3.11 环境", flush=True)
             os.execv(str(python), [str(python), str(ROOT / "main.py"), *sys.argv[1:]])
         except (OSError, ValueError, subprocess.SubprocessError) as error:
-            raise RuntimeError(f"项目 Python 环境不可用：{error}；请按 READMEfirst.md 重新检查 Gateway 安装") from error
+            raise RuntimeError(f"项目 Python 环境不可用：{error}；请按 docs/INSTALL.md 重新检查 Gateway 安装") from error
     elif sys.version_info[:2] != (3, 11):
-        raise RuntimeError("未找到项目 Python 3.11 环境；请按 new_computer_download/READMEfirst.md 安装 Gateway")
+        raise RuntimeError("未找到项目 Python 3.11 环境；请按 docs/INSTALL.md 安装 Gateway")
 
 
 def main(argv=None):

@@ -61,7 +61,7 @@ def build_engine(directory):
     """按方案 B 原构建参数生成 server/cli，不下载依赖或修改模型。"""
     cmake = shutil.which('cmake')
     if not cmake:
-        raise RuntimeError('未安装 CMake，请先按 READMEfirst.md 完成构建环境安装')
+        raise RuntimeError('未安装 CMake，请先按 docs/INSTALL.md 完成构建环境安装')
     subprocess.run([cmake, '-S', str(directory), '-B', str(directory / 'build'),
                     '-DCMAKE_BUILD_TYPE=Release', '-DGGML_METAL=ON', '-DLLAMA_OPENSSL=OFF',
                     '-DLLAMA_CURL=OFF', '-DLLAMA_BUILD_TESTS=OFF'], check=True)
