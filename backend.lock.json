@@ -37,7 +37,8 @@
         "2b098a064439d1ca3a3356484e022e9a44b6095e65b1bed6ea4ea2388e3635f9",
         "ccab16488757cb7f8bf556972add1a784097d67a116702740db218a444442927",
         "4363abad37fcff0d6253c37a246ed868d2584e780bdc03a8e936e03998614463",
-        "1e935902663e28c696cee1c64071f2eb3f9d2901e07a4f35ab3f299b4fe63f4e"
+        "1e935902663e28c696cee1c64071f2eb3f9d2901e07a4f35ab3f299b4fe63f4e",
+        "89b2025365f9e5ec1db6a3f3817ea72bb8d1c7ff62c3a8a6a5099e57c936e13c"
       ]
     }
   },
@@ -81,6 +82,15 @@
       "event": "task.speech",
       "max_text_bytes": 768,
       "max_text_tokens": 192
+    },
+    "visual_focus": {
+      "version": 1,
+      "input_field": "visual_query",
+      "kinds": [
+        "object",
+        "brand"
+      ],
+      "max_subject_bytes": 48
     }
   },
   "ports": {

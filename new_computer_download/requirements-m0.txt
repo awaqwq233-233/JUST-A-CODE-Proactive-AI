@@ -20,7 +20,7 @@ Pygments==2.19.2
 pytest==8.4.2
 pytest-cov==7.0.0
 pytest-timeout==2.4.0
-PySide6==6.11.2  # Gateway 语音工作台；科技风格与 QProcess 后端管理使用现有 Qt，无新增依赖
+PySide6==6.11.2  # 浅色语音工作台、QtSvg 图标、动画和 QProcess 后端管理
 faster-whisper==1.2.1  # 仅 CPU 子进程转写，不加载 torch/MPS
 ctranslate2==4.8.2
 webrtcvad-wheels==2.0.14.post1

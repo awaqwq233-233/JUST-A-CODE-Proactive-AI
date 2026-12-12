@@ -134,8 +134,7 @@ class PhoneDevices(LiveDevices):
         self.mic_rms_max = max(self.mic_rms_max, self.mic_rms_current)
         samples = np.clip(samples * self.mic_gain, -1, 1)
         if self.audio_tap is not None:
-            overlap = time.monotonic() < self.playback_active_until or len(self.pending_output) or not self.playback.empty()
-            self.audio_tap(samples, bool(overlap), ended_at=end)
+            self.audio_tap(samples, self.playing_at(end, len(samples) / 16000), ended_at=end)
         self.pending_audio = np.concatenate((self.pending_audio, samples))
         while len(self.pending_audio) >= 16000:
             middle = end - len(self.pending_audio) / 16000 + .5

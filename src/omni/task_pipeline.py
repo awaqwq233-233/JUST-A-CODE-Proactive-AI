@@ -7,11 +7,12 @@ import queue
 import re
 import threading
 import time
-import unicodedata
 from uuid import uuid4
 
 import numpy as np
 
+from .dialogue import (focused_question, greeting_answer, noise_transcript,
+                       normalize_transcript, visual_key, visual_question_key)
 from .transcription_worker import WhisperProcess, DEFAULT_MODEL_DIR
 from src.tools.search_query import web_instruction
 from src.tools.local_intents import local_instruction, is_local_request, SCOPE_PROMPT
@@ -32,12 +33,12 @@ class Utterance:
 class VadSegmenter:
     """WebRTC 30ms 判定，300ms 预留、600ms 句末、12s 上限。"""
 
-    def __init__(self, detector=None, on_start=None, on_discard=None):
+    def __init__(self, detector=None, on_start=None, on_discard=None, *, mobile=False):
         """创建 VAD；detector 仅供离线测试替换语音判定。"""
         if detector is None:
             import webrtcvad
             detector = webrtcvad.Vad(2)
-        self.detector = detector
+        self.detector, self.mobile = detector, mobile
         self.on_start, self.on_discard = on_start, on_discard
         self.reset()
 
@@ -45,6 +46,7 @@ class VadSegmenter:
         """重连/溢出时丢弃未结束语音，绝不把跨会话音频拼成指令。"""
         self.pending = np.zeros(0, dtype="float32")
         self.pending_overlap = False
+        self.noise_floor = .004
         self.pre = deque(maxlen=10)
         self.frames, self.voiced, self.quiet = [], 0, 0
         self.overlap, self.discarding = False, False
@@ -66,8 +68,16 @@ class VadSegmenter:
         self.completed_sequences = []
         while len(self.pending) >= 480:
             frame, self.pending = self.pending[:480], self.pending[480:]
+            frame_overlap, blocked = blocked, overlap
             pcm16 = (np.clip(frame, -1, 1) * 32767).astype("<i2").tobytes()
-            speech = float(np.sqrt(np.mean(frame * frame))) >= .005 and self.detector.is_speech(pcm16, 16000)
+            level = float(np.sqrt(np.mean(frame * frame)))
+            # 手机近讲和室内底噪电平不同。只从非语音段更新底噪，句中保留轻音。
+            floor = .005
+            if self.mobile:
+                floor = min(.015, max(floor, self.noise_floor * (1.35 if self.frames else 2.2)))
+            speech = level >= floor and self.detector.is_speech(pcm16, 16000)
+            if self.mobile and not self.frames and not speech:
+                self.noise_floor += .04 * (min(.012, level) - self.noise_floor)
             if speech:
                 self.last_speech_at = ended_at - len(self.pending) / 16000
             if self.discarding:
@@ -77,7 +87,7 @@ class VadSegmenter:
                 continue
             if not self.frames:
                 if not speech:
-                    self.pre.append((frame.copy(), blocked))
+                    self.pre.append((frame.copy(), frame_overlap))
                     continue
                 self.speech_started_at = ended_at - (len(self.pending) + 480) / 16000
                 self.frames = [f for f, _ in self.pre]
@@ -85,7 +95,7 @@ class VadSegmenter:
                 self.pre.clear()
                 self.response_sequence, self.response_started = 0, False
             self.frames.append(frame.copy())
-            self.overlap |= blocked and speech
+            self.overlap |= frame_overlap and speech
             self.voiced += bool(speech)
             if self.voiced >= 10 and not self.response_started:
                 self.response_sequence = self.on_start() if self.on_start else 0
@@ -106,15 +116,8 @@ class VadSegmenter:
                 elif self.on_discard:
                     self.on_discard(self.response_sequence, "short_noise")
                 self.frames, self.voiced, self.quiet, self.overlap = [], 0, 0, False
-        self.pending_overlap = overlap if len(self.pending) else False
+        self.pending_overlap = blocked if len(self.pending) else False
         return results
-
-
-def normalize_transcript(text):
-    """固定指令词做繁简兼容和标点归一，不使用会诱导 Whisper 的示例 prompt。"""
-    text = unicodedata.normalize("NFKC", text).lower()
-    table = str.maketrans("電腦查詢狀態報時當餘負載記憶體製這幫請給並寫現點鐘內謝檢個還", "电脑查询状态报时当余负载记忆体制这帮请给并写现点钟内谢检个还")
-    return re.sub(r"[\s，。！？、,.!?：:；;]", "", text.translate(table)).replace("记忆体", "内存")
 
 
 def route_web_instruction(text):
@@ -177,7 +180,7 @@ def route_task(text):
     from src.brain.agent.weather_document import document_query
     if document_query(text):
         return ('assistant', text)
-    if perception_request(text):
+    if greeting_answer(text) or perception_request(text):
         return None
     return route_instruction(text) or assistant_instruction(text)
 
@@ -198,20 +201,14 @@ def transcription_quality(segments):
                 return None, code
         texts.append(segment["text"].strip())
     text = "".join(texts).strip()
+    if len(text) <= 400 and noise_transcript(text):
+        return None, "noise_transcription"
     return (text, None) if text and len(text) <= 400 else (None, "invalid_transcription")
 
 
 def confirmed_text(segments):
     """兼容原校验入口，只有所有片段合格才返回用户文字。"""
     return transcription_quality(segments)[0]
-
-
-def visual_question_key(text):
-    """只识别中性的当前画面问句，繁简/标点统一后用于两次转写一致性核对。"""
-    key = normalize_transcript(text).translate(str.maketrans({"麼": "么", "麽": "么", "見": "见"}))
-    if re.fullmatch(r"(?:请问)?[这這](?:个|個)?是什么(?:东西)?", key):
-        return key
-    return key if re.fullmatch(r"(?:请|请你)?(?:描述一下)?(?:你现在|现在你|你|现在)?(?:看到了|看见了|看到|看见)(?:什么)", key) else None
 
 
 def conversation_retry_key(text):
@@ -261,7 +258,8 @@ class TaskPipeline:
         self.response_sequence, self.response_policy = 0, "allow"
         self.confirmed_ordinary_sequence = None
         self.response_guard = threading.Event()
-        self.visual_intent = None
+        self.visual_intent = self.greeting = None
+        self.visual_subject = ""
         self._last_recognition_notice = float("-inf")
         self.website_pending = None
         self.task_inputs = {}
@@ -291,7 +289,8 @@ class TaskPipeline:
                                             self.managed_event)
             self.task_manager.start()
             self.assistant_submitter = self.task_manager.submit
-        self.segmenter = VadSegmenter(on_start=self._response_started, on_discard=self._response_discarded)
+        self.segmenter = VadSegmenter(on_start=self._response_started, on_discard=self._response_discarded,
+                                      mobile=self.perception_only)
         try:
             self.decoder.start()
         except (FileNotFoundError, ValueError) as error:
@@ -323,14 +322,16 @@ class TaskPipeline:
         """分配新代次；重新连接不能继承待执行指令或半句话。"""
         with self.lock:
             self.memory_invalidated = False
-            self.visual_intent = None
+            self.visual_intent = self.greeting = None
+            self.visual_subject = ""
             self.turn_jpeg = None
             self.generation += 1
             self.session, self.sequence, self.active = uuid4().hex, 0, True
             self.response_sequence += 1
             self.response_guard.set()
             self.response_guard = threading.Event()
-            self.response_policy = "allow"
+            self.response_policy = "block"
+            self.confirmed_ordinary_sequence = None
             self._last_recognition_notice = float("-inf")
             self._clear_website_choice()
             self._drain(self.audio)
@@ -372,6 +373,7 @@ class TaskPipeline:
             self.response_guard.set()
             self.response_guard = threading.Event()
             self.response_policy = "pending"
+            self.greeting = None
             if self.frame_at is not None:
                 self.turn_jpeg = self.frame_at(self.segmenter.speech_started_at)
             return self.response_sequence
@@ -418,12 +420,12 @@ class TaskPipeline:
         if any(not isinstance(s, dict) or not isinstance(s.get("text"), str) for s in segments):
             return None
         candidate = "".join(s.get("text", "") for s in segments)
-        key = normalize_transcript(candidate).translate(str.maketrans({"麼": "么", "麽": "么", "見": "见"}))
+        key = visual_key(candidate)
         followup = conversation_retry_key(candidate)
-        if (len(key) > 20 or not (re.search(r"(?:看到|看见).*什么", key) or followup)
+        if (len(key) > 20 or not followup
                 or is_system_request(candidate) or is_online_request(candidate) or is_local_request(candidate)):
             return None
-        accepted, keys = [], []
+        accepted = []
         for length in (4800, 9600):
             with self.lock:
                 if not self._current_utterance(utterance, count=False) or time.monotonic() - utterance.ended_at > 15:
@@ -432,21 +434,26 @@ class TaskPipeline:
             pcm = np.concatenate((np.zeros(length, dtype="float32"), utterance.samples))
             text = confirmed_text(self.decoder.transcribe(pcm))
             current_key = conversation_retry_key(text) if text is not None else None
-            if current_key is None or (followup is not None and current_key != followup):
+            if current_key != followup:
                 with self.lock:
                     self.counters["visual_retry_rejected"] += 1
+                    if accepted and current_key is not None:
+                        self.counters["visual_retry_disagreement"] += 1
                 return None
             accepted.append(text)
-            keys.append(current_key)
-        if keys[0] != keys[1]:
-            with self.lock:
-                self.counters["visual_retry_disagreement"] += 1
-            return None
         with self.lock:
             if not self._current_utterance(utterance, count=False) or time.monotonic() - utterance.ended_at > 15:
                 return None
             self.counters["visual_retry_confirmed"] += 1
         return accepted[0]
+
+    def take_greeting(self):
+        """仅由唯一 WS 线程领取一次已确认的问候，下一话轮可撤销这句的播放。"""
+        with self.lock:
+            result, self.greeting = self.greeting, None
+            if result and self.current(self.generation) and not result[2].is_set():
+                return result
+            return None
 
     def response_state(self):
         """给 WS 返回普通回复权限；任务标记音频仍由独立证据队列核验。"""
@@ -561,7 +568,7 @@ class TaskPipeline:
                 text, reason = transcription_quality(segments)
                 if text:
                     text = self._verify_homophone(utterance, text)
-                if text is None and not utterance.overlap:
+                if text is None:
                     text = self._retry_visual_question(utterance, segments, reason)
                 with self.lock:
                     if not self._current_utterance(utterance):
@@ -578,25 +585,35 @@ class TaskPipeline:
                         self.callbacks.on_user_transcript(text)
                         self._notify("playback_stopped", {})
                         continue
-                    if utterance.overlap:
-                        self.counters["playback_rejected"] += 1
-                        self._response_decided(utterance, "block")
-                        self._notify("rejected", {"code": "playback_overlap"})
-                        continue
                     if text is None:
                         self.counters["quality_rejected"] += 1
                         self.counters["quality_" + reason] += 1
-                        self._notify_unclear_speech(utterance, reason)
+                        if not utterance.overlap and reason not in {"noise_transcription", "no_speech", "no_transcription", "repetitive_transcription"}:
+                            self._notify_unclear_speech(utterance, reason)
                         self._response_decided(utterance, "block")
+                        continue
+                    # 只接收可独立回答的视觉插话，绝不把重叠的音频交给工具或记忆。
+                    visual_key_text = visual_question_key(text)
+                    if utterance.overlap and not visual_key_text:
+                        self.counters["playback_rejected"] += 1
+                        self._response_decided(utterance, "block")
+                        if not self.perception_only and route_task(text):
+                            self._notify("rejected", {"code": "playback_overlap"})
                         continue
                     self.counters["transcriptions"] += 1
                     self._last_recognition_notice = float("-inf")
                     self.callbacks.on_user_transcript(text)
+                    greeting = greeting_answer(text)
+                    if greeting:
+                        self.greeting = (utterance.response_sequence, greeting, self.response_guard)
+                        self.response_policy = "block"
+                        self.visual_intent = None
+                        continue
                     if perception_request(text):
-                        key = normalize_transcript(text)
-                        watch = bool(re.search('实时|时时|持续', key))
-                        if visual_question_key(text):
-                            kind = 'scene'
+                        watch = bool(re.search('实时|时时|持续', normalize_transcript(text)))
+                        self.visual_subject = ""
+                        if visual_key_text:
+                            kind, self.visual_subject = focused_question(text) or ("scene", "")
                         elif not conversation_retry_key(text):
                             kind = 'activity'
                         elif self.visual_intent and self.visual_intent[0] == utterance.response_sequence - 1:
@@ -604,9 +621,9 @@ class TaskPipeline:
                         else:
                             kind = None
                         self.visual_intent = (utterance.response_sequence, kind, watch) if kind else None
-                if self.perception_only:
+                if self.perception_only or utterance.overlap:
                     with self.lock:
-                        missing = bool(self.visual_intent and self.visual_intent[0] == utterance.response_sequence
+                        missing = bool(self.perception_only and self.visual_intent and self.visual_intent[0] == utterance.response_sequence
                                        and self.turn_jpeg is None)
                         self._response_decided(utterance, "block" if missing else "allow")
                         if missing:

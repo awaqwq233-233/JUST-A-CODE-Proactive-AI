@@ -13,6 +13,7 @@ import threading
 import numpy as np
 
 from .gateway_client import GatewayClient, GatewayCallbacks, ROOT
+from .dialogue import voice_event
 from .media import request_camera_permission
 from . import realtime_protocol as protocol
 
@@ -35,7 +36,8 @@ class ConsoleCallbacks(GatewayCallbacks):
     def on_task_event(self, state, detail):
         """显示任务状态与实际文件，不模拟原生播报。"""
         value = detail.get("path") or detail.get("answer") or detail.get("code", "")
-        print(f"\n[大脑] {state}：{value}", flush=True)
+        source = "语音" if voice_event(state, detail) else "大脑"
+        print(f"\n[{source}] {state}：{value}", flush=True)
         if detail.get('website'):
             for item in detail['website']['candidates']:
                 print(f"  {item['id']}. {item['title']} · {item['url']}", flush=True)

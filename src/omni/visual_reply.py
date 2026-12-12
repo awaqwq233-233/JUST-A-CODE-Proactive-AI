@@ -5,6 +5,8 @@ import time
 
 import numpy as np
 
+from .dialogue import short_caption
+
 
 def scene_sample(jpeg):
     """在后台从实际发送的 JPEG 生成低分辨率颜色样本，不保存原图。"""
@@ -18,9 +20,10 @@ def scene_sample(jpeg):
 class VisualReply:
     """只在 Gateway 线程管理当前代次、请求编号和最近一次对照画面。"""
 
-    def __init__(self, pipeline, clock=time.monotonic):
+    def __init__(self, pipeline, clock=time.monotonic, *, focus=True):
         """绑定当前会话的视觉意图，默认不监看。"""
         self.pipeline, self.clock = pipeline, clock
+        self.focus, self.kind, self.subject = focus, None, ""
         self.sequence = self.guard = self.pending = self.sample = None
         self.at = self.last_check = self.last_request = 0
         self.requests = 0
@@ -32,7 +35,7 @@ class VisualReply:
 
     async def next_input(self, jpeg, gate, busy, remaining):
         """明确视觉问句绑定当前帧；简短追问给自然回复三秒，持续汇报最多一分钟。"""
-        self.can_request = bool(jpeg) and remaining >= 15
+        self.can_request = bool(jpeg) and remaining >= 8
         with self.pipeline.lock:
             intent = self.pipeline.visual_intent
             if not intent or self.pipeline.response_guard.is_set() or self.pipeline.response_policy != 'allow':
@@ -42,9 +45,11 @@ class VisualReply:
                 return None
             guard = self.pipeline.response_guard
             turn_jpeg = getattr(self.pipeline, 'turn_jpeg', None)
+            subject = getattr(self.pipeline, 'visual_subject', '')
         now = self.clock()
         if self.sequence != sequence:
             self.sequence, self.guard, self.at = sequence, guard, now
+            self.kind, self.subject = kind, subject
             self.owns, self.pending, self.requests, self.sample = False, None, 0, None
             self.last_caption = ''
             self.retry_empty = self.retried = False
@@ -55,7 +60,7 @@ class VisualReply:
             jpeg = turn_jpeg
         if self.pending and now - self.last_request > 12:
             self.pending, self.owns = None, False
-        if not jpeg or busy or remaining < 15 or now - self.at >= 60 or self.requests >= 10:
+        if not jpeg or busy or remaining < 8 or now - self.at >= 60 or self.requests >= 10:
             return None
         if self.pending or gate.sequence != sequence or gate.blocked or not self.pipeline.user_quiet():
             return None
@@ -78,7 +83,14 @@ class VisualReply:
         self.pending = f'visual:{sequence}:{self.requests}'
         self.owns, self.last_request = True, now
         self.request_jpeg = jpeg
-        return {'id': self.pending, 'kind': kind}
+        kind = self.kind
+        request = {'id': self.pending, 'kind': kind}
+        if kind in {'object', 'brand'}:
+            if not self.focus:
+                request['kind'] = 'scene'
+            elif subject:
+                request['subject'] = subject
+        return request
 
     def suppress_ordinary(self):
         """当前视觉请求接管该轮补答，下一句的 VAD 立即撤销接管。"""
@@ -86,6 +98,8 @@ class VisualReply:
             intent = self.pipeline.visual_intent
             if self.pipeline.response_guard.is_set() or self.pipeline.response_policy != 'allow':
                 return False
+            if intent and intent[0] == self.pipeline.response_sequence and intent[1] in {'object', 'brand'}:
+                return True
             if (self.can_request and intent and intent[0] == self.pipeline.response_sequence and intent[1] != 'detail'
                     and (self.sequence != intent[0] or not self.requests)):
                 return True
@@ -100,14 +114,23 @@ class VisualReply:
             self.owns = False
             return None
         if event.get('state') != 'caption':
-            self.retry_empty = event.get('state') == 'empty' and not self.retried and self.requests < 10
+            # 插话已经撤销客户端播放时，上一句仍可能在后端收尾。仅原帧原目标重试一次。
+            retryable = event.get('state') == 'empty' or (
+                event.get('state') == 'rejected' and self.kind in {"object", "brand"})
+            self.retry_empty = retryable and not self.retried and self.requests < 10
             self.owns = self.retry_empty
             return None
         text = event.get('text')
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 140 or re.search(r'[<>\x00-\x1f\x7f]', text):
             self.owns = False
             return None
-        sentence = re.split(r'(?<=[。！？!?])', text.strip(), maxsplit=1)[0]
+        sentence = short_caption(text, self.kind, self.subject)
+        if (self.focus and self.kind == "object" and not self.retried
+                and sentence in {"看不清具体是哪一种。", "没看清这件物品。"}
+                and re.search(r"鼠标|键盘|耳机|手表|手机|相机|电脑|显示器|音箱|电器|充电器|咖啡豆", self.subject)):
+            # 用户已给出品类时，允许同一张图再读一次商标。只有最终答案才显示和合成。
+            self.retry_empty, self.kind = True, "brand"
+            return None
         normal = sentence.rstrip('，。！？.!? ')
         if not normal or normal == self.last_caption:
             return None

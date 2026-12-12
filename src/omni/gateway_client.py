@@ -19,10 +19,10 @@ from .media import LiveDevices
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PROMPT = (
-    "你是 J.A.C. 本地私人助手，称呼用户为 bo s s。请自然地用简体中文回应听到的话，"
-    "根据实时画面如实描述环境。没听清就请用户重复，不编造任务或已执行的操作。"
-    "用户问你看到了什么、你看见什么时，请直接描述当前画面中的主要人物或物品，"
-    "不要等待用户再说描述一下；画面不清楚时说明看不清，不推测身份或细节。"
+    "你是 J.A.C. 本地私人助手。用简短自然的中文回答用户刚问的问题，答完就停。"
+    "问候只回应问候。安静、杂音、背景人声和镜头变化时保持聆听。"
+    "用户明确问画面时才讲所见。问物品只说名称，问品牌只说可辨认的商标，"
+    "看不清就说看不清。只有问整个画面才描述环境。不重复，不编造操作。"
     "要求实时汇报时先用一句话描述此刻动作，随后只说观察到的变化，画面未变时保持聆听。"
     "感知回复本身不执行电脑操作；只有明确启用的任务通道能执行已支持任务，云端尚未接入。"
 )
@@ -54,7 +54,7 @@ class GatewayCallbacks:
         """接收异常类型或经校验的协议错误。"""
 
     def on_user_transcript(self, text):
-        """接收完整、通过置信度校验且没有播放重叠的用户转写。"""
+        """接收已核验的转写，包括仅允许停止播放或视觉问答的插话。"""
 
     def on_task_event(self, state, detail):
         """接收大脑任务状态；完成事件含真实本机报告路径。"""
@@ -173,7 +173,7 @@ class GatewayClient:
             self._recent.append(self._pending_text[-2000:])
         self._pending_text = ""
 
-    def _deliver_output(self, kind, value, devices, guard=None):
+    def _deliver_output(self, kind, value, devices, guard=None, *, complete=False):
         """只交付已放行普通回复或已核验任务结果，取消块不进入播放队列。"""
         if self._stop.is_set() or (guard is not None and guard.is_set()):
             return
@@ -183,7 +183,9 @@ class GatewayClient:
                 self._reply = (self._reply + value)[-8192:]
             self.callbacks.on_text_delta(value)
         else:
-            if guard is not None and (self._pipeline is not None or hasattr(devices, 'enqueue_task_output')):
+            if complete and hasattr(devices, "enqueue_complete_reply"):
+                devices.enqueue_complete_reply(value, guard)
+            elif guard is not None and (self._pipeline is not None or hasattr(devices, 'enqueue_task_output')):
                 devices.enqueue_task_output(value, guard)
             else:
                 devices.enqueue_output(value)
@@ -197,7 +199,13 @@ class GatewayClient:
         gate = gate or ResponseGate(self._pipeline, self.callbacks, request_listen=self._listen_requested.set)
         gate_counts = Counter()
         while True:
-            for kind, value, guard in gate.poll():
+            if self._speech is not None and hasattr(self._pipeline, "take_greeting"):
+                greeting = self._pipeline.take_greeting()
+                if greeting:
+                    sequence, text, guard = greeting
+                    self._deliver_output("text", text, devices, guard)
+                    self._speech.offer_reply(f"greet:{sequence}", text, guard)
+            for kind, value, guard in gate.poll(suppress=visual is not None and visual.suppress_ordinary()):
                 if visual is None or not visual.suppress_ordinary():
                     self._deliver_output(kind, value, devices, guard)
             with self._lock:
@@ -213,7 +221,10 @@ class GatewayClient:
                 return event.get("reason", "unknown")
             if event["type"] == "task.speech":
                 if self._speech is not None and not self._stop.is_set():
-                    self._speech.event(event)
+                    job = self._speech.event(event)
+                    if job:
+                        self._deliver_output("audio", np.concatenate(job.pcm), devices,
+                                             job.cancellation, complete=True)
                 continue
             if event["type"] == "visual.reply" and visual is not None:
                 empty = (event.get('state') == 'empty' and visual.pending == event.get('id')
@@ -223,14 +234,14 @@ class GatewayClient:
                 if caption and not self._stop.is_set():
                     self._deliver_output("text", caption, devices, visual.guard)
                     gate.responded = True
-                    self._speech.offer_visual(event["id"], caption, visual.guard)
+                    self._speech.offer_reply(event["id"], caption, visual.guard)
                     with self._lock:
                         self._stats["visual_captions"] += 1
                 elif empty and not self._stop.is_set() and not visual.guard.is_set():
                     if not visual.retry_empty and not gate.notified:
                         gate.notified = True
                         self.callbacks.on_task_event('visual_unclear', {})
-                        self._speech.offer_visual(event["id"], '这一帧没有取得清楚的描述。', visual.guard)
+                        self._speech.offer_reply(event["id"], '这一帧没有取得清楚的描述。', visual.guard)
                     with self._lock:
                         self._stats["visual_empty"] += 1
                 continue
@@ -250,7 +261,7 @@ class GatewayClient:
                 if speech_id is not None:
                     if self._speech is None or not self._speech.text_delta(speech_id, text):
                         continue
-                    if not speech_id.startswith('visual:'):
+                    if not speech_id.startswith(('visual:', 'greet:')):
                         self._deliver_output("text", text, devices)
                 else:
                     if visual is not None and visual.suppress_ordinary():
@@ -332,9 +343,10 @@ class GatewayClient:
                     from .response_gate import ResponseGate
                     from .visual_reply import VisualReply
                     gate = ResponseGate(self._pipeline, self.callbacks, request_listen=self._listen_requested.set)
-                    visual = (VisualReply(self._pipeline) if self.device_kwargs["video_enabled"] and self._speech is not None and
+                    focus = (created.get("capabilities") or {}).get("visual_focus") == 1
+                    visual = (VisualReply(self._pipeline, focus=focus) if self.device_kwargs["video_enabled"] and self._speech is not None and
                               (created.get("capabilities") or {}).get("visual_reply") == 1 else None)
-                    if (self.device_kwargs['video_enabled'] and self._speech is not None and visual is None
+                    if (self.device_kwargs['video_enabled'] and self._speech is not None and (visual is None or not focus)
                             and not self._visual_upgrade_notified):
                         self._visual_upgrade_notified = True
                         self.callbacks.on_task_event('visual_upgrade', {})
@@ -389,6 +401,11 @@ class GatewayClient:
                                     jpeg = visual.request_jpeg
                                     with self._lock:
                                         self._stats["visual_requests"] += 1
+                            if not fields and not self._speech.active and (
+                                    (visual and visual.suppress_ordinary())
+                                    or self._pipeline.response_state()[1] == "block"):
+                                # 已接管的话轮和未确认输入只需聆听，不生成第二条环境旁白。
+                                fields["force_listen"] = True
                         message = protocol.build_input(chunk, jpeg)
                         message["input"].update(fields)
                         await ws.send(json.dumps(message))
@@ -515,7 +532,7 @@ class GatewayClient:
         """运行固定协议会话，仅对网络错误限次退避重试，停止请求不会重连。"""
         if not self.consent_devices:
             raise ValueError("须明确同意使用摄像头、麦克风并戴好耳机")
-        voice = await asyncio.to_thread(protocol.load_audio, self.ref_audio_path)
+        voice = await asyncio.to_thread(protocol.load_reference, self.ref_audio_path)
         failures = completed = 0
         while not self._stop.is_set() and (max_sessions is None or completed < max_sessions):
             self.callbacks.on_state("connecting" if completed == 0 else "reconnecting")

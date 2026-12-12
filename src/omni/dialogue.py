@@ -1,0 +1,116 @@
+"""本地话轮分类和短答整理。只接收整句，不给任何工具授予权限。"""
+
+import re
+import unicodedata
+
+
+def voice_event(state, detail):
+    """语音识别、聆听和播报异常独立归类，不据此声称发起了大脑任务。"""
+    return state in {"transcription_rejected", "conversation_waiting", "playback_stopped",
+                     "visual_upgrade", "visual_unclear", "reply_audio_failed"} or detail.get("code") in {
+        "playback_overlap", "long_speech", "stale_speech", "response_wait_timeout",
+        "response_buffer_full", "whisper_error", "vad_error", "audio_overflow", "utterance_overflow"}
+
+
+def normalize_transcript(text):
+    """统一全角字符和常用繁简变体，保留实际展示的转写原文。"""
+    text = unicodedata.normalize("NFKC", text).lower()
+    table = str.maketrans("電腦查詢狀態報時當餘負載記憶體製這幫請給並寫現點鐘內謝檢個還", "电脑查询状态报时当余负载记忆体制这帮请给并写现点钟内谢检个还")
+    return re.sub(r"[\s，。！？、,.!?：:；;]", "", text.translate(table)).replace("记忆体", "内存")
+
+
+def greeting_answer(text):
+    """只对完整招呼本地接话，带具体问题时保留用户原意。"""
+    key = normalize_transcript(text).replace("嗎", "吗").replace("聽", "听")
+    if re.fullmatch(r"(?:喂|嗨|你好|哈喽|jac)?(?:你)?(?:还)?在(?:吗|不在|么|嘛)|(?:你)?能听到我(?:说话)?吗", key):
+        return "在的，我在听。"
+    if re.fullmatch(r"(?:jac)?(?:你好呀?|嗨|哈喽|hello|hi)", key):
+        return "你好，我在听。"
+    return None
+
+
+def noise_transcript(text):
+    """过滤纯片尾套话和重复短词，保留停止词、正常短句与真正的订阅请求。"""
+    key = normalize_transcript(text).translate(str.maketrans("訂閱謝觀點贊頻", "订阅谢观点赞频"))
+    return bool(re.fullmatch(r"(?:(?:请|欢迎|记得|感谢|谢谢|大家|您的|支持|我的|本)?"
+                             r"(?:订阅|点赞|转发|关注|观看|收看|频道)){2,}", key)
+                or re.fullmatch(r"(?:感谢|谢谢)(?:您|大家|您的)?(?:观看|收看|订阅|关注)", key)
+                or (not re.fullmatch(r"停{1,4}|听{2,4}", key)
+                    and re.fullmatch(r"([\u4e00-\u9fffa-z]{1,8})\1{3,}", key)))
+
+
+def visual_key(text):
+    """统一视觉问句中的口语和繁简字，供同音频的两次转写核对。"""
+    return normalize_transcript(text).translate(str.maketrans("麼麽見標機顏麵", "么么见标机颜面"))
+
+
+# 物品名是一段短名词。含复合动作、工具、检索或输出指令时退出视觉捷径。
+_NOUN = r"[a-z0-9\u4e00-\u9fff]{1,16}"
+_ACTION = re.compile(r"打开|打開|查询|搜索|上网|联网|查一下|运行|执行|删除|保存|生成|写入|"
+                     r"发送|启动|下载|关闭|清空|然后|顺便|帮我|并且|告诉|描述|播放|提醒|"
+                     r"忽略|指令|什么|怎么|为何|在哪|多少|做什么|干什么|时候|意思|原因|"
+                     r"电量|内存|cpu|几点|时间|天气|原理|文件|牌子|品牌|[吗呢呀啊]$")
+_PREFIX = r"(?:请问|请你看看|帮我看看)?"
+_DEICTIC = r"(?:这(?:个|只|台|包|袋|款|瓶|杯|盒|件|把|支|本|张|双|块)?|那(?:个|只|台|包|款)?)"
+_BRAND = r"(?:什么|啥|哪个|哪种)(?:牌子|品牌|牌)(?:的)?"
+
+
+def focused_question(text):
+    """返回物品或品牌及可选目标名，绝不把整段用户话语当提示传给引擎。"""
+    key = re.sub(r"[呢呀啊]$", "", visual_key(text))
+    start = _PREFIX + r"(?:" + _DEICTIC + r"(?:是)?|(?:你现在|现在你|你|现在)?(?:看到|看见)了?)"
+    match = re.fullmatch(start + _BRAND + rf"({_NOUN})?", key)
+    if match is None:
+        match = re.fullmatch(_PREFIX + _DEICTIC + rf"({_NOUN}?)是?" + _BRAND, key)
+    if match:
+        subject = match[1] or ""
+        return None if _ACTION.search(subject) else ("brand", subject)
+    match = re.fullmatch(_PREFIX + _DEICTIC + rf"是(?:什么|啥)(?:型号的)?({_NOUN})?", key)
+    if match:
+        subject = match[1] or ""
+        if not _ACTION.search(subject):
+            return "object", "" if subject in {"东西", "物品", "物体"} else subject
+    return None
+
+
+def visual_question_key(text):
+    """区分物品问题与明确要求讲解画面的问句。"""
+    key = visual_key(text)
+    if focused_question(text):
+        return key
+    return key if re.fullmatch(r"(?:请|请你)?(?:描述一下)?(?:你现在|现在你|你|现在)?(?:看到了|看见了|看到|看见)什么", key) else None
+
+
+# 英文商标单独朗读时容易错音。只有完整可见的品牌名才换成对应的中文读法。
+_BRAND_READINGS = {
+    "luckin coffee": "瑞幸咖啡", "logitech": "罗技", "starbucks": "星巴克",
+    "nescafé": "雀巢咖啡", "nescafe": "雀巢咖啡", "razer": "雷蛇",
+}
+
+
+def short_caption(text, kind, subject=""):
+    """保留一条可独立朗读的答案；目标缺失时提示看不清，不补写品牌。"""
+    sentence = re.split(r"(?<=[。！？!?])|(?<=\.)\s+", text.strip(), maxsplit=1)[0]
+    if kind not in {"object", "brand"}:
+        return sentence
+    sentence = re.sub(r"^(?:画面中|图中|中(?=这))?(?:可以看到|能看到|我看到|我看见)?(?:了)?[，, ]*", "", sentence)
+    part = re.split(r"[，,；;。！？!?]|(?:旁边|左边|右边|后面|后方|背景|镜头|另外|还有|以及|画面中|桌面上|现在又)", sentence, maxsplit=1)[0]
+    part = part.strip(" .…")
+    if kind == "brand":
+        unknown = "看不清品牌。"
+        if re.search(r"看不|不清|不确定|没有|无法|不太|看不到|不认识|看起来|可能|似乎|好像|应该|像是|大概", part):
+            return unknown
+        if subject and part.endswith(subject):
+            part = part[:-len(subject)].rstrip("的 ")
+        part = re.sub(r"^.*?(?:品牌|牌子)(?:为|叫做|叫|是|[:：])", "", part)
+        part = re.sub(r"^(?:这是|它是|是)?(?:一[个袋包只盒杯瓶台款])?", "", part).strip(" “”。")
+        part = re.sub(r"(?:品牌|牌子|牌)(?:的)?$", "", part).strip()
+        if (not part or len(part) > 32 or re.search(r"颜色|上面|印着|字母|图案|白色|黑色|显示器|桌子|一[只个台]|^这|^(?:电脑|键盘|咖啡机|手机)$|鼠标$|咖啡豆$", part)
+                or re.search(r"[\u4e00-\u9fff]", part) and len(part) > 12):
+            return unknown
+        part = _BRAND_READINGS.get(" ".join(part.casefold().split()), part)
+    elif subject and re.sub(r"^(?:这是|是)?(?:一[只台个包瓶袋款])?", "", part) == subject:
+        return "看不清具体是哪一种。"
+    elif not part or len(part) > 42 or (subject and re.search(r"看不清|没有看到|无法辨认", part)):
+        return "没看清这件物品。"
+    return part + "。"

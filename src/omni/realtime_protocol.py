@@ -31,6 +31,25 @@ def load_audio(path: Path) -> np.ndarray:
     return np.asarray(mono, dtype="<f4")
 
 
+def load_reference(path: Path) -> np.ndarray:
+    """仅压短参考音中的长静音，保留音节边缘与自然停顿，不改文件和输入录音。"""
+    data = load_audio(path)
+    if not INPUT_RATE <= len(data) <= 30 * INPUT_RATE:
+        return data
+    step = INPUT_RATE // 50
+    frames = data[:len(data) // step * step].reshape(-1, step)
+    rms = np.sqrt(np.mean(frames ** 2, axis=1))
+    voiced = np.flatnonzero(rms > max(.0003, rms.max() * .01))
+    if len(voiced) < 30:
+        return data
+    keep = np.ones(len(data), dtype=bool)
+    keep[:max(0, voiced[0] - 5) * step] = False
+    keep[(voiced[-1] + 7) * step:] = False
+    for index in np.flatnonzero(np.diff(voiced) > 21):
+        keep[(voiced[index] + 7) * step:(voiced[index + 1] - 6) * step] = False
+    return data[keep] if np.count_nonzero(keep) >= INPUT_RATE else data
+
+
 def encode_pcm(samples: np.ndarray) -> str:
     """把 mono float32 波形编码成协议要求的 little-endian Base64。"""
     samples = np.asarray(samples, dtype="<f4")

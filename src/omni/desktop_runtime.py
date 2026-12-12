@@ -5,6 +5,7 @@ import sys
 import threading
 
 from .gateway_client import GatewayClient, GatewayCallbacks, ROOT
+from .dialogue import voice_event
 from src.utils.context import SharedContext
 
 
@@ -68,7 +69,7 @@ class DesktopCallbacks(GatewayCallbacks):
         if self.runtime.task_callback:
             self.runtime.task_callback(state, detail)
         else:
-            source = "语音" if state == "transcription_rejected" else "大脑"
+            source = "语音" if voice_event(state, detail) else "大脑"
             value = detail.get("path") or detail.get("answer") or detail.get("code", "")
             print(f"\n[{source}] {state}：{value}", flush=True)
 

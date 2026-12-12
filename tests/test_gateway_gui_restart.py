@@ -208,9 +208,11 @@ def test_preview_clear_erases_entire_painted_widget(window):
     window._safe_stop_runtime()
     wait_gui(lambda: not window._stopping)
     image = window.video_label.grab().toImage()
-    for x in (8, image.width() // 2, image.width() - 9):
+    for x in (8, image.width() - 9):
         color = image.pixelColor(x, image.height() // 2)
-        assert color.name() == "#0a1e34", "停止后仍有旧合成帧残留"
+        assert color.name() == "#eef3fc", "停止后未恢复浅色取景框"
+    assert all(image.pixelColor(x, image.height() // 2).name() != "#000032"
+               for x in range(image.width())), "停止后仍有旧合成帧残留"
 
 
 def test_slow_stop_keeps_qt_responsive_and_blocks_restart(window, monkeypatch):
@@ -384,13 +386,58 @@ def test_compact_window_and_collapsed_settings_keep_readable_layout(window):
     window.resize(1100, 700)
     window.show()
     QTest.qWait(30)
+    assert not window.option_panel.isVisible()
+    full_width = window.content_splitter.width()
+    window.settings_btn.click()
+    drawer = window.settings_drawer
+    wait_gui(lambda: drawer.width() == drawer.extent + drawer.gap)
     assert window.console.width() >= 240
     assert window.video_label.width() >= 280
     previous = window.content_splitter.width()
-    window.settings_btn.setChecked(False)
-    QTest.qWait(30)
-    assert window.content_splitter.width() > previous
-    assert not window.option_panel.isVisible()
+    window.settings_btn.click()
+    wait_gui(lambda: not window.option_panel.isVisible())
+    assert window.content_splitter.width() == full_width > previous
+
+
+def test_reverse_settings_and_return_home_preserves_edits(window):
+    """连续点击反转动画，返回对话后重新定位设备页仍保留未应用的参数。"""
+    window.show()
+    drawer = window.settings_drawer
+    window.settings_btn.click()
+    wait_gui(lambda: 0 < drawer.width() < drawer.extent + drawer.gap)
+    window.settings_btn.click()
+    wait_gui(lambda: not drawer.isVisible())
+    window.settings_btn.click()
+    wait_gui(lambda: drawer.width() == drawer.extent + drawer.gap)
+    for index, button in enumerate(window.option_tabs):
+        button.click()
+        assert window.pages.currentIndex() == index
+    window.url_edit.setText("ws://127.0.0.1:8006")
+    window.diagnostics_btn.click()
+    wait_gui(lambda: window.diagnostics.isVisible() and window.log_drawer.height() > 20)
+    window.home_btn.click()
+    wait_gui(lambda: not drawer.isVisible() and not window.diagnostics.isVisible())
+    window._show_devices()
+    assert window.pages.currentIndex() == 0
+    assert window.url_edit.text() == "ws://127.0.0.1:8006"
+
+
+def test_restored_tasks_and_uncertain_audio_leave_conversation_alone(window):
+    """历史恢复按任务去重，未确认片段只进诊断，不打断当前对话。"""
+    window.show()
+    window._append_transcript("这是什么")
+    window._append_reply("咖啡豆")
+    before = window.console.toPlainText()
+    for task_id in ("a", "a", "b"):
+        window._append_task("task_restored", {"id": task_id})
+    assert "2 项" in window.task_center_btn.toolTip()
+    window._append_task("transcription_rejected", {"reason": "no_speech", "sequence": 14})
+    assert "有效人声不足" in window.diagnostics.toPlainText()
+    assert not window.notice.isVisible()
+    assert window.console.toPlainText() == before
+    window._append_task("rejected", {"code": "playback_overlap"})
+    assert window.notice.isVisible() and "重叠" in window.notice.text()
+    assert window.console.toPlainText() == before
 
 
 def test_log_streams_are_restored_after_close(window):

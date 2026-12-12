@@ -1,5 +1,5 @@
 diff --git a/tools/omni/omni.cpp b/tools/omni/omni.cpp
-index 3e029c6..9597272 100644
+index 3e029c6..010561f 100644
 --- a/tools/omni/omni.cpp
 +++ b/tools/omni/omni.cpp
 @@ -307,6 +307,7 @@ struct omni_output {
@@ -128,15 +128,28 @@ index 3e029c6..9597272 100644
          t2w_out->is_final = is_end_of_turn;
          t2w_out->is_chunk_end = !is_end_of_turn;  // 非 turn 结束时才用 is_chunk_end
          t2w_out->round_idx = ctx_omni->simplex_round_idx;  // 🔧 传递轮次索引
-@@ -6324,6 +6345,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+@@ -6322,8 +6343,20 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+             accumulated_is_end_of_turn = false;
+             
              // 累积所有队列中的数据
++            const auto speech_id = queue.front()->jac_speech_id;
++            if (!speech_id.empty() && speech_id != ctx_omni->jac_tts_speech_id) {
++                // A visual query can preempt an unfinished speculative response.
++                // Chunk zero resets the TTS KV and must not inherit an unfinished word.
++                chunk_idx = tts_n_past = 0;
++                turn_eos_flushed = llm_finish = tts_finish = false;
++                audio_tokens.clear();
++                all_audio_tokens.clear();
++                incomplete_bytes.clear();
++            }
              while (!queue.empty()) {
                  LLMOut *llm_out = queue.front();
++                if (speech_id != llm_out->jac_speech_id) break;
 +                ctx_omni->jac_tts_speech_id = llm_out->jac_speech_id;
                  llm_finish |= llm_out->llm_finish;
                  bool item_is_eot = llm_out->is_end_of_turn;
                  accumulated_is_end_of_turn |= item_is_eot;
-@@ -6391,6 +6413,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+@@ -6391,6 +6424,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                      
                      if (ctx_omni->t2w_thread_info) {
                          T2WOut *t2w_out = new T2WOut();
@@ -144,7 +157,7 @@ index 3e029c6..9597272 100644
                          t2w_out->audio_tokens.clear();
                          t2w_out->is_final = false;
                          t2w_out->is_chunk_end = true;
-@@ -6458,6 +6481,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+@@ -6458,6 +6492,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                  // LISTEN/CHUNK_EOS
                  if (ctx_omni->t2w_thread_info) {
                      T2WOut *t2w_out = new T2WOut();
@@ -152,7 +165,7 @@ index 3e029c6..9597272 100644
                      t2w_out->audio_tokens.clear();
                      t2w_out->is_final = false;
                      t2w_out->is_chunk_end = true;
-@@ -6478,6 +6502,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+@@ -6478,6 +6513,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                  // 非双工模式
                  if (ctx_omni->t2w_thread_info) {
                      T2WOut *t2w_out = new T2WOut();
@@ -160,7 +173,7 @@ index 3e029c6..9597272 100644
                      t2w_out->audio_tokens.clear();
                      t2w_out->is_final = true;
                      t2w_out->is_chunk_end = false;
-@@ -6575,12 +6600,8 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+@@ -6575,12 +6611,8 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                              merged_embeddings[i] = llm_embeds[i] + projected_hidden[i];
                          }
                          
@@ -175,7 +188,7 @@ index 3e029c6..9597272 100644
                          
                          merged_success = true;
                      }
-@@ -6715,6 +6736,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+@@ -6715,6 +6747,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                      // LISTEN/CHUNK_EOS: 保持 TTS 状态
                      if (ctx_omni->t2w_thread_info) {
                          T2WOut *t2w_out = new T2WOut();
@@ -183,7 +196,7 @@ index 3e029c6..9597272 100644
                          t2w_out->audio_tokens.clear();
                          t2w_out->is_final = false;
                          t2w_out->is_chunk_end = true;
-@@ -6731,6 +6753,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+@@ -6731,6 +6764,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                      // 真正的轮次结束
                      if (ctx_omni->t2w_thread_info && !turn_eos_flushed) {
                          T2WOut *t2w_out = new T2WOut();
@@ -191,7 +204,7 @@ index 3e029c6..9597272 100644
                          t2w_out->audio_tokens.clear();
                          t2w_out->is_final = true;
                          t2w_out->round_idx = ctx_omni->simplex_round_idx;  // 🔧 传递轮次索引
-@@ -6778,6 +6801,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
+@@ -6778,6 +6812,7 @@ void tts_thread_func_duplex(struct omni_context * ctx_omni, common_params *param
                  } else {
                      if (ctx_omni->t2w_thread_info) {
                          T2WOut *t2w_out = new T2WOut();
@@ -199,15 +212,16 @@ index 3e029c6..9597272 100644
                          t2w_out->audio_tokens.clear();
                          t2w_out->is_final = true;
                          t2w_out->is_chunk_end = false;
-@@ -8911,6 +8935,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
+@@ -8911,6 +8946,8 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
      int wav_idx = 0;
      const int sample_rate = omni::flow::Token2Wav::kSampleRate;
      
 +    std::set<std::string> jac_failed_speech;
++    std::string jac_window_owner;
      while (t2w_thread_running) {
          // 🔧 [P0-打断检测] 检测 break_event 并清空队列
          if (ctx_omni->break_event.load()) {
-@@ -8958,6 +8983,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
+@@ -8958,6 +8995,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
          
          // Get all available tokens from queue
          std::vector<llama_token> new_tokens;
@@ -215,7 +229,7 @@ index 3e029c6..9597272 100644
          bool is_final = false;
          bool is_chunk_end = false;  // 标记 TTS chunk 结束
          int received_round_idx = -1;  // 🔧 保存传入的 round_idx
-@@ -8966,6 +8992,9 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
+@@ -8966,6 +9004,9 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
          bool have_enqueue_time = false;
          while (!queue.empty()) {
              T2WOut *t2w_out = queue.front();
@@ -225,7 +239,7 @@ index 3e029c6..9597272 100644
              queue.pop();
              if (!have_enqueue_time || t2w_out->enqueue_time < oldest_enqueue_time) {
                  oldest_enqueue_time = t2w_out->enqueue_time;
-@@ -8980,6 +9009,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
+@@ -8980,6 +9021,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
                  received_round_idx = t2w_out->round_idx;
              }
              delete t2w_out;
@@ -233,7 +247,32 @@ index 3e029c6..9597272 100644
          }
          
          lock.unlock();
-@@ -9077,7 +9107,10 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
+@@ -8987,6 +9029,16 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
+         if (new_tokens.empty() && !is_chunk_end && !is_final) {
+             continue;
+         }
++
++        // Do not reuse a different reply's lookahead, mel or vocoder tail.
++        // The Token2Wav thread alone owns the stream during inference.
++        if (jac_window_owner != jac_speech_id) {
++            jac_window_owner = jac_speech_id;
++            token_buffer = {4218, 4218, 4218};
++            if (!jac_speech_id.empty() && ctx_omni->jac_restore_voice && !ctx_omni->jac_restore_voice()) {
++                jac_failed_speech.insert(jac_speech_id);
++            }
++        }
+         
+         // 📌 [轮次切换检测] 使用 T2WOut 传入的 round_idx 判断，而不是直接读取 ctx_omni->simplex_round_idx
+         // 原因：TTS 线程在发送 is_final 之前会递增 simplex_round_idx，导致竞态条件
+@@ -9071,13 +9123,17 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
+             auto t2w_start = std::chrono::high_resolution_clock::now();
+             
+             std::vector<float> chunk_wav;
+-            if (ctx_omni->token2wav_session->feed_window(window, is_last_window, chunk_wav)) {
++            if (!jac_failed_speech.count(jac_speech_id) &&
++                ctx_omni->token2wav_session->feed_window(window, is_last_window, chunk_wav)) {
+                 auto t2w_end = std::chrono::high_resolution_clock::now();
+                 double t2w_ms = std::chrono::duration<double, std::milli>(t2w_end - t2w_start).count();
                  
                  if (!chunk_wav.empty()) {
                      // Audio output callback (for WS protocol)
@@ -245,7 +284,7 @@ index 3e029c6..9597272 100644
                          ctx_omni->audio_output_cb(chunk_wav.data(), static_cast<int>(chunk_wav.size()),
                                                    sample_rate, is_last_window);
                      }
-@@ -9137,6 +9170,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
+@@ -9137,6 +9193,7 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
                      }
                  }
              } else {
@@ -253,7 +292,7 @@ index 3e029c6..9597272 100644
                  LOG_ERR("T2W线程: feed_window 失败\n");
              }
              
-@@ -9223,7 +9257,18 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
+@@ -9223,7 +9280,18 @@ void t2w_thread_func_cpp(struct omni_context * ctx_omni, common_params *params)
                  break;
              }
          }
@@ -273,7 +312,7 @@ index 3e029c6..9597272 100644
      }
      
      print_with_timestamp("T2W(C++) 线程: 停止\n");
-@@ -9838,7 +9883,8 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+@@ -9838,7 +9906,8 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
      int decode_start_cache_len = ctx_omni->n_past;
  
      // ---- force_listen：会话开局强制 LISTEN N 次 ----
@@ -283,7 +322,7 @@ index 3e029c6..9597272 100644
          ctx_omni->force_listen_used++;
          if (ctx_omni->special_token_listen >= 0) {
              common_sampler_accept(ctx_omni->ctx_sampler, ctx_omni->special_token_listen, true);
-@@ -9852,7 +9898,9 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+@@ -9852,7 +9921,9 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
          ctx_omni->slide_last_was_listen = true;
          ctx_omni->ended_with_listen     = true;
          ctx_omni->current_turn_ended    = false;
@@ -294,7 +333,7 @@ index 3e029c6..9597272 100644
              ctx_omni->speek_done = true;
          }
          print_with_timestamp("Duplex decode: force_listen %d/%d, emit __IS_LISTEN__\n",
-@@ -9867,13 +9915,28 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+@@ -9867,13 +9938,48 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
          return true;
      }
  
@@ -303,8 +342,23 @@ index 3e029c6..9597272 100644
 +    bool visual_start = visual_kind != 0;
 +    bool visual_finished = false;
 +    if (visual_start) {
-+        const char *question = visual_kind == 2 ? "只用一句中文描述这张图中可见的动作或物品；没有人就描述画面，不推测前后变化。"
-+            : visual_kind == 3 ? "请用一句中文具体描述当前画面的可见细节。" : "你看到了什么？请用一句中文描述当前画面。";
++        std::string question;
++        if (visual_kind == 4 || visual_kind == 5) {
++            const auto & subject = ctx_omni->jac_visual_subject;
++            const std::string target = subject.empty() ? "画面中央最靠近镜头的物品" : "图中的" + subject;
++            if (visual_kind == 5) {
++                question = target + "是什么牌子？只回答能从商标读出的品牌名。看不清就说看不清品牌。";
++            } else if (subject.empty()) {
++                question = target + "是什么？只用一个短句说出这件物品的名称。看不清就说看不清。";
++            } else {
++                question = target + "具体是哪一种？优先回答看清的品牌、型号或品种。"
++                    "只答一个短句。不要只重复物品名，看不清就说看不清。";
++            }
++            question += "不要补充背景、镜头变化或其他物品。";
++        } else {
++            question = visual_kind == 2 ? "只用一句中文描述这张图中可见的动作或物品；没有人就描述画面，不推测前后变化。"
++                : visual_kind == 3 ? "请用一句中文具体描述当前画面的可见细节。" : "你看到了什么？请用一句中文描述当前画面。";
++        }
 +        const auto ids = common_tokenize(ctx_omni->ctx_llama, question, false, false);
 +        if (!eval_tokens(ctx_omni, params, ids, params->n_batch, &ctx_omni->n_past)) {
 +            std::lock_guard<std::mutex> lock(ctx_omni->text_mtx);
@@ -316,7 +370,12 @@ index 3e029c6..9597272 100644
      // ---- 采样主循环（搬自老 stream_decode duplex 分支） ----
      const int max_tgt_len = params->n_predict < 0 ? params->n_ctx : params->n_predict;
 -    const int step_size   = 10;   // chunk 推送给 TTS 的 LLM token 数量
-+    const int step_size   = visual_kind ? 64 : 10; // Keep the text-only caption in one model unit.
++    // Keep a short spoken reply and its EOS in one TTS condition. Do not split
++    // it at token ten and force an extra one-second audio window mid-sentence.
++    const bool short_reply = ctx_omni->jac_speech_busy.load()
++        && ctx_omni->jac_speech_tokens.size() <= 27
++        && (ctx_omni->jac_speech_id.rfind("visual:", 0) == 0 || ctx_omni->jac_speech_id.rfind("greet:", 0) == 0);
++    const int step_size = visual_kind ? 64 : short_reply ? 32 : 10;
      bool llm_finish                  = false;
      bool local_is_end_of_turn        = false;
      int  current_chunk_tokens        = 0;
@@ -325,7 +384,7 @@ index 3e029c6..9597272 100644
      bool chunk_limit_reached         = false;
      const int llm_n_embd             = llama_n_embd(llama_get_model(ctx_omni->ctx_llama));
  
-@@ -9899,9 +9962,28 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+@@ -9899,9 +10005,28 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
              float *      hidden_states = nullptr;
              llama_token  sampled_token = 0;
  
@@ -355,7 +414,7 @@ index 3e029c6..9597272 100644
  
              total_tokens_generated++;
  
-@@ -9917,6 +9999,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+@@ -9917,6 +10042,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                  }
              }
  
@@ -363,7 +422,7 @@ index 3e029c6..9597272 100644
              if (tmp == nullptr) {
                  LOG_ERR("Duplex decode: llama_loop returned nullptr\n");
                  break;
-@@ -9924,6 +10007,10 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+@@ -9924,6 +10050,10 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
  
              OmniTokenType token_type = get_token_type(ctx_omni, sampled_token);
  
@@ -374,7 +433,7 @@ index 3e029c6..9597272 100644
              if (token_type == OmniTokenType::TURN_EOS
                  || token_type == OmniTokenType::TTS_EOS
                  || token_type == OmniTokenType::EOS) {
-@@ -10007,10 +10094,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+@@ -10007,10 +10137,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
          }
  
          // 推送到 TTS queue
@@ -387,7 +446,7 @@ index 3e029c6..9597272 100644
              llm_out->text            = response;
              llm_out->n_past          = ctx_omni->n_past;
              llm_out->llm_finish      = llm_finish;
-@@ -11704,3 +11792,23 @@ bool clean_kvcache(struct omni_context * ctx_omni) {
+@@ -11704,3 +11835,23 @@ bool clean_kvcache(struct omni_context * ctx_omni) {
      
      return true;
  }
@@ -412,7 +471,7 @@ index 3e029c6..9597272 100644
 +    return true;
 +}
 diff --git a/tools/omni/omni.h b/tools/omni/omni.h
-index ab524b3..bedbe89 100644
+index ab524b3..25efd36 100644
 --- a/tools/omni/omni.h
 +++ b/tools/omni/omni.h
 @@ -25,7 +25,7 @@ struct audition_audio_f32;
@@ -433,7 +492,7 @@ index ab524b3..bedbe89 100644
      std::vector<llama_token> audio_tokens;  // Audio token IDs (25 tokens per chunk)
      bool is_final = false;  // Whether this is the final chunk (turn end)
      bool is_chunk_end = false;  // Whether this is the end of a TTS chunk (flush buffer, but not final)
-@@ -428,6 +430,15 @@ struct omni_context {
+@@ -428,6 +430,17 @@ struct omni_context {
      // 设置为 true 时使用 Python 实现（精度更高），false 时使用 C++ 实现
      // macOS 上默认使用 C++ 实现（无 CUDA）
      bool use_python_token2wav = false;
@@ -442,14 +501,16 @@ index ab524b3..bedbe89 100644
 +    size_t jac_speech_position = 0;
 +    std::string jac_speech_id;
 +    std::atomic<int> jac_visual_kind{0};
++    std::string jac_visual_subject;  // Published with the paired kind before stream_decode.
 +    std::atomic<bool> jac_speech_busy{false};
 +    std::mutex jac_speech_state_mutex;
 +    std::string jac_tts_speech_id; // Owned exclusively by the TTS thread.
++    std::function<bool()> jac_restore_voice; // Installed before the Token2Wav worker starts.
 +    std::function<void(const std::string &, const float *, int, bool)> jac_speech_output_cb;
      audio_output_cb_t audio_output_cb = nullptr; // called by T2W threads when a chunk of audio is ready
      std::string python_t2w_script_dir;  // Python Token2Wav 脚本目录
      std::string python_t2w_model_dir;   // Python Token2Wav 模型目录
-@@ -628,4 +639,6 @@ void sliding_window_reset(struct omni_context * ctx_omni);
+@@ -628,4 +641,6 @@ void sliding_window_reset(struct omni_context * ctx_omni);
  void vision_set_max_slice_nums(struct vision_ctx * ctx_vision, int max_slice_nums);
  
  // benchmark: serial vs batched vision encoding
@@ -472,7 +533,7 @@ index 851038a..2751e37 100644
      // cleanup
      {
 diff --git a/tools/server/ws_handler.cpp b/tools/server/ws_handler.cpp
-index 5cf6427..7f4ada1 100644
+index 5cf6427..7ea2b37 100644
 --- a/tools/server/ws_handler.cpp
 +++ b/tools/server/ws_handler.cpp
 @@ -20,6 +20,22 @@
@@ -511,7 +572,7 @@ index 5cf6427..7f4ada1 100644
      clear_text_stream_state(octx);
  
      if (octx->ctx_llama) {
-@@ -568,6 +590,115 @@ static omni_context * create_session_octx(common_params & params, const ParsedSe
+@@ -568,6 +590,120 @@ static omni_context * create_session_octx(common_params & params, const ParsedSe
      return octx;
  }
  
@@ -565,6 +626,7 @@ index 5cf6427..7f4ada1 100644
 +// Apply the requested TTS voice before duplex threads start; never fall back.
 +static bool jac_apply_voice_condition(omni_context * octx, const ParsedSessionInit & init,
 +                                      const std::string & temp_dir, json & metadata) {
++    octx->jac_restore_voice = {};
 +    if (!init.use_tts) return true;
 +    if (!octx->token2wav_initialized || !octx->token2wav_session) return false;
 +    // Clear all per-session token buffers before selecting a voice, including the default.
@@ -615,6 +677,10 @@ index 5cf6427..7f4ada1 100644
 +                    {"cache_hit", prepared.at("cache_hit")}};
 +        LOG_INF("JAC native voice applied: sha256=%s cache_hit=%d tokens=%lld\n", hash.c_str(),
 +                prepared.at("cache_hit").get<bool>(), (long long) bundle.T_prompt_token - 3);
++        // Reuse this verified in-memory condition on each independent utterance.
++        octx->jac_restore_voice = [octx, bundle = std::move(bundle)]() {
++            return octx->token2wav_session->t2w.start_stream_with_prompt(bundle, 5, 1.0f);
++        };
 +        ok = true;
 +    } catch (const std::exception & error) {
 +        LOG_ERR("JAC native voice setup failed: %s\n", error.what());
@@ -627,7 +693,7 @@ index 5cf6427..7f4ada1 100644
  // ============================================================================
  // Main WS handler
  // ============================================================================
-@@ -653,6 +784,19 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -653,6 +789,19 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
          return;
      }
  
@@ -647,7 +713,7 @@ index 5cf6427..7f4ada1 100644
      // Full-duplex requires index=0 prefill before the first frame. This
      // initializes the system prompt and starts the duplex encoder/LLM pipeline.
      if (parsed_init.mode == "full_duplex" || !parsed_init.ref_audio_b64.empty()) {
-@@ -694,8 +838,11 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -694,8 +843,12 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
      }
  
      // Send session.created
@@ -657,11 +723,12 @@ index 5cf6427..7f4ada1 100644
 +    if (!voice_conditioning.is_null()) created["voice_conditioning"] = voice_conditioning;
 +    created["capabilities"]["task_speech"] = 1;
 +    created["capabilities"]["visual_reply"] = 1;
++    created["capabilities"]["visual_focus"] = 1;
 +    send_event(created);
      LOG_INF("WS /backend: session %s activated, mode=%s\n", session_id.c_str(), parsed_init.mode.c_str());
  
      // ================================================================
-@@ -713,6 +860,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -713,6 +866,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
          bool accumulate = false;
          std::vector<float> accum;
          bool emitted_audio = false;
@@ -669,7 +736,7 @@ index 5cf6427..7f4ada1 100644
      };
      auto audio_state = std::make_shared<AudioCbState>();
      audio_state->session_id = session_id;
-@@ -749,6 +897,30 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -749,6 +903,30 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
          }
      };
  
@@ -700,19 +767,40 @@ index 5cf6427..7f4ada1 100644
      // ================================================================
      // Step 3: Read loop — process input.append messages
      // ================================================================
-@@ -1082,6 +1254,59 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1082,6 +1260,80 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                  return;
              }
  
 +            int visual_kind = 0;
-+            std::string visual_id;
++            std::string visual_id, visual_subject;
 +            if (msg["input"].contains("visual_query")) {
 +                const auto & req = msg["input"]["visual_query"];
 +                if (req.is_object() && req.contains("id") && req["id"].is_string()
 +                    && req.contains("kind") && req["kind"].is_string()) {
 +                    visual_id = req["id"].get<std::string>();
 +                    std::string kind = req["kind"].get<std::string>();
-+                    visual_kind = kind == "scene" ? 1 : kind == "activity" ? 2 : kind == "detail" ? 3 : 0;
++                    visual_kind = kind == "scene" ? 1 : kind == "activity" ? 2 : kind == "detail" ? 3
++                        : kind == "object" ? 4 : kind == "brand" ? 5 : 0;
++                    // A short object name only. Never accept a prompt or special tokens from the client.
++                    if (req.contains("subject")) {
++                        if (visual_kind < 4 || !req["subject"].is_string()) {
++                            visual_kind = 0;
++                        } else {
++                            visual_subject = req["subject"].get<std::string>();
++                            if (visual_subject.size() > 48) visual_kind = 0;
++                            for (size_t i = 0; visual_kind && i < visual_subject.size();) {
++                                unsigned char c = visual_subject[i++];
++                                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) continue;
++                                if (c < 0xe4 || c > 0xe9 || i + 1 >= visual_subject.size()) {
++                                    visual_kind = 0;
++                                    break;
++                                }
++                                unsigned char b = visual_subject[i];
++                                if ((c == 0xe4 && b < 0xb8) || (c == 0xe9 && b > 0xbf)) visual_kind = 0;
++                                i += 2;
++                            }
++                        }
++                    }
 +                }
 +                bool valid = visual_kind && !visual_id.empty() && visual_id.size() <= 80
 +                    && visual_id.find_first_not_of("0123456789abcdefghijklmnopqrstuvwxyz:-") == std::string::npos
@@ -760,7 +848,7 @@ index 5cf6427..7f4ada1 100644
              TempMediaFiles tmp_files;
              int input_index = ++msg_counter;
              double prefill_ms = 0.0;
-@@ -1117,16 +1342,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1117,16 +1369,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
              tmp_files.audio_path.clear();
              tmp_files.image_path.clear();
  
@@ -779,12 +867,13 @@ index 5cf6427..7f4ada1 100644
  
              // Decode: start background thread, poll text_queue on this thread
              std::string debug_dir = session_output_dir;
-@@ -1140,13 +1357,21 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1140,13 +1384,22 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
              }
  
              const auto t_generate_start = std::chrono::steady_clock::now();
 -            std::thread decode_thread([octx, debug_dir]() {
-+            std::thread decode_thread([octx, debug_dir, force_listen = parsed_input.force_listen, visual_kind]() {
++            std::thread decode_thread([octx, debug_dir, force_listen = parsed_input.force_listen, visual_kind, visual_subject]() {
++                octx->jac_visual_subject = visual_subject;
 +                octx->jac_visual_kind.store(visual_kind);
 +                // Force this paired step without persisting a new session setting.
 +                const int saved_count = octx->force_listen_count;
@@ -803,7 +892,7 @@ index 5cf6427..7f4ada1 100644
  
              // Poll text_queue
              while (true) {
-@@ -1162,7 +1387,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1162,7 +1415,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                          octx->text_queue.pop_front();
                      }
  
@@ -812,7 +901,7 @@ index 5cf6427..7f4ada1 100644
                          break;
                      }
                  }
-@@ -1176,6 +1401,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1176,6 +1429,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                                                   elapsed_ms(t_generate_start),
                                                   elapsed_ms(t_request_start), 0,
                                                   turn_vision_slices)));
@@ -821,7 +910,7 @@ index 5cf6427..7f4ada1 100644
                          break; // Done for this input
                      } else if (frag == "__END_OF_TURN__") {
                          // Turn ended — will be handled by response.done
-@@ -1184,7 +1411,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1184,7 +1439,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                          const std::string text = sanitize_utf8_stream(utf8_pending, frag);
                          full_text += text;
                          if (!text.empty()) {
@@ -830,7 +919,7 @@ index 5cf6427..7f4ada1 100644
                                  session_id, response_id, text,
                                  make_runtime_metrics(octx, prefill_ms,
                                                       elapsed_ms(t_generate_start),
-@@ -1210,10 +1437,11 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1210,10 +1465,11 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
              }
              double generate_ms = elapsed_ms(t_generate_start);
              {
@@ -844,7 +933,7 @@ index 5cf6427..7f4ada1 100644
                          session_id, response_id, text,
                          make_runtime_metrics(octx, prefill_ms,
                                               elapsed_ms(t_generate_start),
-@@ -1226,6 +1454,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1226,6 +1482,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                  std::lock_guard<std::mutex> lk(audio_state->mtx);
                  emitted_audio = audio_state->emitted_audio;
              }

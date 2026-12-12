@@ -16,7 +16,7 @@ import numpy as np
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, InvalidHandshake
 from src.omni.realtime_protocol import (
-    load_audio, encode_pcm, decode_pcm, build_init, build_input, input_chunks, require_voice_condition,
+    load_audio, load_reference, encode_pcm, decode_pcm, build_init, build_input, input_chunks, require_voice_condition,
     gateway_url, check_event, receive_until,
 )
 
@@ -184,7 +184,7 @@ def main() -> int:
             audio = np.concatenate((np.zeros(args.lead_silence_seconds * INPUT_RATE, dtype="<f4"), audio))
         if audio is not None and len(audio) > args.chunks * SAMPLES_PER_CHUNK:
             raise ValueError("输入文件长于探针时长，请增加 --chunks，避免截断语音")
-        voice = load_audio(args.voice) if args.voice else None
+        voice = load_reference(args.voice) if args.voice else None
         jpeg = args.image.read_bytes() if args.image else None
         report = asyncio.run(probe(
             gateway_url(args.url, args.mode), input_chunks(audio, args.chunks),

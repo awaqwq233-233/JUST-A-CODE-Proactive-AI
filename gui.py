@@ -1,4 +1,4 @@
-"""Gateway 语音工作台；深蓝渐变科技风格，异步管理客户端与固定后端。"""
+"""Gateway 语音工作台；浅色分区布局，异步管理客户端与固定后端。"""
 import logging
 import queue
 import sys
@@ -7,134 +7,23 @@ from dataclasses import replace
 from datetime import datetime
 
 import numpy as np
-from PySide6.QtCore import Qt, QTimer, Signal, Slot, QRectF, QUrl
-from PySide6.QtGui import (QColor, QFont, QImage, QPixmap, QPainter, QPainterPath,
-                          QLinearGradient, QRadialGradient, QPen, QTextCursor, QDesktopServices)
+from PySide6.QtCore import Qt, QTimer, Signal, Slot, QUrl, QPropertyAnimation, QEasingCurve
+from PySide6.QtGui import (QColor, QFont, QImage, QPixmap, QTextCharFormat, QTextCursor, QDesktopServices)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout,
     QVBoxLayout, QLabel, QPlainTextEdit, QPushButton, QFrame, QComboBox,
     QSizePolicy, QCheckBox, QProgressBar, QDoubleSpinBox, QSpinBox,
-    QScrollArea, QLineEdit, QFileDialog, QSplitter, QDialog, QDialogButtonBox)
+    QScrollArea, QStackedWidget, QLineEdit, QFileDialog, QSplitter, QDialog, QDialogButtonBox)
 
 from src.utils.config import Config
 from src.omni.desktop_runtime import DesktopRuntime
 from src.omni.backend_control import BackendController, load_profile, save_profile
 from src.utils.context import SharedContext
 
-TECH_QSS = """
-QWidget { color: #e0ecff; font-size: 13px; background: transparent; }
-QLabel { border: none; }
-QLabel#brand { font-size: 25px; font-weight: 700; letter-spacing: 3px; color: #f1f7ff; }
-QLabel#subtitle, QLabel#hint { color: #92adc9; font-size: 12px; }
-QLabel#sectionTitle { font-size: 16px; font-weight: 600; color: #dceeff; }
-QLabel#eyebrow { color: #50c6e4; font-size: 11px; letter-spacing: 2px; }
-QLabel#logo { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,
-    stop:0 #0b7197, stop:1 #224582); color: #8be8ff; border: 1px solid #2aa4c8;
-    border-radius: 14px; font-size: 22px; }
-QLabel#statePill { border: 1px solid #264d73; border-radius: 17px;
-    background: rgba(9,29,53,200); padding: 8px 16px; color: #8da9c5; }
-QLabel#statePill[active="true"] { color: #6df2d6; background: rgba(11,69,72,180); border-color: #218b87; }
-QPushButton { border: 1px solid #2b527a; border-radius: 12px;
-    background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 #183e66,stop:1 #102a4a); padding: 9px 16px; }
-QPushButton:hover { background: #20517b; border-color: #48bdda; }
-QPushButton:pressed { background: #113958; }
-QPushButton:disabled { color: #576f89; border-color: #213951; background: #11233a; }
-QPushButton#primary { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,
-    stop:0 #148eac,stop:1 #2464b6); color: #f5ffff; border-color: #3bb2da;
-    font-weight: 600; padding: 10px 24px; }
-QPushButton#primary:hover { background: #178eaf; border-color: #8cecff; }
-QPushButton#primary:disabled { background: #22496a; border-color: #315472; color: #8ba7bc; }
-QPushButton#backend { color: #a7e5ff; border-color: #3178a4; }
-QPushButton#settingsToggle:checked { background: qlineargradient(x1:0,y1:0,x2:1,y2:1,
-    stop:0 #176f91,stop:1 #204f89); color: #effcff; border: 1px solid #5dcfe8; }
-QPushButton#settingsToggle:checked:hover { background: #1c7fa2; border-color: #99efff; }
-QPushButton#settingsToggle:pressed { background: #0d405e; border-color: #a1f0ff; }
-QPushButton#quiet { padding: 5px 10px; border-radius: 9px; font-size: 12px; }
-QPlainTextEdit { border: none; background: transparent; padding: 4px; selection-background-color: #245982; }
-QPlainTextEdit#console { font-size: 15px; }
-QPlainTextEdit#diagnostics { background: #071a2e; border: 1px solid #1a3d5d;
-    border-radius: 12px; font-size: 11px; padding: 10px; color: #8dbcd3; }
-QComboBox, QSpinBox, QDoubleSpinBox, QLineEdit { background: #0a203a;
-    border: 1px solid #284b6d; border-radius: 9px; padding: 7px; min-height: 20px; }
-QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus, QLineEdit:focus { border-color: #37b5d5; }
-QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QLineEdit:disabled { color: #57728e; background: #102338; }
-QComboBox::drop-down { border: none; width: 24px; }
-QComboBox QAbstractItemView { background: #102a45; color: #e0ecff; selection-background-color: #205276; }
-QCheckBox { spacing: 9px; padding: 4px 0; }
-QCheckBox::indicator { width: 17px; height: 17px; border-radius: 5px;
-    border: 1px solid #3b6384; background: #102b44; }
-QCheckBox::indicator:checked { background: #23a8c8; border-color: #73d9eb; }
-QCheckBox:disabled { color: #57728e; }
-QProgressBar { border: none; border-radius: 4px; background: #193853; min-height: 8px; max-height: 8px; }
-QProgressBar::chunk { border-radius: 4px; background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #227dbc,stop:1 #5fe0db); }
-QScrollArea { border: none; background: transparent; }
-QScrollBar:vertical { background: transparent; width: 6px; margin: 0; }
-QScrollBar::handle:vertical { background: #2d5371; border-radius: 3px; min-height: 32px; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
-QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
-QSplitter::handle { background: transparent; width: 12px; }
-QLabel#separator { background: #203f5c; min-height: 1px; max-height: 1px; }
-QDialog { background: #0c223b; }
-"""
+from src.omni.dialogue import voice_event
+from src.omni.workbench import (LIGHT_QSS, ConversationLog, Reveal, RoundedVideoLabel,
+                                glyph, panel, set_icon)
 
-
-class TechBackground(QWidget):
-    """静态深海蓝渐变与细网格背景，不增加实时媒体工作。"""
-
-    def paintEvent(self, event):
-        """绘制深蓝渐变、青色柔光与低对比科技网格。"""
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#061224"))
-        for x, y, radius, color in ((0.12, 0.12, .7, "#0d365a"),
-                                   (.72, .14, .65, "#152d5e"),
-                                   (.4, .95, .6, "#072f43"),
-                                   (1., .9, .45, "#0a2140")):
-            gradient = QRadialGradient(self.width()*x, self.height()*y, self.width()*radius)
-            gradient.setColorAt(0, QColor(color))
-            transparent = QColor(color)
-            transparent.setAlpha(0)
-            gradient.setColorAt(1, transparent)
-            painter.fillRect(self.rect(), gradient)
-        painter.setPen(QPen(QColor(75, 157, 206, 12), 1))
-        for x in range(0, self.width(), 48):
-            painter.drawLine(x, 0, x, self.height())
-        for y in range(0, self.height(), 48):
-            painter.drawLine(0, y, self.width(), y)
-
-
-class TechPanel(QFrame):
-    """深蓝面板与青色边缘高光；跨平台保持相同布局。"""
-
-    def paintEvent(self, event):
-        """面板绘制静态渐变，不复制或模糊视频内容。"""
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        rect = QRectF(self.rect()).adjusted(1, 1, -1, -1)
-        gradient = QLinearGradient(rect.topLeft(), rect.bottomRight())
-        gradient.setColorAt(0, QColor(20, 48, 80, 235))
-        gradient.setColorAt(.55, QColor(11, 32, 58, 225))
-        gradient.setColorAt(1, QColor(11, 28, 51, 242))
-        painter.setBrush(gradient)
-        painter.setPen(QPen(QColor(64, 132, 176, 130), 1.2))
-        painter.drawRoundedRect(rect, 24, 24)
-
-
-class RoundedVideoLabel(QLabel):
-    """只在原比例矩形内绘制完整摄像头画面，圆角外透明。"""
-
-    def paintEvent(self, event):
-        """覆盖上一帧并直接绘制 pixmap，避免 Metal 上二次 scaled。"""
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(self.rect()), 18, 18)
-        painter.setClipPath(path)
-        painter.fillRect(self.rect(), QColor("#0a1e34"))
-        pix = self.pixmap()
-        if pix is not None and not pix.isNull():
-            painter.drawPixmap(self.rect(), pix)
-        else:
-            painter.setPen(QColor("#6789a8"))
-            painter.drawText(self.rect(), Qt.AlignCenter, self.text() or "摄像头已暂停")
+TECH_QSS = LIGHT_QSS
 
 
 class AspectVideoContainer(QWidget):
@@ -327,7 +216,7 @@ class MainWindow(QMainWindow):
         self.backend_profile = load_profile()
         self._controls = []
         self.setWindowTitle("J.A.C. · 本地语音工作台")
-        self.resize(1440, 880)
+        self.resize(1280, 810)
         self.setMinimumSize(1100, 700)
         self.setStyleSheet(TECH_QSS)
         self._build_ui()
@@ -347,132 +236,239 @@ class MainWindow(QMainWindow):
         return label
 
     def _panel_layout(self, panel, margin=20):
-        """设置科技面板留白和控件间距。"""
+        """设置工作台面板留白和控件间距。"""
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(margin, margin, margin, margin)
         layout.setSpacing(14)
         return layout
 
     def _build_ui(self):
-        """布局为原比例相机、完整对话记录和可折叠调试设置。"""
-        central = TechBackground()
-        self.setCentralWidget(central)
-        root = QVBoxLayout(central)
-        root.setContentsMargins(24, 22, 24, 24)
-        root.setSpacing(22)
+        """侧栏承载低频功能，首页只保留启停、输入输出选择、预览和对话。"""
+        desk = QWidget()
+        desk.setObjectName("desk")
+        self.setCentralWidget(desk)
+        shell = QHBoxLayout(desk)
+        shell.setContentsMargins(0, 0, 0, 0)
+        shell.setSpacing(0)
+        shell.addWidget(self._build_rail())
+        root = QVBoxLayout()
+        root.setContentsMargins(20, 22, 20, 24)
+        root.setSpacing(0)
+        shell.addLayout(root, 1)
+
         header = QHBoxLayout()
-        logo = self._label("◌", "logo")
-        logo.setFixedSize(48, 48)
-        logo.setAlignment(Qt.AlignCenter)
-        header.addWidget(logo)
-        brand = QVBoxLayout()
-        brand.setSpacing(2)
-        brand.addWidget(self._label("J.A.C.", "brand"))
-        brand.addWidget(self._label("本地语音工作台", "subtitle"))
-        header.addLayout(brand)
-        header.addStretch()
+        header.setSpacing(12)
+        header.addWidget(self._label("语音对话", "heading"))
         self.state_pill = self._label("● 已停止", "statePill")
-        header.addWidget(self.state_pill)
+        header.addWidget(self.state_pill, 0, Qt.AlignVCenter)
+        header.addStretch()
         self.backend_btn = QPushButton("启动后端")
         self.backend_btn.setObjectName("backend")
+        set_icon(self.backend_btn, "backend")
         self.backend_btn.clicked.connect(self._toggle_backend)
         header.addWidget(self.backend_btn)
         self.start_btn = QPushButton("启动语音")
         self.start_btn.setObjectName("primary")
-        self.start_btn.setToolTip("开启已同意的摄像头、麦克风和语音播放")
+        set_icon(self.start_btn, "mic", white=True)
+        self.start_btn.setToolTip("开启所选输入设备和耳机播放")
         self.start_btn.clicked.connect(self._toggle_run)
         header.addWidget(self.start_btn)
-        self.settings_btn = QPushButton("调节参数")
-        self.settings_btn.setObjectName("settingsToggle")
-        self.settings_btn.setToolTip("收起参数面板")
-        self.settings_btn.setCheckable(True)
-        self.settings_btn.setChecked(True)
-        self.settings_btn.toggled.connect(self._toggle_panel)
-        header.addWidget(self.settings_btn)
         root.addLayout(header)
+        root.addSpacing(20)
 
         body = QHBoxLayout()
-        body.setSpacing(16)
+        body.setSpacing(0)
         self.content_splitter = QSplitter(Qt.Horizontal)
+        self.content_splitter.setHandleWidth(16)
         self.content_splitter.setChildrenCollapsible(False)
+        self.content_splitter.addWidget(self._build_preview())
+        self.content_splitter.addWidget(self._build_conversation())
+        self.content_splitter.setSizes([460, 540])
         body.addWidget(self.content_splitter, 1)
-        left = QWidget()
-        left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(0, 0, 0, 0)
-        left_layout.setSpacing(16)
-        camera_panel = TechPanel()
-        camera_layout = self._panel_layout(camera_panel)
-        title = QHBoxLayout()
-        title.addWidget(self._label("实时画面", "sectionTitle"))
-        title.addStretch()
-        title.addWidget(self._label("640 × 480", "hint"))
-        camera_layout.addLayout(title)
+        self.option_panel = panel()
+        self._build_options(self._panel_layout(self.option_panel, 16))
+        self.settings_drawer = Reveal(self.option_panel, 264, horizontal=True)
+        body.addWidget(self.settings_drawer)
+        root.addLayout(body, 1)
+
+        self.diagnostics = QPlainTextEdit()
+        self.diagnostics.setObjectName("diagnostics")
+        self.diagnostics.setReadOnly(True)
+        self.diagnostics.setMaximumBlockCount(1200)
+        self.diagnostics.setPlaceholderText("连接状态、语音识别诊断和后端日志会显示在这里。")
+        self.log_drawer = Reveal(self.diagnostics, 124)
+        root.addWidget(self.log_drawer)
+        self.diagnostics_btn.toggled.connect(self.log_drawer.expand)
+        self.settings_btn.toggled.connect(self._toggle_panel)
+        self.source_combo.currentIndexChanged.connect(self._sync_source_controls)
+        self._sync_source_controls()
+
+    def _build_rail(self):
+        """把任务入口和结果归在一组，窗口底部固定设置及日志。"""
+        rail = QFrame()
+        rail.setObjectName("rail")
+        rail.setFixedWidth(170)
+        layout = QVBoxLayout(rail)
+        layout.setContentsMargins(13, 22, 13, 20)
+        layout.setSpacing(5)
+        brand = QHBoxLayout()
+        brand.setSpacing(11)
+        brand.setContentsMargins(9, 0, 0, 0)
+        mark = QLabel()
+        mark.setPixmap(glyph("voice", 40, "#ffffff", "#405ee5"))
+        brand.addWidget(mark)
+        brand.addWidget(self._label("J.A.C.", "brand"))
+        brand.addStretch()
+        layout.addLayout(brand)
+        layout.addSpacing(25)
+
+        def entry(label, icon, callback=None):
+            """创建可从键盘或鼠标操作的图文导航按钮。"""
+            button = QPushButton("  " + label)
+            button.setObjectName("railButton")
+            button.setAccessibleName(label)
+            set_icon(button, icon)
+            if callback:
+                button.clicked.connect(callback)
+            else:
+                button.setCheckable(True)
+            layout.addWidget(button)
+            return button
+
+        layout.addWidget(self._label("工作区", "railTitle"))
+        self.home_btn = entry("语音对话", "voice")
+        self.home_btn.setChecked(True)
+        self.home_btn.clicked.connect(self._home)
+        self.memory_btn = entry("长期记忆", "memory", self._memory_dialog)
+        layout.addSpacing(12)
+        layout.addWidget(self._label("任务与文件", "railTitle"))
+        self.assistant_btn = entry("任务与资料", "new", self._assistant_dialog)
+        self.task_center_btn = entry("任务中心", "task", self._task_center)
+        self.cancel_task_btn = entry("取消任务", "stop", self._cancel_assistant)
+        self.cancel_task_btn.hide()
+        self.open_report_btn = entry("最新报告", "file", self._open_report)
+        self.open_folder_btn = entry("结果文件夹", "folder", self._open_result_folder)
+        for button in (self.open_report_btn, self.open_folder_btn):
+            button.setEnabled(False)
+            button.setToolTip("本次会话生成报告后可用，历史结果请到任务中心查看")
+        layout.addStretch()
+        layout.addWidget(self._label("", "separator"))
+        layout.addSpacing(8)
+        self.diagnostics_btn = entry("连接日志", "logs")
+        self.settings_btn = entry("设置", "settings")
+        self.settings_btn.setToolTip("设备、语音、后端连接")
+        self.settings_btn.setShortcut("Ctrl+,")
+        self._restored_ids = set()
+        return rail
+
+    def _home(self):
+        """一键回到完整对话视图，不中断会话或清空设置。"""
+        self.home_btn.setChecked(True)
+        self.settings_btn.setChecked(False)
+        self.diagnostics_btn.setChecked(False)
+        self.console.setFocus()
+
+    def _panel_header(self, layout, title, icon):
+        """统一各面板标题与线描图标的对齐方式。"""
+        header = QHBoxLayout()
+        header.setSpacing(8)
+        mark = QLabel()
+        mark.setPixmap(glyph(icon, 21, "#405ee5"))
+        header.addWidget(mark)
+        header.addWidget(self._label(title, "sectionTitle"))
+        header.addStretch()
+        layout.addLayout(header)
+        return header
+
+    def _icon_button(self, name, title, handler):
+        """提供可访问的紧凑操作，键盘焦点和悬停时可辨认用途。"""
+        button = QPushButton()
+        button.setObjectName("icon")
+        button.setToolTip(title)
+        button.setAccessibleName(title)
+        button.setFixedSize(32, 32)
+        set_icon(button, name)
+        button.clicked.connect(handler)
+        return button
+
+    def _build_preview(self):
+        """摄像头保持原比例，输入源、耳机和增益状态无需打开高级设置。"""
+        preview = panel()
+        layout = self._panel_layout(preview, 17)
+        layout.setSpacing(11)
+        header = self._panel_header(layout, "实时画面", "camera")
+        self.camera_hint = self._label("640 × 480", "hint")
+        header.addWidget(self.camera_hint)
+        header.addWidget(self._icon_button("settings", "设备设置", self._show_devices))
         self.video_label = RoundedVideoLabel()
-        self.video_label.setText("启动后，画面将在这里出现")
         self.video_container = AspectVideoContainer(self.video_label)
-        camera_layout.addWidget(self.video_container, 1)
-        self.camera_hint = self._label("画面保留原始比例 · 仅在本机处理", "hint")
-        camera_layout.addWidget(self.camera_hint)
-        left_layout.addWidget(camera_panel, 1)
+        layout.addWidget(self.video_container, 1)
 
-        activity_panel = TechPanel()
-        activity = self._panel_layout(activity_panel)
-        activity.addWidget(self._label("VOICE / LOCAL", "eyebrow"))
-        self.activity_label = self._label("从一句话开始", "sectionTitle")
-        activity.addWidget(self.activity_label)
-        activity.addWidget(self._label("戴好耳机，直接与 J.A.C. 交流。", "hint"))
-        meter_title = QHBoxLayout()
-        meter_title.addWidget(self._label("麦克风电平", "hint"))
-        meter_title.addStretch()
-        self.mic_level_label = self._label("0%", "hint")
-        meter_title.addWidget(self.mic_level_label)
-        activity.addLayout(meter_title)
+        meter = QHBoxLayout()
+        mic = QLabel()
+        mic.setPixmap(glyph("mic", 16))
+        meter.addWidget(mic)
+        meter.addWidget(self._label("麦克风", "hint"))
         self.mic_bar = QProgressBar()
+        self.mic_bar.setValue(0)
         self.mic_bar.setTextVisible(False)
-        activity.addWidget(self.mic_bar)
-        self.session_hint = self._label("尚未连接", "hint")
-        activity.addWidget(self.session_hint)
-        left_layout.addWidget(activity_panel)
-        self.content_splitter.addWidget(left)
+        self.mic_motion = QPropertyAnimation(self.mic_bar, b"value", self)
+        self.mic_motion.setDuration(170)
+        self.mic_motion.setEasingCurve(QEasingCurve.OutCubic)
+        meter.addWidget(self.mic_bar, 1)
+        self.mic_level_label = self._label("0%", "hint")
+        self.mic_level_label.setFixedWidth(40)
+        self.mic_level_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        meter.addWidget(self.mic_level_label)
+        layout.addLayout(meter)
+        layout.addWidget(self._label("", "separator"))
 
-        conversation_panel = TechPanel()
-        conversation = self._panel_layout(conversation_panel)
-        title = QHBoxLayout()
-        title.addWidget(self._label("对话记录", "sectionTitle"))
-        title.addStretch()
-        self.diagnostics_btn = QPushButton("连接日志")
-        self.diagnostics_btn.setObjectName("quiet")
-        self.diagnostics_btn.setCheckable(True)
-        title.addWidget(self.diagnostics_btn)
-        conversation.addLayout(title)
-        conversation.addWidget(self._label("语音交流 · 用户转写与回复实时显示", "hint"))
-        self.open_report_btn = QPushButton("打开最新报告")
-        self.open_report_btn.setObjectName("quiet")
-        self.open_report_btn.setEnabled(False)
-        self.open_report_btn.clicked.connect(self._open_report)
-        conversation.addWidget(self.open_report_btn)
-        task_controls = QHBoxLayout()
-        self.assistant_btn = QPushButton('任务与资料')
-        self.assistant_btn.setObjectName('quiet')
-        self.assistant_btn.clicked.connect(self._assistant_dialog)
-        task_controls.addWidget(self.assistant_btn)
-        self.task_center_btn = QPushButton('任务中心')
-        self.task_center_btn.setObjectName('quiet')
-        self.task_center_btn.clicked.connect(self._task_center)
-        task_controls.addWidget(self.task_center_btn)
-        self.cancel_task_btn = QPushButton('取消任务')
-        self.cancel_task_btn.setObjectName('quiet')
-        self.cancel_task_btn.clicked.connect(self._cancel_assistant)
-        task_controls.addWidget(self.cancel_task_btn)
-        self.open_folder_btn = QPushButton('打开结果文件夹')
-        self.open_folder_btn.setObjectName('quiet')
-        self.open_folder_btn.clicked.connect(self._open_result_folder)
-        task_controls.addWidget(self.open_folder_btn)
-        self.memory_btn = QPushButton('长期记忆')
-        self.memory_btn.setObjectName('quiet')
-        self.memory_btn.clicked.connect(self._memory_dialog)
-        task_controls.addWidget(self.memory_btn)
-        conversation.addLayout(task_controls)
+        self.source_combo = QComboBox()
+        self.source_combo.addItem("Mac 摄像头与麦克风", False)
+        self.source_combo.addItem("USB 手机后摄与麦克风", True)
+        self.source_combo.setCurrentIndex(int(self.config.gateway_phone_usb))
+        self.input_device_combo, self.output_device_combo = QComboBox(), QComboBox()
+        for combo, device in ((self.input_device_combo, self.config.gateway_input_device),
+                              (self.output_device_combo, self.config.gateway_output_device)):
+            combo.addItem("系统默认", None)
+            if device is not None:
+                combo.addItem(f"设备 {device}", device)
+                combo.setCurrentIndex(1)
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(6)
+        self.refresh_devices_btn = self._icon_button("refresh", "刷新音频设备", self._refresh_devices)
+        self._controls.extend([self.source_combo, self.output_device_combo, self.refresh_devices_btn])
+        for label, combo in (("输入来源", self.source_combo), ("声音输出", self.output_device_combo)):
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            row.addWidget(self._label(label, "hint"))
+            combo.setAccessibleName(label)
+            row.addWidget(combo, 1)
+            if combo is self.output_device_combo:
+                row.addWidget(self.refresh_devices_btn)
+            layout.addLayout(row)
+        return preview
+
+    def _show_devices(self):
+        """直接定位到设备页，保留正在运行的会话锁定状态。"""
+        self.option_tabs[0].click()
+        self.settings_btn.setChecked(True)
+
+    def _build_conversation(self):
+        """对话与诊断分区，只有需要用户选择时才显示网站按钮。"""
+        conversation = panel()
+        layout = self._panel_layout(conversation, 16)
+        header = self._panel_header(layout, "对话记录", "chat")
+        self.session_hint = self._label("", "session")
+        header.addWidget(self.session_hint)
+        header.addWidget(self._icon_button("clear", "清空当前显示的对话，保留记忆和任务", self._clear_view))
+        layout.addWidget(self._label("", "separator"))
+        self.notice = self._label("", "notice", True)
+        self.notice.hide()
+        layout.addWidget(self.notice)
+        self.notice_timer = QTimer(self)
+        self.notice_timer.setSingleShot(True)
+        self.notice_timer.timeout.connect(self.notice.hide)
         self.website_choices = []
         for index in range(1, 4):
             button = QPushButton()
@@ -480,60 +476,34 @@ class MainWindow(QMainWindow):
             button.hide()
             button.clicked.connect(lambda checked=False, choice=index: self._choose_website(choice))
             self.website_choices.append(button)
-            conversation.addWidget(button)
-        self.clear_websites_btn = QPushButton('清除网站缓存')
-        self.clear_websites_btn.setObjectName('quiet')
-        self.clear_websites_btn.clicked.connect(self._forget_websites)
-        self.clear_websites_btn.setToolTip('运行语音时清除已保存的网站对应关系，下次重新查找')
-        conversation.addWidget(self.clear_websites_btn)
-        self.console = QPlainTextEdit()
+            layout.addWidget(button)
+        self.console = ConversationLog()
         self.console.setObjectName("console")
         self.console.setReadOnly(True)
         self.console.setTextInteractionFlags(Qt.TextSelectableByMouse | Qt.TextSelectableByKeyboard)
         self.console.setMaximumBlockCount(4000)
-        self.console.setPlaceholderText("对话从这里开始。\n\n启动后，J.A.C. 的回复会实时出现在这里。")
-        self.console.document().setDocumentMargin(8)
-        conversation.addWidget(self.console, 1)
-        self.diagnostics = QPlainTextEdit()
-        self.diagnostics.setObjectName("diagnostics")
-        self.diagnostics.setReadOnly(True)
-        self.diagnostics.setMaximumBlockCount(1200)
-        self.diagnostics.setMaximumHeight(170)
-        self.diagnostics.hide()
-        self.diagnostics_btn.toggled.connect(self.diagnostics.setVisible)
-        conversation.addWidget(self.diagnostics)
-        conversation.addWidget(self._label("文字可选中复制 · 不保存原始音视频", "hint"))
-        self.content_splitter.addWidget(conversation_panel)
-        self.content_splitter.setSizes([570, 480])
-        self.content_splitter.setStretchFactor(0, 5)
-        self.content_splitter.setStretchFactor(1, 4)
+        self.console.document().setDocumentMargin(5)
+        layout.addWidget(self.console, 1)
+        footer = QHBoxLayout()
+        privacy = QLabel()
+        privacy.setPixmap(glyph("lock", 16, "#70829e"))
+        footer.addWidget(privacy)
+        footer.addWidget(self._label("原始音视频不保存", "hint"))
+        footer.addStretch()
+        self.activity_label = self._label("", "hint")
+        footer.addWidget(self.activity_label)
+        layout.addLayout(footer)
+        return conversation
 
-        self.option_panel = TechPanel()
-        self.option_panel.setFixedWidth(300)
-        options = self._panel_layout(self.option_panel, 18)
-        options.addWidget(self._label("调节参数", "sectionTitle"))
-        options.addWidget(self._label("启动前调整，下次启动生效", "hint"))
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        options.addWidget(scroll, 1)
-        content = QWidget()
-        op = QVBoxLayout(content)
-        op.setContentsMargins(0, 0, 6, 0)
-        op.setSpacing(10)
-        scroll.setWidget(content)
-        self._build_options(op)
-        body.addWidget(self.option_panel)
-        root.addLayout(body, 1)
-
-    def _section(self, layout, title):
-        """用轻分隔线划分参数组。"""
-        layout.addWidget(self._label("", "separator"))
-        layout.addWidget(self._label(title, "sectionTitle"))
+    def _clear_view(self):
+        """仅清空当前窗口可见文字，不触碰记忆、报告、记录或设备。"""
+        self._end_reply()
+        self.console.clear()
 
     def _field(self, layout, title, control, hint=""):
         """统一参数标题与帮助说明，并登记运行期间的锁定控件。"""
         layout.addWidget(self._label(title, "hint"))
+        control.setAccessibleName(title)
         layout.addWidget(control)
         if hint:
             layout.addWidget(self._label(hint, "hint", True))
@@ -548,86 +518,80 @@ class MainWindow(QMainWindow):
         spin.setSuffix(suffix)
         return spin
 
-    def _build_options(self, op):
-        """只呈现固定 Gateway 客户端实际支持的设置。"""
-        self._section(op, "采集")
-        self.source_combo = QComboBox()
-        self.source_combo.addItem("Mac 摄像头与麦克风", False)
-        self.source_combo.addItem("USB 手机后摄与麦克风", True)
-        self.source_combo.setCurrentIndex(int(self.config.gateway_phone_usb))
-        self._field(op, "输入来源", self.source_combo)
+    def _build_options(self, layout):
+        """设备、语音与连接独立成页，目录和地址只在对应设置中出现。"""
+        title = self._panel_header(layout, "设置", "settings")
+        title.addWidget(self._icon_button("close", "关闭设置", lambda: self.settings_btn.setChecked(False)))
+        tabs = QHBoxLayout()
+        tabs.setSpacing(5)
+        layout.addLayout(tabs)
+        self.option_tabs, self.pages = [], QStackedWidget()
+        layout.addWidget(self.pages, 1)
+        pages = []
+        for index, caption in enumerate(("设备", "语音", "连接")):
+            button = QPushButton(caption)
+            button.setObjectName("tab")
+            button.setCheckable(True)
+            button.setAutoExclusive(True)
+            button.setChecked(index == 0)
+            button.clicked.connect(lambda checked, page=index: self.pages.setCurrentIndex(page))
+            tabs.addWidget(button, 1)
+            self.option_tabs.append(button)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+            self.pages.addWidget(scroll)
+            content = QWidget()
+            content.setObjectName("page")
+            op = QVBoxLayout(content)
+            op.setContentsMargins(1, 5, 6, 4)
+            op.setSpacing(10)
+            scroll.setWidget(content)
+            pages.append(op)
+        device, speech, connection = pages
+        self.video_enabled_chk = QCheckBox("启用摄像头")
+        self.video_enabled_chk.setChecked(self.config.omni_video_enabled)
+        device.addWidget(self.video_enabled_chk)
+        self._controls.append(self.video_enabled_chk)
+        self.camera_spin = self._field(device, "摄像头编号", self._spin(0, 20, self.config.gateway_camera))
+        self.fps_spin = self._field(device, "预览帧率", self._spin(5, 10, self.config.omni_fps, " fps"),
+                                    "640 × 480，模型每秒接收一帧。")
+        self._field(device, "Mac 麦克风", self.input_device_combo)
         self.mic_gain_spin = QDoubleSpinBox()
         self.mic_gain_spin.setRange(.1, 8.)
         self.mic_gain_spin.setSingleStep(.1)
         self.mic_gain_spin.setDecimals(2)
         self.mic_gain_spin.setValue(self.config.omni_mic_gain)
         self.mic_gain_spin.setSuffix(" ×")
-        self._field(op, "麦克风增益", self.mic_gain_spin)
-        self.mic_gain_spin.setToolTip("声音较小时逐步提高；过高会削波。")
-        self.video_enabled_chk = QCheckBox("启用摄像头")
-        self.video_enabled_chk.setChecked(self.config.omni_video_enabled)
-        self._controls.append(self.video_enabled_chk)
-        op.addWidget(self.video_enabled_chk)
-        self.fps_spin = self._field(op, "相机采集帧率", self._spin(5, 10, self.config.omni_fps, " fps"),
-            "640 × 480 · 每秒上行最新 1 帧")
-        self._section(op, "会话")
-        self.session_spin = self._field(op, "会话轮换时长", self._spin(5, 240, self.config.gateway_session_seconds, " 秒"),
-            "轮换时暂停采集，恢复有限上下文。")
-        self.retry_spin = self._field(op, "异常重连次数", self._spin(0, 10, self.config.gateway_retry_limit))
+        self._field(device, "麦克风增益", self.mic_gain_spin, "声音太小时逐步提高，过高会失真。")
         self.transcription_chk = QCheckBox("本地转写与电脑任务")
         self.transcription_chk.setChecked(self.config.gateway_transcription_enabled)
-        self.transcription_chk.setToolTip("CPU 转写；明确查询时间、电池、CPU、内存或生成系统报告。工具证据可查看，结果原生播报。")
         self._controls.append(self.transcription_chk)
-        op.addWidget(self.transcription_chk)
-        self.advanced_btn = QPushButton("设备、连接与音色  ▾")
-        self.advanced_btn.setObjectName("quiet")
-        self.advanced_btn.setCheckable(True)
-        op.addWidget(self.advanced_btn)
-        advanced_panel = QWidget()
-        advanced = QVBoxLayout(advanced_panel)
-        advanced.setContentsMargins(0, 0, 0, 0)
-        advanced.setSpacing(10)
-        self.advanced_btn.toggled.connect(advanced_panel.setVisible)
-        advanced_panel.hide()
-        op.addWidget(advanced_panel)
-        self.whisper_dir_edit = self._field(advanced, "本地 Whisper 目录", QLineEdit(self.config.whisper_model_dir))
+        speech.addWidget(self.transcription_chk)
+        speech.addWidget(self._label("开启转写后，问候和物品问题使用单句回答。", "hint", True))
+        self.voice_edit = self._field(speech, "参考音频", QLineEdit(self.config.omni_ref_audio))
+        self.voice_btn = QPushButton("选择参考 WAV")
+        self.voice_btn.clicked.connect(self._choose_voice)
+        speech.addWidget(self.voice_btn)
+        self.whisper_dir_edit = self._field(speech, "本地 Whisper 目录", QLineEdit(self.config.whisper_model_dir))
         self.whisper_choose_btn = QPushButton("选择 Whisper 目录")
         self.whisper_choose_btn.clicked.connect(self._choose_whisper_directory)
-        self._controls.append(self.whisper_choose_btn)
-        advanced.addWidget(self.whisper_choose_btn)
-        self.brain_url_edit = self._field(advanced, "本地大脑地址", QLineEdit(self.config.gateway_brain_url))
-        self.input_device_combo, self.output_device_combo = QComboBox(), QComboBox()
-        for combo, device in ((self.input_device_combo, self.config.gateway_input_device),
-                              (self.output_device_combo, self.config.gateway_output_device)):
-            combo.addItem("系统默认", None)
-            if device is not None:
-                combo.addItem(f"设备 {device}", device)
-                combo.setCurrentIndex(1)
-        self._field(advanced, "麦克风", self.input_device_combo)
-        self._field(advanced, "播放设备", self.output_device_combo)
-        self.refresh_devices_btn = QPushButton("刷新音频设备")
-        self.refresh_devices_btn.setObjectName("quiet")
-        self.refresh_devices_btn.clicked.connect(self._refresh_devices)
-        self._controls.append(self.refresh_devices_btn)
-        advanced.addWidget(self.refresh_devices_btn)
-        self.camera_spin = self._field(advanced, "摄像头编号", self._spin(0, 20, self.config.gateway_camera))
-        self.url_edit = QLineEdit(self.config.gateway_url)
-        self._field(advanced, "本机 Gateway", self.url_edit)
-        self.voice_edit = QLineEdit(self.config.omni_ref_audio)
-        self._field(advanced, "参考音频", self.voice_edit)
-        self.voice_btn = QPushButton("选择参考 WAV")
-        self.voice_btn.setObjectName("quiet")
-        self.voice_btn.clicked.connect(self._choose_voice)
-        self._controls.append(self.voice_btn)
-        advanced.addWidget(self.voice_btn)
+        speech.addWidget(self.whisper_choose_btn)
+        self._controls.extend([self.voice_btn, self.whisper_choose_btn])
         self.backend_config_btn = QPushButton("后端路径设置")
-        self.backend_config_btn.setObjectName("quiet")
         self.backend_config_btn.clicked.connect(self._edit_backend_profile)
-        advanced.addWidget(self.backend_config_btn)
-        op.addWidget(self._label("先启动后端，再启动语音。", "hint", True))
-        self.source_combo.currentIndexChanged.connect(self._sync_source_controls)
-        self._sync_source_controls()
-        op.addStretch()
+        connection.addWidget(self.backend_config_btn)
+        self.url_edit = self._field(connection, "本机 Gateway", QLineEdit(self.config.gateway_url))
+        self.brain_url_edit = self._field(connection, "本地大脑地址", QLineEdit(self.config.gateway_brain_url))
+        self.session_spin = self._field(connection, "会话轮换时长", self._spin(5, 240, self.config.gateway_session_seconds, " 秒"))
+        self.retry_spin = self._field(connection, "异常重连次数", self._spin(0, 10, self.config.gateway_retry_limit))
+        self.clear_websites_btn = QPushButton("清除网站缓存")
+        self.clear_websites_btn.clicked.connect(self._forget_websites)
+        connection.addWidget(self.clear_websites_btn)
+        for page in pages:
+            page.addStretch()
+        self.option_hint = self._label("设置在下次启动语音时生效", "hint", True)
+        layout.addWidget(self.option_hint)
 
     def _sync_source_controls(self):
         """按输入源启用有效的设备选项，手机模式只运行感知转写。"""
@@ -677,7 +641,6 @@ class MainWindow(QMainWindow):
             if not self._edit_backend_profile():
                 return
         try:
-            self.diagnostics_btn.setChecked(True)
             self.backend.start(self.backend_profile)
         except (ValueError, RuntimeError) as error:
             self.console.appendPlainText(str(error))
@@ -749,11 +712,26 @@ class MainWindow(QMainWindow):
         if self._stopping or self._stop_requested:
             return
         self._end_reply()
-        self._insert_text(self.console, "\n\nbo s s · " + datetime.now().strftime("%H:%M") + "\n" + text)
+        self.notice.hide()
+        self._speaker("boss", "#257765")
+        self._insert_text(self.console, text)
+
+    def _speaker(self, name, color):
+        """以颜色、字号和留白标记发言人，保留原生纯文本复制行为。"""
+        prefix = "" if self.console.document().isEmpty() else "\n\n"
+        style = QTextCharFormat()
+        style.setForeground(QColor(color))
+        style.setFontWeight(QFont.DemiBold)
+        style.setProperty(QTextCharFormat.FontPixelSize, 13)
+        self._insert_text(self.console, prefix + name + " · " + datetime.now().strftime("%H:%M") + "\n", style)
 
     @Slot(str, object)
     def _append_task(self, state, detail):
         """主线程显示任务状态，完成后才开放真实报告文件入口。"""
+        if state == "task_restored":
+            self._restored_ids.add(detail.get("id"))
+            self.task_center_btn.setToolTip(f"已恢复 {len(self._restored_ids)} 项任务记录")
+            return
         if state.startswith('memory_'):
             if state in {'memory_answer', 'memory_error', 'memory_expired'} and detail.get('answer'):
                 self._insert_text(self.console, '\n记忆 · ' + detail['answer'] + '\n')
@@ -771,7 +749,7 @@ class MainWindow(QMainWindow):
                       speech_completed="结果音频已接收", speech_failed="结果播报失败，文字报告仍可查看",
                       speech_cancelled="结果播报已取消", speech_skipped="本次结果未播报，文字报告仍可查看")
         labels.update(queued="任务已保存并排队", paused="任务已暂停，进度已保存", pausing="正在保存并暂停",
-                      cancelling="正在取消后续执行", task_restored="已恢复任务记录", manager_error="任务管理器不可用")
+                      cancelling="正在取消后续执行", manager_error="任务管理器不可用")
         labels["tool_completed"] = "工具已返回实际结果"
         labels["tool_failed"] = "工具未完成，正在调整或等待补充"
         labels.update(action_dispatched="启动请求已提交，正在核验结果", submitted="请求已提交，执行记录已保存",
@@ -779,8 +757,9 @@ class MainWindow(QMainWindow):
         labels["transcription_rejected"] = "未确认"
         labels["conversation_waiting"] = "已识别，暂未收到回复"
         labels["playback_stopped"] = "已停止当前播报"
-        labels["visual_upgrade"] = "当前后端只支持普通视觉对话；更新并重编译后端可启用视觉补答"
+        labels["visual_upgrade"] = "当前后端缺少物品聚焦能力，请更新并重编译后端"
         labels["visual_unclear"] = "这一帧没有取得清楚的描述"
+        labels["reply_audio_failed"] = "本句未能播报，文字回答仍可查看"
         labels.update(no_answer="未取得答案，查询记录已保存", needs_input="需要补充信息", deferred="等待云端接入，尚未提交")
         if detail.get("purpose") == "clarification":
             labels.update(speech_queued="追问等待播报", speech_sent="正在准备追问语音", speech_started="原生追问语音处理中",
@@ -793,9 +772,9 @@ class MainWindow(QMainWindow):
         reasons.update(speech_busy="已有播报任务", speech_timeout="等待播报超时", session_ending="会话即将重连",
                        speech_failed="原生音频或文本校验失败", speech_text_mismatch="结果文本校验失败",
                        speech_backend_failed="原生语音合成失败", speech_audio_mismatch="结果音频校验失败")
-        reasons.update(playback_overlap="与助手播放重叠，未执行查询；请等播报结束后重复",
+        reasons.update(playback_overlap="播报期间收到重叠语音，请在结束后重说指令",
                        repeated_reply="感知模型连续重复同一句，已切回聆听",
-                       stale_speech="转写已过期，未执行查询，请重复", long_speech="语句过长，未执行查询，请简短重说",
+                       stale_speech="转写已过期，请重复", long_speech="语句过长，请简短重说",
                        unsupported_system_request="未匹配系统指令，未执行查询；可说：查一下电池电量",
                        unsupported_web_request="未匹配联网指令；可说：上网搜索上海明天的天气",
                        unsupported_local_request="未匹配支持的单条指令；可说打开某个网站，应用仅支持已列名称；文件搜索须说明目录和关键词",
@@ -815,9 +794,25 @@ class MainWindow(QMainWindow):
                        "repetitive_transcription":"识别内容重复异常", "no_transcription":"未识别到文字",
                        "invalid_transcription":"识别结果不完整"}
             message += "（语句 " + str(detail.get("sequence", "")) + "，" + quality.get(detail["reason"], "识别未通过") + "）"
+        if voice_event(state, detail):
+            if state == "rejected":
+                message = reasons.get(detail.get("code"), "未确认这段语音")
+            self._insert_text(self.diagnostics, "语音 · " + message + "\n")
+            if state != "transcription_rejected":
+                self.notice.setText(message)
+                self.notice.show()
+                self.notice_timer.start(5500)
+            return
+        if state in {"speech_queued", "speech_sent", "speech_started", "speech_completed"}:
+            self._insert_text(self.diagnostics, "播报 · " + message + "\n")
+            return
+        if state in {"queued", "running"}:
+            self.cancel_task_btn.show()
+        elif state in {"cancelled", "completed", "failed", "paused", "partial", "submitted", "deferred",
+                       "needs_input", "no_answer", "error"}:
+            self.cancel_task_btn.hide()
         self._end_reply()
-        source = "语音" if state in {"transcription_rejected", "conversation_waiting", "playback_stopped", "visual_upgrade", "visual_unclear"} else "大脑"
-        self._insert_text(self.console, "\n\n" + source + " · " + message)
+        self._insert_text(self.console, "\n\n任务 · " + message)
         if state in {'error', 'cancelled', 'rejected', 'paused', 'manager_error'} and detail.get('answer'):
             self._insert_text(self.console, '\n' + detail['answer'])
         if state == "action_dispatched":
@@ -855,6 +850,8 @@ class MainWindow(QMainWindow):
             from pathlib import Path
             self._latest_report = Path(detail["path"])
             self.open_report_btn.setEnabled(self._latest_report.is_file())
+            self.open_folder_btn.setEnabled(self.open_report_btn.isEnabled())
+            self.open_folder_btn.setToolTip("打开最新报告所在目录")
             self.open_report_btn.setToolTip(str(self._latest_report))
             self._insert_text(self.console, "\n" + detail["answer"] + "\n文件：" + self._latest_report.name)
 
@@ -983,13 +980,13 @@ class MainWindow(QMainWindow):
             self.video_container.set_ratio(width, height)
             self.video_label.setPixmap(pix)
 
-    def _insert_text(self, editor, text):
+    def _insert_text(self, editor, text, style=None):
         """流式连续插入，保持阅读位置及用户已有选区。"""
         scrollbar = editor.verticalScrollBar()
         follow = scrollbar.value() >= scrollbar.maximum()-2 and not editor.textCursor().hasSelection()
         cursor = QTextCursor(editor.document())
         cursor.movePosition(QTextCursor.End)
-        cursor.insertText(text)
+        cursor.insertText(text, style or QTextCharFormat())
         if follow:
             scrollbar.setValue(scrollbar.maximum())
 
@@ -1010,8 +1007,7 @@ class MainWindow(QMainWindow):
         if self._stopping or self._stop_requested:
             return
         if not self._reply_open:
-            prefix = "\n\n" if self.console.toPlainText() else ""
-            self._insert_text(self.console, prefix + "J.A.C. · " + datetime.now().strftime("%H:%M") + "\n")
+            self._speaker("J.A.C.", "#405ee5")
             self._reply_open = True
         self._insert_text(self.console, text)
 
@@ -1053,20 +1049,33 @@ class MainWindow(QMainWindow):
             self.state_pill.setProperty("active", active)
             self.state_pill.style().unpolish(self.state_pill)
             self.state_pill.style().polish(self.state_pill)
-        self.activity_label.setText(text if self.runtime.running or self._stopping else "从一句话开始")
+        self.activity_label.setText("手机输入" if self.source_combo.currentData() else "Mac 输入")
+        hint = ("可以开始说话了" if active else "戴好耳机，点击「启动语音」"
+                if self.backend.state in {"ready", "external"} else "先启动后端，再启动语音")
+        if hint != self.console.hint:
+            self.console.hint = hint
+            self.console.viewport().update()
         client = self.runtime.omni_client
         level = client.get_latest_mic_level() if client and active else 0
         percent = int(min(1., max(0., level)/.15)*100)
-        self.mic_bar.setValue(percent)
+        if self.mic_bar.value() != percent:
+            self.mic_motion.stop()
+            self.mic_motion.setStartValue(self.mic_bar.value())
+            self.mic_motion.setEndValue(percent)
+            self.mic_motion.start()
         self.mic_level_label.setText(f"{percent}%")
         if client and hasattr(client, "stats"):
             stats = client.stats()
-            self.session_hint.setText(f"已建立 {stats.get('sessions_started', 0)} 个会话 · 上行 {stats.get('chunks_sent', 0)} 秒")
+            seconds = stats.get('chunks_sent', 0)
+            self.session_hint.setText(f"{seconds // 60:02d}:{seconds % 60:02d}")
         elif not self.runtime.running:
-            self.session_hint.setText("尚未连接")
+            self.session_hint.setText("")
         if state in {"closed", "reconnecting", "error"}:
             self.video_label.clear()
-        self.camera_hint.setText("摄像头已关闭" if not (self.source_combo.currentData() or self.video_enabled_chk.isChecked()) else "画面保留原始比例 · 仅在本机处理")
+        video = self.source_combo.currentData() or self.video_enabled_chk.isChecked()
+        self.camera_hint.setText("640 × 480" if video else "仅语音")
+        if self.video_label.pixmap().isNull():
+            self.video_label.setText("启动语音后显示画面" if video else "摄像头已关闭")
 
     def _toggle_run(self):
         """保留主线程权限申请和后台启动，关闭完成前禁止重启。"""
@@ -1209,6 +1218,10 @@ class MainWindow(QMainWindow):
         if not running:
             self._end_reply()
         self.start_btn.setText("停止语音" if running else "启动语音")
+        self.start_btn.setProperty("running", running)
+        self.start_btn.style().unpolish(self.start_btn)
+        self.start_btn.style().polish(self.start_btn)
+        set_icon(self.start_btn, "stop" if running else "mic", white=True)
         self.start_btn.setEnabled(True)  # 运行/停止两种状态都必须可点击
         self._set_options_enabled(not running)
 
@@ -1223,6 +1236,7 @@ class MainWindow(QMainWindow):
         for control in self._controls:
             control.setEnabled(enabled)
         self._sync_source_controls()
+        self.option_hint.setText("设置在下次启动语音时生效" if enabled else "停止语音后可以修改设置")
         if hasattr(self, 'backend'):
             self.backend_config_btn.setEnabled(enabled and not self.backend.owned)
 
@@ -1241,8 +1255,8 @@ class MainWindow(QMainWindow):
 
     def _toggle_panel(self, visible):
         """隐藏设置后将空间交给画面与对话记录。"""
-        self.option_panel.setVisible(visible)
-        self.settings_btn.setToolTip("收起参数面板" if visible else "展开参数面板")
+        self.settings_drawer.expand(visible)
+        self.settings_btn.setToolTip("关闭设置" if visible else "打开设置")
 
     def closeEvent(self, event):
         """退出先等待会话关闭，然后恢复日志流并释放 Qt 定时器。"""
@@ -1276,12 +1290,16 @@ class MainWindow(QMainWindow):
 
 
 def run_gui(config):
-    """采用系统中文字体和高 DPI，启动科技风格 Gateway 工作台。"""
+    """采用系统中文字体和高 DPI，启动浅色语音工作台。"""
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyle("Fusion")
-    font = QFont()
-    font.setFamilies(["PingFang SC", "SF Pro Text", "Microsoft YaHei", "Noto Sans CJK SC", "sans-serif"])
+    app.styleHints().setColorScheme(Qt.ColorScheme.Light)
+    font = app.font()
+    if sys.platform == "darwin":
+        font.setFamily("PingFang SC")
+    elif sys.platform == "win32":
+        font.setFamily("Microsoft YaHei")
     font.setPointSize(11)
     app.setFont(font)
     window = MainWindow(config)

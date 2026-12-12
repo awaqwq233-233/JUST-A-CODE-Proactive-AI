@@ -551,7 +551,8 @@ def step_m0(args):
         return False
     verification = run_cmd(
         [m0_python, "-c", "import sys; from src.omni import GatewayClient; "
-         "from PySide6.QtWidgets import QApplication; import gui, main; "
+         "from PySide6.QtWidgets import QApplication; from PySide6.QtSvg import QSvgRenderer; import gui, main; "
+         "assert all(QSvgRenderer('jacIcons:' + name + '.svg').isValid() for name in ('up','down')); "
          "main.ensure_runtime(); "
          "from src.omni.backend_control import BackendController; import httpx, fastapi, uvicorn; "
          "import onnxruntime, kaldi_native_fbank; from src.omni.voice_conditioning import prepare_voice; "
@@ -584,9 +585,11 @@ def step_m0(args):
          "from src.omni.task_speech import TaskSpeechQueue; "
          "from src.omni.response_gate import ResponseGate; "
          "from src.omni.task_pipeline import conversation_retry_key; "
+         "from src.omni.dialogue import focused_question, greeting_answer; "
+         "assert focused_question('这是什么牌子的杯子') == ('brand','杯子') and greeting_answer('你在吗'); "
          "from src.omni.transcription_worker import TRANSCRIPTION_VOCABULARY, decode_segments; "
          "assert conversation_retry_key('再详细一点') and 'Python' in TRANSCRIPTION_VOCABULARY; "
-         "from src.omni.realtime_protocol import require_task_speech; "
+         "from src.omni.realtime_protocol import require_task_speech, load_reference; "
          "import new_computer_download.update_native_backend; "
          "from importlib.metadata import version; "
          "assert version('faster-whisper') == '1.2.1' and version('ctranslate2') == '4.8.2'; "
@@ -605,6 +608,7 @@ def step_m0(args):
     log(f"GUI 启动：{m0_python} {os.path.join(PROJECT_ROOT, 'main.py')} --gateway --gui")
     log("仍须按 docs/INSTALL.md 配置仓库外模型并启动固定版本后端。")
     log("音色前端资源安装：prepare_native_voice.py --model-dir <GGUF目录>/voice-frontend --download-models --self-test")
+    log("物品及品牌问答需要 visual_focus=1。旧机器停止后端后，用项目 Python 运行 new_computer_download/update_native_backend.py --build。")
     log(f"Qwen 独立只读验证：{m0_python} {os.path.join(PROJECT_ROOT, 'verify_toolcall.py')}")
     if not args.skip_transcription_model:
         prepared = run_cmd([m0_python, os.path.join(SCRIPT_DIR, "prepare_transcription.py"),

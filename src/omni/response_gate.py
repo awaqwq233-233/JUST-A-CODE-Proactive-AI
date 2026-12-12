@@ -53,16 +53,18 @@ class ResponseGate:
         self.blocked = True
         self.callbacks.on_task_event("rejected", {"code": code})
 
-    def poll(self):
+    def poll(self, *, suppress=False):
         """即使后端没有新输出，也在转写完成后及时放行普通对话。"""
         policy, guard = self._state()
         if policy == "pending":
             return []
         buffered, self.buffer = self.buffer, []
         self.size.clear()
-        if policy == "block":
+        if policy == "block" or suppress:
             self.counters["discarded"] += len(buffered)
-            return []
+            buffered = []
+            if policy == "block":
+                return []
         if buffered:
             self.responded = True
         elif (self.allowed_since is not None and not self.responded and not self.notified
@@ -74,12 +76,12 @@ class ResponseGate:
         return self._release(buffered, guard)
 
     def _release(self, outputs, guard):
-        """跨增量识别连续三遍相同完整句，撤销本轮排队 PCM 并要求下一步聆听。"""
+        """跨增量识别连续两遍相同完整句，撤销本轮排队 PCM 并要求下一步聆听。"""
         released = []
         for kind, value in outputs:
             if kind == 'text':
                 joined = self.tail + value
-                if re.search(r'([^。！？!?\n]{4,100}[。！？!?])\s*\1\s*\1', joined):
+                if re.search(r'([^。！？!?\n]{4,100}[。！？!?])\s*\1', joined):
                     self.blocked = True
                     guard.set()
                     self.counters['repeat_interrupts'] += 1

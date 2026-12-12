@@ -89,6 +89,7 @@ class SpeechJob:
     transcript: str = ""
     memory_revision: int | None = None
     memory_refs: list = field(default_factory=list)
+    pcm: list = field(default_factory=list)
 
 
 class TaskSpeechQueue:
@@ -104,8 +105,10 @@ class TaskSpeechQueue:
     def _notify(self, state, job, code=None):
         """状态仅携带标识和原因，统计不保存摘要或工具正文。"""
         detail = {"id": job.identifier}
-        if job.purpose == "visual":
-            self.counters["visual_" + state] += 1
+        if job.purpose in {"visual", "greeting"}:
+            self.counters[job.purpose + "_" + state] += 1
+            if state == "failed" or (state == "skipped" and code != "session_changed"):
+                self.callbacks.on_task_event("reply_audio_failed", {"code": code})
             return
         if job.purpose == "clarification":
             detail["purpose"] = job.purpose
@@ -132,14 +135,20 @@ class TaskSpeechQueue:
             self.guards.append(job.cancellation)
             self._notify("queued", job)
 
-    def offer_visual(self, identifier, caption, guard):
-        """只排入已显示、已绑定当前视觉话轮的短句，新句说话即撤销排队音频。"""
+    def offer_reply(self, identifier, caption, guard):
+        """问候和视觉短句共用原生合成，过期的前一句不能占用待发位。"""
         with self.pipeline.lock:
-            if (self.pending or self.active or guard is not self.pipeline.response_guard
+            if self.pending and self.pending.cancellation.is_set():
+                self.pending = None
+            if (guard is not self.pipeline.response_guard
                     or guard.is_set() or not self.pipeline.current(self.pipeline.generation)):
                 return False
+            if self.pending or (self.active and not self.active.cancellation.is_set()):
+                self.callbacks.on_task_event("reply_audio_failed", {"code": "speech_busy"})
+                return False
+            purpose = "greeting" if identifier.startswith("greet:") else "visual"
             self.pending = SpeechJob(identifier, self.pipeline.generation, caption, self.clock() + 12,
-                                     purpose="visual", cancellation=guard)
+                                     purpose=purpose, cancellation=guard)
             self.guards.append(guard)
             return True
 
@@ -161,13 +170,14 @@ class TaskSpeechQueue:
             for name in ("pending", "active"):
                 job = getattr(self, name)
                 if job and (job.cancellation.is_set() or not self.pipeline.current(job.generation) or now >= job.deadline or not self._memory_current(job)):
+                    cancelled = job.cancellation.is_set() or not self.pipeline.current(job.generation)
                     job.cancellation.set()
                     setattr(self, name, None)
-                    self._notify("skipped", job, "speech_timeout")
+                    self._notify("skipped", job, "session_changed" if cancelled else "speech_timeout")
             if self.active or not self.pending:
                 return None
             job = self.pending
-            if remaining < 15:
+            if remaining < (5 if job.purpose in {"visual", "greeting"} else 15):
                 self.pending = None
                 job.cancellation.set()
                 self._notify("skipped", job, "session_ending")
@@ -214,13 +224,21 @@ class TaskSpeechQueue:
             return False
 
     def audio(self, identifier, samples):
-        """有效归属才允许入播放流，取消标志使已排队块也能被静音。"""
+        """短答在内存中收齐后播放，长任务仍以可撤销的流式块交付。"""
         with self.pipeline.lock:
             job = self._current(identifier)
             if job:
                 job.received += len(samples)
                 job.nonzero |= bool((abs(samples) > 1e-7).any())
                 self.counters["audio_samples"] += len(samples)
+                if job.purpose in {"visual", "greeting"}:
+                    if job.received > 12 * 24000 or len(job.pcm) >= 128:
+                        job.cancellation.set()
+                        self.active = None
+                        self._notify("failed", job, "speech_audio_mismatch")
+                    else:
+                        job.pcm.append(samples)
+                    return None
                 return job.cancellation
             return None
 
@@ -242,6 +260,8 @@ class TaskSpeechQueue:
                 code = "speech_backend_failed" if event.get("state") != "completed" else "speech_audio_mismatch"
                 self._notify("failed", job, code)
             self.active = None
+            if job.pcm and not job.cancellation.is_set():
+                return job
 
     def stats(self):
         """返回没有任务文字、参考音或路径的计数快照。"""

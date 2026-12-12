@@ -55,7 +55,7 @@ class LiveDevices:
         self.mic_rms_max = 0.0
         self.mic_rms_current = 0.0
         self.audio_tap = None
-        self.playback_active_until = 0.0
+        self.playback_started_at = self.playback_active_until = 0.0
         self.pending_output_cancel = None
         if not np.isfinite(playback_prebuffer_seconds) or not 0 <= playback_prebuffer_seconds <= 2:
             raise ValueError("播放预缓冲须为 0–2 秒")
@@ -89,7 +89,7 @@ class LiveDevices:
                 self._playback_running = False
             if not len(self.pending_output):
                 try:
-                    self.pending_output, self.pending_output_cancel, arrived = self.playback.get_nowait()
+                    self.pending_output, self.pending_output_cancel, ready_at = self.playback.get_nowait()
                 except queue.Empty:
                     self._playback_running = False
                     return
@@ -99,10 +99,11 @@ class LiveDevices:
                     continue
                 if not self._playback_running:
                     self._playback_running = True
-                    self._playback_ready_at = arrived + self.playback_prebuffer_seconds
-                    self.playback_prebuffer_waits += self._clock() < self._playback_ready_at
                     self._playback_gap_pending = (self.pending_output_cancel is not None
                         and self.pending_output_cancel is self._playback_last_guard)
+                    # 同一句缺块恢复时不重复等待整段预缓冲。
+                    self._playback_ready_at = 0 if self._playback_gap_pending else ready_at
+                    self.playback_prebuffer_waits += self._clock() < self._playback_ready_at
             now = self._clock()
             if now < self._playback_ready_at:
                 return
@@ -118,7 +119,14 @@ class LiveDevices:
             self.played_samples += count
             self._playback_last_sample_at = now + offset / 24000
             self._playback_last_guard = self.pending_output_cancel
-            self.playback_active_until = time.monotonic() + .3
+            if now >= self.playback_active_until:
+                self.playback_started_at = now
+            self.playback_active_until = self._playback_last_sample_at + .15
+
+    def playing_at(self, end, duration):
+        """按已送入输出设备的区间判断回采，预缓冲与尚未播放的队列不算发声。"""
+        return (self.playback_active_until > self.playback_started_at
+                and end > self.playback_started_at and end - duration < self.playback_active_until)
 
     def audio_worker(self) -> None:
         """后台流式重采样 48k→16k，按完整一秒入队并保留波形顺序。"""
@@ -133,8 +141,7 @@ class LiveDevices:
             self.mic_rms_max = max(self.mic_rms_max, self.mic_rms_current)
             converted = np.clip(resampler.resample_chunk(raw) * self.mic_gain, -1, 1)
             if self.audio_tap is not None:
-                self.audio_tap(converted, time.monotonic() < self.playback_active_until
-                               or bool(len(self.pending_output)) or not self.playback.empty())
+                self.audio_tap(converted, self.playing_at(self._clock(), len(converted) / 16000))
             pending = np.concatenate((pending, converted))
             while len(pending) >= 16000:
                 try:
@@ -207,11 +214,12 @@ class LiveDevices:
         for worker in self.threads:
             worker.start()
 
-    def enqueue_output(self, samples: np.ndarray) -> None:
+    def enqueue_output(self, samples: np.ndarray, *, complete=False) -> None:
         """把原生输出交给播放回调，播放积压超界时显式失败。"""
         try:
             pcm, cancellation = samples if isinstance(samples, tuple) else (samples, None)
-            self.playback.put_nowait((pcm, cancellation, self._clock()))
+            ready_at = self._clock() + (0 if complete else self.playback_prebuffer_seconds)
+            self.playback.put_nowait((pcm, cancellation, ready_at))
         except queue.Full as error:
             raise RuntimeError("原生音频播放队列溢出") from error
         self.playback_queue_max = max(self.playback_queue_max, self.playback.qsize())
@@ -219,6 +227,10 @@ class LiveDevices:
     def enqueue_task_output(self, samples, cancellation) -> None:
         """沿用同一播放流，取消标志使停止或重连后的排队任务块也不会发声。"""
         self.enqueue_output((samples, cancellation))
+
+    def enqueue_complete_reply(self, samples, cancellation) -> None:
+        """整句已核验完成，下一次设备回调即可连续输出，仍可随时打断。"""
+        self.enqueue_output((samples, cancellation), complete=True)
 
     def latest_video(self) -> bytes | None:
         """在 Queue 自身互斥锁内读取最新帧，不暴露非线程安全的队列访问。"""

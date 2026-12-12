@@ -187,7 +187,7 @@ def main(argv=None):
     report = dict(passed=False, devices_opened=False, human_listening_verified=False,
                   forced_listen_steps_per_session=64, sessions=[])
     try:
-        voice = protocol.load_audio(ROOT / "voices/silverwalf_voice.wav")
+        voice = protocol.load_reference(ROOT / "voices/silverwalf_voice.wav")
         for index in range(args.sessions):
             observer = NativeObserver(args.save_generated_audio)
             try:
