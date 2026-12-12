@@ -6,6 +6,7 @@ import asyncio
 from collections import Counter, deque
 import json
 from pathlib import Path
+import queue
 import threading
 import time
 
@@ -69,7 +70,7 @@ class GatewayClient:
                  context_provider=None, device_factory=LiveDevices, retry_limit=3, drain_seconds=8,
                  transcription_enabled=False, whisper_model_dir=None,
                  brain_url="http://127.0.0.1:12345", pipeline_factory=None, task_submitter=None,
-                 memory_provider=None):
+                 memory_provider=None, phone_usb=False):
         """仅配置客户端，不打开设备；默认在视频会话上限前 60 秒主动重建。"""
         self.url = protocol.gateway_url(url, "video")
         if not 5 <= session_seconds <= 240 or retry_limit < 0:
@@ -78,7 +79,14 @@ class GatewayClient:
             raise ValueError("尾部接收窗口须为 0–10 秒")
         self.ref_audio_path = Path(ref_audio_path or ROOT / "voices/silverwalf_voice.wav")
         self.system_prompt, self.context_provider = system_prompt, context_provider
-        if transcription_enabled and system_prompt == DEFAULT_PROMPT:
+        self.phone_usb = phone_usb
+        if phone_usb:
+            from .phone_media import PhoneDevices
+            if not video_enabled:
+                raise ValueError("手机 USB 模式需要同时启用后摄和麦克风")
+            if device_factory is LiveDevices:
+                device_factory = PhoneDevices
+        if transcription_enabled and not phone_usb and system_prompt == DEFAULT_PROMPT:
             self.system_prompt = DEFAULT_PROMPT.replace(
                 "感知回复本身不执行电脑操作；只有明确启用的任务通道能执行已支持任务，云端尚未接入。", TASK_PROMPT)
         self.transcription_enabled, self.whisper_model_dir = transcription_enabled, whisper_model_dir
@@ -297,11 +305,15 @@ class GatewayClient:
                     protocol.require_voice_condition(created, init)
                     if self._speech is not None:
                         protocol.require_task_speech(created)
+                        if self.phone_usb and (created.get("capabilities") or {}).get("visual_reply") != 1:
+                            raise ValueError("手机视觉问答需要支持 visual_reply 的固定后端")
                     self._listening = False
                     self._last_assistant_output = time.monotonic()
                     self._listen_requested.clear()
                     if self._pipeline is not None:
                         self._pipeline.begin_session()
+                        if self.phone_usb:
+                            self._pipeline.frame_at = devices.frame_at
                         devices.audio_tap = self._pipeline.offer_audio
                     startup = asyncio.create_task(asyncio.to_thread(devices.start))
                     try:
@@ -311,6 +323,8 @@ class GatewayClient:
                         await startup
                         raise
                     await asyncio.to_thread(devices.camera_ready.wait, 8)
+                    if getattr(devices, "disconnected", False):
+                        raise ConnectionError(devices.error)
                     if devices.error or (self.device_kwargs["video_enabled"] and not devices.captured_frames):
                         raise RuntimeError(devices.error or "摄像头无画面")
                     with self._lock:
@@ -331,7 +345,14 @@ class GatewayClient:
                     for index in range(self.session_seconds):
                         if self._memory_refresh.is_set():
                             break
-                        chunk = await asyncio.to_thread(devices.audio.get, True, 2)
+                        try:
+                            chunk = await asyncio.to_thread(devices.audio.get, True, 3 if self.phone_usb else 2)
+                        except queue.Empty:
+                            if self.phone_usb:
+                                raise ConnectionError(devices.error or "手机采集超时，请检查 USB 连接") from None
+                            raise
+                        if getattr(devices, "disconnected", False):
+                            raise ConnectionError(devices.error)
                         if stream_start is None:
                             stream_start = time.monotonic()
                         await asyncio.sleep(max(0, stream_start + index - time.monotonic()))
@@ -344,26 +365,32 @@ class GatewayClient:
                             if reason == "timeout":
                                 break
                             raise RuntimeError("Gateway 意外关闭会话")
-                        jpeg = devices.latest_video()
-                        message = protocol.build_input(chunk, jpeg)
+                        if self.phone_usb:
+                            chunk, jpeg = chunk
+                        else:
+                            jpeg = devices.latest_video()
+                        fields = {}
                         # 保留真实音频；启动保护仅要求模型暂时聆听，不把用户音频换成静音。
                         if self._listen_requested.is_set() or index < 4:
                             self._listen_requested.clear()
-                            message["input"]["force_listen"] = True
+                            fields["force_listen"] = True
                         elif self._speech is not None:
                             idle = (self._listening and time.monotonic() - self._last_assistant_output >= .3
                                     and devices.playback.empty() and not len(devices.pending_output)
                                     and time.monotonic() >= getattr(devices, "playback_active_until", 0))
                             speech = self._speech.next_input(idle, self.session_seconds - index)
                             if speech is not None and not self._stop.is_set():
-                                message["input"]["task_speech"] = speech
+                                fields["task_speech"] = speech
                             elif visual is not None:
                                 visual_query = await visual.next_input(jpeg, gate, self._speech.active or self._speech.pending,
                                                                       self.session_seconds - index)
                                 if visual_query:
-                                    message["input"]["visual_query"] = visual_query
+                                    fields["visual_query"] = visual_query
+                                    jpeg = visual.request_jpeg
                                     with self._lock:
                                         self._stats["visual_requests"] += 1
+                        message = protocol.build_input(chunk, jpeg)
+                        message["input"].update(fields)
                         await ws.send(json.dumps(message))
                         with self._lock:
                             self._stats["chunks_sent"] += 1
@@ -441,12 +468,13 @@ class GatewayClient:
                 from .task_pipeline import TaskPipeline, DEFAULT_MODEL_DIR
                 factory = self.pipeline_factory or TaskPipeline
                 self._pipeline = factory(self.callbacks, self.whisper_model_dir or DEFAULT_MODEL_DIR, self.brain_url)
-                if self.memory_provider is not None:
+                self._pipeline.perception_only = self.phone_usb
+                if self.memory_provider is not None and not self.phone_usb:
                     self.memory = self.memory_provider()
                     self._pipeline.memory = self.memory
-                if self.task_submitter is not None:
+                if self.task_submitter is not None and not self.phone_usb:
                     self._pipeline.assistant_submitter = self.task_submitter
-                elif self.device_factory is not LiveDevices and isinstance(self._pipeline, TaskPipeline):
+                elif not self.phone_usb and self.device_factory is not LiveDevices and isinstance(self._pipeline, TaskPipeline):
                     from uuid import uuid4
                     self._pipeline.task_store_root = ROOT / '.cache/agent/replays' / uuid4().hex / 'tasks'
                 from .task_speech import TaskSpeechQueue

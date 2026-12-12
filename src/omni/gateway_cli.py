@@ -104,6 +104,7 @@ def main(argv=None) -> int:
     parser.add_argument("--url", default="ws://127.0.0.1:8006")
     parser.add_argument("--input-device", type=int)
     parser.add_argument("--output-device", type=int)
+    parser.add_argument("--phone-usb", action="store_true", help="使用 USB 手机后摄和麦克风，播放设备独立选择")
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--no-video", action="store_true")
     parser.add_argument("--fps", type=int, default=5, choices=range(5, 11), help="相机采集帧率，上行仍每秒一帧")
@@ -132,6 +133,8 @@ def main(argv=None) -> int:
         parser.error("会话须为 5–240 秒，重连次数须为 0–10")
     if not np.isfinite(args.mic_gain) or not .1 <= args.mic_gain <= 8:
         parser.error("麦克风增益须为 0.1–8")
+    if args.phone_usb and (args.no_video or args.input_file or args.input_device is not None):
+        parser.error("--phone-usb 使用手机后摄与麦克风，请移除冲突的输入选项")
     if args.gui:
         if args.input_file or args.image_file:
             parser.error("GUI 模式不接受文件回放参数")
@@ -148,6 +151,7 @@ def main(argv=None) -> int:
         config.gateway_consent_devices = args.consent_devices
         config.gateway_input_device = args.input_device
         config.gateway_output_device = args.output_device
+        config.gateway_phone_usb = args.phone_usb
         config.gateway_camera = args.camera
         config.omni_video_enabled = not args.no_video
         config.omni_ref_audio = str(args.voice)
@@ -178,10 +182,10 @@ def main(argv=None) -> int:
         video_enabled = jpeg is not None
     else:
         video_enabled = not args.no_video
-        if video_enabled:
+        if video_enabled and not args.phone_usb:
             request_camera_permission(args.camera)
     client = GatewayClient(url=args.url, ref_audio_path=args.voice, callbacks=ConsoleCallbacks(),
-                           consent_devices=True, input_device=args.input_device,
+                           phone_usb=args.phone_usb, consent_devices=True, input_device=args.input_device,
                            output_device=args.output_device, camera=args.camera,
                            video_enabled=video_enabled, session_seconds=args.session_seconds,
                            video_fps=args.fps, mic_gain=args.mic_gain, retry_limit=args.retry_limit,
@@ -190,7 +194,7 @@ def main(argv=None) -> int:
                            whisper_model_dir=args.whisper_model_dir, brain_url=args.brain_url, **kwargs)
     outcome, error_type = "completed", None
     owned_memory = []
-    if not args.no_memory and (args.input_file is None or args.memory_dir is not None):
+    if not args.phone_usb and not args.no_memory and (args.input_file is None or args.memory_dir is not None):
         def memory_provider():
             """CLI拥有独立记忆服务，测试回放必须显式给出隔离目录。"""
             if not owned_memory:
@@ -206,11 +210,12 @@ def main(argv=None) -> int:
         outcome = "user_stopped"
     except Exception as error:
         outcome, error_type = "failed", type(error).__name__
-        print(f"\n[Gateway] 运行失败：{error_type}", flush=True)
+        print(f"\n[Gateway] 运行失败：{error_type} {error}", flush=True)
     finally:
         for memory in owned_memory:
             memory.close()
     report = {"outcome": outcome, "error_type": error_type, "stats": client.stats(),
+              "input_source": "phone_usb" if args.phone_usb else "file" if args.input_file else "desktop",
               "live_devices": args.input_file is None, "media_recorded": False,
               "m0_acceptance": "user_approved_30min_waived"}
     args.report.parent.mkdir(parents=True, exist_ok=True)

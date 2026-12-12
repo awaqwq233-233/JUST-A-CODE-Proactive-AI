@@ -51,6 +51,7 @@ class VadSegmenter:
         self.last_speech_at = 0.0
         self.response_sequence = 0
         self.response_started = False
+        self.speech_started_at = None
         self.completed_sequences = []
 
     def feed(self, samples, overlap=False, ended_at=None):
@@ -78,6 +79,7 @@ class VadSegmenter:
                 if not speech:
                     self.pre.append((frame.copy(), blocked))
                     continue
+                self.speech_started_at = ended_at - (len(self.pending) + 480) / 16000
                 self.frames = [f for f, _ in self.pre]
                 self.overlap = False
                 self.pre.clear()
@@ -207,6 +209,8 @@ def confirmed_text(segments):
 def visual_question_key(text):
     """只识别中性的当前画面问句，繁简/标点统一后用于两次转写一致性核对。"""
     key = normalize_transcript(text).translate(str.maketrans({"麼": "么", "麽": "么", "見": "见"}))
+    if re.fullmatch(r"(?:请问)?[这這](?:个|個)?是什么(?:东西)?", key):
+        return key
     return key if re.fullmatch(r"(?:请|请你)?(?:描述一下)?(?:你现在|现在你|你|现在)?(?:看到了|看见了|看到|看见)(?:什么)", key) else None
 
 
@@ -239,6 +243,9 @@ class TaskPipeline:
         """仅创建有界缓冲，网络和模型初始化发生在 start 或任务线程。"""
         self.callbacks, self.brain_url = callbacks, brain_url
         self.decoder = decoder_factory(model_dir)
+        self.perception_only = False
+        self.frame_at = None
+        self.turn_jpeg = None
         self.runner_factory = runner_factory
         self.audio, self.utterances, self.tasks = queue.Queue(32), queue.Queue(2), queue.Queue(1)
         self.lock = threading.RLock()
@@ -269,10 +276,10 @@ class TaskPipeline:
         """后台完成资源/模型就绪，启动三个有界处理线程。"""
         from src.brain.lm_studio import LMStudioClient
         LMStudioClient(self.brain_url)  # 仅校验本机地址，不探测或加载大脑。
-        if self.runner_factory is None:
+        if not self.perception_only and self.runner_factory is None:
             from src.brain.agent.production import check_installation
             check_installation()
-        if self.assistant_submitter is None and self.runner_factory is None:
+        if not self.perception_only and self.assistant_submitter is None and self.runner_factory is None:
             from src.brain.agent.task_manager import TaskManager
             from src.brain.agent.durable import DurableTaskRunner
             from src.brain.agent.assistant import AssistantTaskRunner
@@ -290,7 +297,10 @@ class TaskPipeline:
         except (FileNotFoundError, ValueError) as error:
             raise RuntimeError("本地 Whisper 资源未就绪，请运行安装器或选择锁定模型目录") from error
         try:
-            for name, target in (("vad", self._vad_loop), ("whisper", self._decode_loop), ("qwen", self._task_loop)):
+            workers = [("vad", self._vad_loop), ("whisper", self._decode_loop)]
+            if not self.perception_only:
+                workers.append(("qwen", self._task_loop))
+            for name, target in workers:
                 if self.stopped.is_set():
                     return
                 thread = threading.Thread(target=target, name="jac-" + name, daemon=True)
@@ -314,6 +324,7 @@ class TaskPipeline:
         with self.lock:
             self.memory_invalidated = False
             self.visual_intent = None
+            self.turn_jpeg = None
             self.generation += 1
             self.session, self.sequence, self.active = uuid4().hex, 0, True
             self.response_sequence += 1
@@ -331,6 +342,7 @@ class TaskPipeline:
             cancelled = self.active and self.busy
             self.generation += 1
             self.active = False
+            self.turn_jpeg = self.frame_at = None
             self.response_guard.set()
             self.response_policy = "block"
             self._clear_website_choice()
@@ -360,6 +372,8 @@ class TaskPipeline:
             self.response_guard.set()
             self.response_guard = threading.Event()
             self.response_policy = "pending"
+            if self.frame_at is not None:
+                self.turn_jpeg = self.frame_at(self.segmenter.speech_started_at)
             return self.response_sequence
 
     def _response_discarded(self, sequence, code):
@@ -491,14 +505,15 @@ class TaskPipeline:
             with self.lock:
                 self.counters["callback_error"] += 1
 
-    def offer_audio(self, samples, overlap=False):
+    def offer_audio(self, samples, overlap=False, *, ended_at=None):
         """重采样线程只复制入队；满队列关闭旁路，不阻塞/丢弃主上行。"""
         with self.lock:
             generation = self.generation
             if not self.current(generation):
                 return
         try:
-            self.audio.put_nowait((generation, np.asarray(samples, dtype="float32").copy(), bool(overlap), time.monotonic()))
+            self.audio.put_nowait((generation, np.asarray(samples, dtype="float32").copy(), bool(overlap),
+                                   time.monotonic() if ended_at is None else ended_at))
         except queue.Full:
             self._fail("audio_overflow")
 
@@ -589,6 +604,14 @@ class TaskPipeline:
                         else:
                             kind = None
                         self.visual_intent = (utterance.response_sequence, kind, watch) if kind else None
+                if self.perception_only:
+                    with self.lock:
+                        missing = bool(self.visual_intent and self.visual_intent[0] == utterance.response_sequence
+                                       and self.turn_jpeg is None)
+                        self._response_decided(utterance, "block" if missing else "allow")
+                        if missing:
+                            self._notify("visual_unclear", {})
+                    continue
                 if self.memory is not None:
                     if perception_request(text) and not route_instruction(text):
                         # 当轮记忆仍检索，纯视觉问句不需等待记忆队列或后台 Qwen。
@@ -644,7 +667,7 @@ class TaskPipeline:
     def submit(self, utterance, text, fields, input_source='voice', inputs=None):
         """同一句只派发一次；忙碌时拒绝积压，语音状态不阻塞。"""
         with self.lock:
-            if (not self.current(utterance.generation) or utterance.identifier in self.seen
+            if (self.perception_only or not self.current(utterance.generation) or utterance.identifier in self.seen
                     or utterance.overlap or time.monotonic() - utterance.ended_at > 15
                     or (route_task(text) != tuple(fields) and not (input_source == 'gui' and tuple(fields) == ('assistant', text)))):
                 return False

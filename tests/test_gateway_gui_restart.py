@@ -522,3 +522,22 @@ def test_website_choice_buttons_only_forward_bound_ids(window, monkeypatch, tmp_
     assert all(button.isHidden() for button in window.website_choices)
     assert window._website_token is None
     window._stopping = False
+
+
+def test_phone_source_keeps_independent_output_and_restores_desktop_controls(window):
+    """选择手机时禁用桌面输入，保留独立输出，切回后恢复原视频设置。"""
+    instance = window
+    instance.video_enabled_chk.setChecked(False)
+    instance.source_combo.setCurrentIndex(instance.source_combo.findData(True))
+    instance.output_device_combo.addItem("测试耳机", 12)
+    instance.output_device_combo.setCurrentIndex(instance.output_device_combo.findData(12))
+    config = instance._collect_config()
+    assert config.gateway_phone_usb and config.omni_video_enabled
+    assert config.gateway_output_device == 12 and instance.output_device_combo.isEnabled()
+    assert not instance.input_device_combo.isEnabled() and not instance.camera_spin.isEnabled()
+    instance._set_options_enabled(False)
+    assert not instance.source_combo.isEnabled()
+    instance._set_options_enabled(True)
+    assert not instance.input_device_combo.isEnabled()
+    instance.source_combo.setCurrentIndex(instance.source_combo.findData(False))
+    assert instance.input_device_combo.isEnabled() and not instance._collect_config().omni_video_enabled

@@ -551,6 +551,11 @@ class MainWindow(QMainWindow):
     def _build_options(self, op):
         """只呈现固定 Gateway 客户端实际支持的设置。"""
         self._section(op, "采集")
+        self.source_combo = QComboBox()
+        self.source_combo.addItem("Mac 摄像头与麦克风", False)
+        self.source_combo.addItem("USB 手机后摄与麦克风", True)
+        self.source_combo.setCurrentIndex(int(self.config.gateway_phone_usb))
+        self._field(op, "输入来源", self.source_combo)
         self.mic_gain_spin = QDoubleSpinBox()
         self.mic_gain_spin.setRange(.1, 8.)
         self.mic_gain_spin.setSingleStep(.1)
@@ -620,7 +625,18 @@ class MainWindow(QMainWindow):
         self.backend_config_btn.clicked.connect(self._edit_backend_profile)
         advanced.addWidget(self.backend_config_btn)
         op.addWidget(self._label("先启动后端，再启动语音。", "hint", True))
+        self.source_combo.currentIndexChanged.connect(self._sync_source_controls)
+        self._sync_source_controls()
         op.addStretch()
+
+    def _sync_source_controls(self):
+        """按输入源启用有效的设备选项，手机模式只运行感知转写。"""
+        phone = self.source_combo.currentData()
+        for widget in (self.input_device_combo, self.camera_spin, self.video_enabled_chk):
+            widget.setEnabled(self.source_combo.isEnabled() and not phone)
+        self.video_enabled_chk.setVisible(not phone)
+        self.transcription_chk.setText("本地转写与视觉问答" if phone else "本地转写与电脑任务")
+        self.transcription_chk.setToolTip("按开口时的手机画面回答视觉问题" if phone else "开启本地转写及受限电脑任务")
 
     def _backend_log(self, text):
         """在连接日志中显示后端启动信息，并保留独立的对话区域。"""
@@ -1050,7 +1066,7 @@ class MainWindow(QMainWindow):
             self.session_hint.setText("尚未连接")
         if state in {"closed", "reconnecting", "error"}:
             self.video_label.clear()
-        self.camera_hint.setText("摄像头已关闭" if not self.video_enabled_chk.isChecked() else "画面保留原始比例 · 仅在本机处理")
+        self.camera_hint.setText("摄像头已关闭" if not (self.source_combo.currentData() or self.video_enabled_chk.isChecked()) else "画面保留原始比例 · 仅在本机处理")
 
     def _toggle_run(self):
         """保留主线程权限申请和后台启动，关闭完成前禁止重启。"""
@@ -1076,7 +1092,7 @@ class MainWindow(QMainWindow):
             voice = Path(config.omni_ref_audio)
             if not (voice if voice.is_absolute() else ROOT/voice).is_file():
                 raise ValueError("参考音频文件不存在")
-            if config.omni_video_enabled:
+            if config.omni_video_enabled and not config.gateway_phone_usb:
                 from src.omni.media import request_camera_permission
                 request_camera_permission(config.gateway_camera)
         except Exception as error:
@@ -1206,19 +1222,20 @@ class MainWindow(QMainWindow):
         """锁定所有会影响下一会话的控件，避免呈现无效的实时调节。"""
         for control in self._controls:
             control.setEnabled(enabled)
+        self._sync_source_controls()
         if hasattr(self, 'backend'):
             self.backend_config_btn.setEnabled(enabled and not self.backend.owned)
 
     def _collect_config(self):
         """收集真实生效的 Gateway 参数，保留未在界面暴露的配置。"""
         return replace(self.config, omni_enabled=True, omni_backend="gateway",
-            gateway_consent_devices=True,
+            gateway_consent_devices=True, gateway_phone_usb=self.source_combo.currentData(),
             gateway_input_device=self.input_device_combo.currentData(),
             gateway_output_device=self.output_device_combo.currentData(),
             gateway_camera=self.camera_spin.value(), gateway_url=self.url_edit.text().strip(),
             gateway_session_seconds=self.session_spin.value(), gateway_retry_limit=self.retry_spin.value(),
             omni_mic_gain=self.mic_gain_spin.value(), omni_fps=self.fps_spin.value(),
-            omni_video_enabled=self.video_enabled_chk.isChecked(), omni_ref_audio=self.voice_edit.text().strip(),
+            omni_video_enabled=self.source_combo.currentData() or self.video_enabled_chk.isChecked(), omni_ref_audio=self.voice_edit.text().strip(),
             gateway_transcription_enabled=self.transcription_chk.isChecked(),
             whisper_model_dir=self.whisper_dir_edit.text().strip(), gateway_brain_url=self.brain_url_edit.text().strip())
 

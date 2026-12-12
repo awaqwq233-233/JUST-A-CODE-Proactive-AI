@@ -670,3 +670,26 @@ GUI现有启动命令保持不变，“长期记忆”窗口提供查看来源�
 默认真源`~/.jac/memory/memory-v2/state.json`，Windows默认`%APPDATA%/jac/memory/memory-v2/state.json`。`JAC_MEMORY_DIR`指定父目录。不要将实际记忆放到公开目录；项目内`data/memory/`、`memory-private/`、`memory-data/`、`.jac/`和所有`memory-v2/`均已忽略。模型在`.cache/memory/models/`，独立依赖在`.cache/memory/venv/`。`MEMORY.md`与`daily/*.md`只是视图，应通过GUI更正事实。
 
 索引故障时保留JSON与关键词检索，GUI可重建索引。JSON损坏时停止召回，不自动回退旧索引或旧备份；保存错误不会显示记住成功。自动提炼使用本地Qwen，前台任务优先；失败三次的候选留在待处理区，七天候选过期。实际记忆与任务授权不同，未接入云端或未来待办提醒。真人声音归属、识别准确率、听感及整日稳定性仍需分别验收。
+
+<a id="phone-usb"></a>
+
+## MIX 2S 有线输入与 Mac 耳机输出
+
+在 Apple Silicon Mac 完成 Gateway 安装后，执行可选的桥接安装阶段。版本、官方 macOS arm64 归档及组件 SHA256 见[手机桥接清单](../phone.lock.json)。安装器验证 scrcpy 客户端、手机端服务和配套 ADB，并检查程序版本。程序位于忽略的 `.cache/phone/`。
+
+```bash
+python3.11 new_computer_download/setup_new_computer.py --only phone
+```
+
+下载使用系统 HTTPS 代理设置。GitHub 直连受阻时，也可将 `JAC_SCRCPY_ARCHIVE` 指向从官方发布页取得的同一归档，再运行同一安装命令。两种路径使用相同的哈希自检。
+
+1. 已实测 MIX 2S 的 LineageOS 22.2 / Android 15。开启“开发者选项 → USB 调试”，用数据线连接一台已解锁手机，允许这台 Mac 调试。
+2. 将耳机连接 Mac，在“控制中心 → 声音”确认输出。GUI 选择“调节参数 → 输入来源 → USB 手机后摄与麦克风”。展开设备设置，刷新并选定耳机。
+3. 开启“本地转写与视觉问答”，启动后端，等待就绪后启动语音。确认后摄预览和手机近讲电平。对着物体 A 问“这是什么？”，说完后转向 B，核对耳机里的答案。
+4. 已运行本地 Gateway 时，也可用以下命令启动同一手机模式。命令使用 Mac 默认输出，可加 `--output-device` 指定音频设备编号。按 Ctrl+C 结束。
+
+```bash
+.cache/m0/venv/bin/python main.py --phone-usb --consent-devices --transcription
+```
+
+转写开启时，视觉问句按语音起点取帧，随身入口只处理对话与感知。关闭转写后，模型直接接收每秒配对的音画。连接中断会结束本次采集，按配置的重试次数重新建会话。若重试用尽，重新插线、解锁并确认授权，再启动语音。

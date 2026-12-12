@@ -161,37 +161,48 @@ class LiveDevices:
                 if not success:
                     self.error = "摄像头读取失败"
                     return
-                if frame.shape[:2] != (480, 640):
-                    frame = cv2.resize(frame, (640, 480))
-                success, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
-                if not success:
-                    self.error = "JPEG 编码失败"
+                if self.publish_frame(frame) is None:
                     return
-                if self.video.full():
-                    self.video.get_nowait()
-                self.video.put_nowait(encoded.tobytes())
-                if self.frames.full():
-                    self.frames.get_nowait()
-                self.frames.put_nowait(frame)
-                self.captured_frames += 1
-                self.camera_ready.set()
                 self.stop_event.wait(max(0, 1 / self.fps - (time.monotonic() - started)))
         finally:
             camera.release()
             self.camera_ready.set()
 
+    def publish_frame(self, frame):
+        """发布最新预览和上行 JPEG，返回同一份编码供手机按时间检索。"""
+        if frame.shape[:2] != (480, 640):
+            frame = cv2.resize(frame, (640, 480))
+        success, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if not success:
+            self.error = "JPEG 编码失败"
+            return None
+        if self.video.full():
+            self.video.get_nowait()
+        jpeg = encoded.tobytes()
+        self.video.put_nowait(jpeg)
+        if self.frames.full():
+            self.frames.get_nowait()
+        self.frames.put_nowait(frame)
+        self.captured_frames += 1
+        self.camera_ready.set()
+        return jpeg
+
+    def open_speaker(self):
+        """独立创建 Mac 播放流，供桌面与手机输入共享输出及打断逻辑。"""
+        self.speaker = sd.OutputStream(device=self.output_device, samplerate=24000, channels=1,
+                                       dtype="float32", blocksize=1200, callback=self.speaker_callback)
+        self.speaker.start()
+
     def start(self) -> None:
         """启动设备流与两个后台线程；失败也可由 stop 完整回收。"""
         self.mic = sd.InputStream(device=self.input_device, samplerate=48000, channels=1,
                                   dtype="float32", blocksize=4800, callback=self.microphone_callback)
-        self.speaker = sd.OutputStream(device=self.output_device, samplerate=24000, channels=1,
-                                      dtype="float32", blocksize=1200, callback=self.speaker_callback)
+        self.open_speaker()
         self.threads = [threading.Thread(target=self.audio_worker, name="m0-audio"),
                         threading.Thread(target=self.camera_worker, name="m0-camera")]
         if not self.video_enabled:
             self.threads = self.threads[:1]
             self.camera_ready.set()
-        self.speaker.start()
         self.mic.start()
         for worker in self.threads:
             worker.start()

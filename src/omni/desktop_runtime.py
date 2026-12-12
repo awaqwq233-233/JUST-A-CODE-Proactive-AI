@@ -147,7 +147,7 @@ class GatewayRuntime:
         try:
             self.omni_client = GatewayClient(
                 url=config.gateway_url, ref_audio_path=ref, callbacks=DesktopCallbacks(self),
-                consent_devices=True, input_device=config.gateway_input_device,
+                phone_usb=config.gateway_phone_usb, consent_devices=True, input_device=config.gateway_input_device,
                 output_device=config.gateway_output_device, camera=config.gateway_camera, video_fps=config.omni_fps,
                 video_enabled=config.omni_video_enabled, mic_gain=config.omni_mic_gain,
                 session_seconds=config.gateway_session_seconds, retry_limit=config.gateway_retry_limit,

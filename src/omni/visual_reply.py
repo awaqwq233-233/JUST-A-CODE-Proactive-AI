@@ -27,6 +27,7 @@ class VisualReply:
         self.last_caption = ''
         self.owns = False
         self.can_request = True
+        self.request_jpeg = None
         self.retry_empty = self.retried = False
 
     async def next_input(self, jpeg, gate, busy, remaining):
@@ -40,6 +41,7 @@ class VisualReply:
             if sequence != self.pipeline.response_sequence:
                 return None
             guard = self.pipeline.response_guard
+            turn_jpeg = getattr(self.pipeline, 'turn_jpeg', None)
         now = self.clock()
         if self.sequence != sequence:
             self.sequence, self.guard, self.at = sequence, guard, now
@@ -47,6 +49,10 @@ class VisualReply:
             self.last_caption = ''
             self.retry_empty = self.retried = False
             self.last_request = self.last_check = now - 5
+        if self.retry_empty and self.request_jpeg is not None:
+            jpeg = self.request_jpeg
+        elif turn_jpeg is not None and (not watch or not self.requests):
+            jpeg = turn_jpeg
         if self.pending and now - self.last_request > 12:
             self.pending, self.owns = None, False
         if not jpeg or busy or remaining < 15 or now - self.at >= 60 or self.requests >= 10:
@@ -71,6 +77,7 @@ class VisualReply:
         self.retried, self.retry_empty = self.retry_empty, False
         self.pending = f'visual:{sequence}:{self.requests}'
         self.owns, self.last_request = True, now
+        self.request_jpeg = jpeg
         return {'id': self.pending, 'kind': kind}
 
     def suppress_ordinary(self):

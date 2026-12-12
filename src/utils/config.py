@@ -17,6 +17,7 @@ class Config:
     gateway_input_device: int | None = None
     gateway_output_device: int | None = None
     gateway_camera: int = 0
+    gateway_phone_usb: bool = False
     omni_ref_audio: str = "voices/silverwalf_voice.wav"
     omni_fps: int = 5
     omni_video_enabled: bool = True
