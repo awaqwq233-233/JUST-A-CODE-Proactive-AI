@@ -1,4 +1,4 @@
-"""Gateway 运行配置；旧 MiniCPM、判断轮询与 Voicebox 设置已退役。"""
+"""工作台会话选项。百炼密钥独立保存在本机，云端授权仅限当前启动。"""
 import os
 from dataclasses import dataclass
 
@@ -10,6 +10,7 @@ class Config:
     # 保留字段便于兼容既有 Gateway 调用；旧后端值不再可启动。
     omni_enabled: bool = True
     omni_backend: str = "gateway"
+    bailian_consent: bool = False
     gateway_url: str = "ws://127.0.0.1:8006"
     gateway_session_seconds: int = 240
     gateway_retry_limit: int = 3

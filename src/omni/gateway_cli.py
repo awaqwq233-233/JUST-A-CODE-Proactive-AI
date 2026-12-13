@@ -1,4 +1,4 @@
-"""M1 Gateway 入口：终端设备使用须显式许可；GUI 默认许可，点击启动语音才开启设备。"""
+"""本地 Gateway 与百炼语音入口。终端须显式许可设备，使用百炼须额外同意云传输。"""
 
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ import threading
 import numpy as np
 
 from .gateway_client import GatewayClient, GatewayCallbacks, ROOT
+from .bailian_client import BailianClient
+from .bailian_config import BailianConfig
 from .dialogue import voice_event
 from .media import request_camera_permission
 from . import realtime_protocol as protocol
@@ -21,9 +23,13 @@ from . import realtime_protocol as protocol
 class ConsoleCallbacks(GatewayCallbacks):
     """显示连接状态和实时回复；统计报告不包含对话原文。"""
 
+    def __init__(self, name="Gateway"):
+        """显示当前所选语音服务，不记录密钥或地址。"""
+        self.name = name
+
     def on_state(self, state, info=None):
         """显示设备暂停的重连阶段，防止用户误以为仍在采集。"""
-        print(f"\n[Gateway] {state}" + ("（采集暂停）" if state == "reconnecting" else ""), flush=True)
+        print(f"\n[{self.name}] {state}" + ("（采集暂停）" if state == "reconnecting" else ""), flush=True)
 
     def on_text_delta(self, text):
         """把模型回复显示在终端，不写入统计报告。"""
@@ -100,16 +106,19 @@ class ReplayDevices:
 
 def main(argv=None) -> int:
     """解析独立 Gateway 参数，保存无原始媒体的 M1 运行报告。"""
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--backend", choices=("gateway", "bailian"), default="gateway",
+                        help="语音服务，默认本地 Gateway，百炼配置在 secrets/bailian.json")
     parser.add_argument("--consent-devices", action="store_true", help="同意使用设备且已戴耳机")
-    parser.add_argument("--gui", action="store_true", help="打开 Gateway GUI，设备默认许可，点击启动语音才开启")
+    parser.add_argument("--consent-cloud", action="store_true", help="同意百炼接收持续音频和开启视频时的开口帧，可能产生费用")
+    parser.add_argument("--gui", action="store_true", help="打开工作台，点击启动语音才开启设备")
     parser.add_argument("--url", default="ws://127.0.0.1:8006")
     parser.add_argument("--input-device", type=int)
     parser.add_argument("--output-device", type=int)
     parser.add_argument("--phone-usb", action="store_true", help="使用 USB 手机后摄和麦克风，播放设备独立选择")
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--no-video", action="store_true")
-    parser.add_argument("--fps", type=int, default=5, choices=range(5, 11), help="相机采集帧率，上行仍每秒一帧")
+    parser.add_argument("--fps", type=int, default=5, choices=range(5, 11), help="相机预览帧率")
     parser.add_argument("--mic-gain", type=float, default=1.0)
     parser.add_argument("--retry-limit", type=int, default=3)
     parser.add_argument("--session-seconds", type=int, default=240)
@@ -117,7 +126,7 @@ def main(argv=None) -> int:
     parser.add_argument("--input-file", type=Path, help="文件验证，不打开真实设备，不播放")
     parser.add_argument("--image-file", type=Path)
     parser.add_argument("--voice", type=Path, default=ROOT / "voices/silverwalf_voice.wav")
-    parser.add_argument("--report", type=Path, default=ROOT / "output/m1/gateway.json")
+    parser.add_argument("--report", type=Path, help="本地运行统计文件，默认按语音服务区分")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--transcription", dest="transcription", action="store_true", help="开启本地转写、系统/联网查询与受限电脑任务，文件验证需显式开启")
     group.add_argument("--no-transcription", dest="transcription", action="store_false", help="仅听看说，关闭转写/任务")
@@ -129,6 +138,12 @@ def main(argv=None) -> int:
     parser.add_argument('--no-memory', action='store_true', help='关闭本次CLI长期记忆；文件回放默认不写记忆')
     parser.add_argument('--memory-dir', type=Path, help='显式隔离记忆目录；文件回放仅指定此项才接入记忆')
     args = parser.parse_args(argv)
+    cloud = args.backend == "bailian"
+    if cloud and (args.input_file or args.image_file or args.memory_dir or args.transcription is not None):
+        parser.error("百炼使用实时设备与云端转写，不支持文件回放、本地转写开关或记忆目录")
+    if args.consent_cloud and not cloud:
+        parser.error("--consent-cloud 仅用于 --backend bailian")
+    args.report = args.report or ROOT / f"output/m1/{args.backend}.json"
     if sys.version_info[:2] != (3, 11):
         parser.error("方案 B Gateway 入口必须使用 Python 3.11")
     if not 5 <= args.session_seconds <= 240 or not 0 <= args.retry_limit <= 10:
@@ -143,7 +158,7 @@ def main(argv=None) -> int:
         from gui import run_gui
         from src.utils.config import Config
         config = Config.load()
-        config.omni_backend = "gateway"
+        config.omni_backend = args.backend
         config.omni_enabled = True
         config.omni_fps = args.fps
         config.omni_mic_gain = args.mic_gain
@@ -169,6 +184,14 @@ def main(argv=None) -> int:
         parser.error("真实设备运行须明确 --consent-devices 并戴好耳机")
     if args.image_file and args.input_file is None:
         parser.error("--image-file 仅用于文件验证")
+    if cloud:
+        if not args.consent_cloud:
+            parser.error("百炼会发送实时音画并可能计费，须明确 --consent-cloud")
+        try:
+            settings = BailianConfig.load()
+            settings.validate()
+        except ValueError as error:
+            parser.error(str(error))
     kwargs = {}
     if args.input_file:
         samples = np.concatenate((np.zeros(4 * 16000, dtype="<f4"), protocol.load_audio(args.input_file)))
@@ -186,17 +209,21 @@ def main(argv=None) -> int:
         video_enabled = not args.no_video
         if video_enabled and not args.phone_usb:
             request_camera_permission(args.camera)
-    client = GatewayClient(url=args.url, ref_audio_path=args.voice, callbacks=ConsoleCallbacks(),
-                           phone_usb=args.phone_usb, consent_devices=True, input_device=args.input_device,
-                           output_device=args.output_device, camera=args.camera,
-                           video_enabled=video_enabled, session_seconds=args.session_seconds,
-                           video_fps=args.fps, mic_gain=args.mic_gain, retry_limit=args.retry_limit,
-                           transcription_enabled=args.transcription if args.transcription is not None else (
-                               args.input_file is None and os.environ.get("JAC_TRANSCRIPTION_ENABLED", "1").lower() not in {"0", "false", "no", "off"}),
-                           whisper_model_dir=args.whisper_model_dir, brain_url=args.brain_url, **kwargs)
+    name = "百炼" if cloud else "Gateway"
+    kwargs.update(callbacks=ConsoleCallbacks(name), phone_usb=args.phone_usb, consent_devices=True,
+                  input_device=args.input_device, output_device=args.output_device, camera=args.camera,
+                  video_enabled=video_enabled, session_seconds=args.session_seconds, video_fps=args.fps,
+                  mic_gain=args.mic_gain, retry_limit=args.retry_limit)
+    if cloud:
+        client = BailianClient(settings=settings, consent_cloud=True, **kwargs)
+    else:
+        client = GatewayClient(url=args.url, ref_audio_path=args.voice,
+                               transcription_enabled=args.transcription if args.transcription is not None else (
+                                   args.input_file is None and os.environ.get("JAC_TRANSCRIPTION_ENABLED", "1").lower() not in {"0", "false", "no", "off"}),
+                               whisper_model_dir=args.whisper_model_dir, brain_url=args.brain_url, **kwargs)
     outcome, error_type = "completed", None
     owned_memory = []
-    if not args.phone_usb and not args.no_memory and (args.input_file is None or args.memory_dir is not None):
+    if not cloud and not args.phone_usb and not args.no_memory and (args.input_file is None or args.memory_dir is not None):
         def memory_provider():
             """CLI拥有独立记忆服务，测试回放必须显式给出隔离目录。"""
             if not owned_memory:
@@ -212,17 +239,18 @@ def main(argv=None) -> int:
         outcome = "user_stopped"
     except Exception as error:
         outcome, error_type = "failed", type(error).__name__
-        print(f"\n[Gateway] 运行失败：{error_type} {error}", flush=True)
+        print(f"\n[{name}] 运行失败：{error_type} {error}", flush=True)
     finally:
         for memory in owned_memory:
             memory.close()
-    report = {"outcome": outcome, "error_type": error_type, "stats": client.stats(),
+    report = {"backend": args.backend, "outcome": outcome, "error_type": error_type, "stats": client.stats(),
               "input_source": "phone_usb" if args.phone_usb else "file" if args.input_file else "desktop",
-              "live_devices": args.input_file is None, "media_recorded": False,
-              "m0_acceptance": "user_approved_30min_waived"}
+              "live_devices": args.input_file is None, "media_recorded": False}
+    if not cloud:
+        report["m0_acceptance"] = "user_approved_30min_waived"
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    print(f"\n[Gateway] 统计报告：{args.report}")
+    print(f"\n[{name}] 统计报告：{args.report}")
     return 1 if outcome == "failed" else 0
 
 

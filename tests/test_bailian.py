@@ -1,0 +1,354 @@
+"""百炼适配器的离线协议、授权和双路隔离检查。无外部请求或真实设备。"""
+
+import asyncio
+import base64
+import json
+import sys
+
+import numpy as np
+import pytest
+from websockets.asyncio.client import connect
+from websockets.asyncio.server import serve
+
+from src.omni import bailian_client as cloud, bailian_config, bailian_protocol as protocol
+from src.omni import desktop_runtime, gateway_cli
+from src.omni.bailian_config import BailianConfig, MODEL
+from src.omni.media import LiveDevices
+from src.omni.phone_media import PhoneDevices
+from src.omni.voice_client import GatewayCallbacks
+from src.utils.config import Config
+
+CONFIG = BailianConfig("llm-unit.cn-beijing.maas.aliyuncs.com", "offline-credential")
+
+
+@pytest.fixture
+def private_path(monkeypatch, tmp_path):
+    """隔离本机密钥路径，不接触开发者的真实配置。"""
+    path = tmp_path / "secrets" / "bailian.json"
+    monkeypatch.setattr(bailian_config, "CONFIG_PATH", path)
+    return path
+
+
+def test_secret_location_and_wss(private_path, monkeypatch):
+    """私有文件可更新，连接凭据只在鉴权头中出现，不写入 URL 或日志。"""
+    assert BailianConfig.load() == BailianConfig()
+    CONFIG.save()
+    assert BailianConfig.load() == CONFIG
+    assert CONFIG.api_key not in repr(CONFIG)
+    if sys.platform != "win32":
+        assert private_path.stat().st_mode & 0o077 == 0
+    second = BailianConfig("llm-unit.ap-southeast-1.maas.aliyuncs.com", "replacement")
+    second.save()
+    assert BailianConfig.load() == second
+    monkeypatch.setattr(cloud, "connect", lambda url, **options: (url, options))
+    url, options = cloud.open_socket(CONFIG)
+    assert url == f"wss://{CONFIG.api_host}/api-ws/v1/realtime?model={MODEL}"
+    assert options["host"] == CONFIG.api_host and options["proxy"] is None
+    assert options["additional_headers"] == {"Authorization": "Bearer " + CONFIG.api_key}
+    assert not options["logger"].isEnabledFor(10)
+    private_path.write_text("{" + CONFIG.api_key, encoding="utf-8")
+    with pytest.raises(ValueError, match="JSON") as error:
+        BailianConfig.load()
+    assert CONFIG.api_key not in str(error.value)
+
+
+@pytest.mark.parametrize("host", [
+    "", "dashscope.aliyuncs.com", "trial.cn-beijing.maas.aliyuncs.com",
+    "https://" + CONFIG.api_host, CONFIG.api_host + ".invalid",
+    "user@" + CONFIG.api_host, CONFIG.api_host + "/path", "x.cn-hongkong.maas.aliyuncs.com",
+])
+def test_reject_non_workspace_destinations(host):
+    """只允许指定地域的百炼专属域名，拒绝 URL、公共域名和越界目标。"""
+    with pytest.raises(ValueError, match="API Host"):
+        BailianConfig(host, CONFIG.api_key).validate()
+
+
+@pytest.mark.parametrize("key", ["", "one\r\ntwo", "Bearer token", "中文"])
+def test_reject_invalid_credentials(key):
+    """错误凭据在联网前失败，提示不拼接输入内容。"""
+    with pytest.raises(ValueError, match="API Key"):
+        BailianConfig(CONFIG.api_host, key).validate()
+
+
+def test_audio_clock_and_gateway_packet():
+    """两种输入保留本地一秒节拍，云端 100ms 跨块拼接和时钟连续。"""
+    samples = np.linspace(-1, 1, 16000, dtype="<f4")
+    for cls in (LiveDevices, PhoneDevices):
+        live = cls(input_device=None, output_device=None, camera=0, streaming=True)
+        live._publish_audio(samples[:1000], 10.0625)
+        assert live.audio.empty()
+        live._publish_audio(samples[1000:], 11.)
+        blocks, stamps = zip(*(live.audio.get_nowait() for _ in range(10)))
+        np.testing.assert_array_equal(np.concatenate(blocks), samples)
+        np.testing.assert_allclose(stamps, np.arange(101, 111) / 10)
+        local = cls(input_device=None, output_device=None, camera=0)
+        local.history.extend([(10.4, b"first"), (10.8, b"second")])
+        local._publish_audio(samples, 11.)
+        packet = local.audio.get_nowait()
+        if cls is PhoneDevices:
+            packet, jpeg = packet
+            assert jpeg == b"first"
+        np.testing.assert_array_equal(packet, samples)
+    chunk = np.resize(np.array([-1, 0, .25, 1], dtype="<f4"), 1600)
+    encoded = protocol.encode_audio(chunk)
+    raw = base64.b64decode(encoded)
+    assert len(raw) == 3200
+    np.testing.assert_array_equal(np.frombuffer(raw, "<i2")[:4], [-32768, 0, 8192, 32767])
+    np.testing.assert_allclose(protocol.decode_audio(encoded), chunk, atol=1 / 32768)
+    for malformed in ("", "AA==", "invalid!", None):
+        with pytest.raises(protocol.BailianError):
+            protocol.decode_audio(malformed)
+    assert protocol.encode_image(b"\xff\xd8" + bytes(192 * 1024) + b"\xff\xd9") is None
+
+
+class SyntheticDevices(LiveDevices):
+    """保留真实分块和播放回调，硬件输入换成合成波形与两帧模拟画面。"""
+
+    def start(self):
+        """快速生成一个会话的波形，开口 50ms 对应第一帧，最新帧为第二帧。"""
+        self.now = 0.
+        self._clock = lambda: self.now
+        self.first = self.publish_frame(np.full((480, 640, 3), 20, np.uint8), stamp=10.)
+        self.publish_frame(np.full((480, 640, 3), 180, np.uint8), stamp=10.1)
+        self._publish_audio(np.full(80000, .25, dtype="<f4"), 15.)
+
+    def enqueue_task_output(self, samples, cancellation):
+        """模拟第一轮预缓冲，第二轮时调用真实输出回调核对打断效果。"""
+        super().enqueue_task_output(samples, cancellation)
+        if samples[0] > 0:
+            self.now += .3
+            self.rendered = np.zeros((4, 1), "<f4")
+            self.speaker_callback(self.rendered, 4, None, False)
+
+
+def test_duplex_on_loopback_uses_onset_and_cancels_stale_audio(monkeypatch):
+    """用回环 WS 传输两个连续话轮，核对图片时刻、打断、用量、字幕和退出。"""
+    captured, inits, packets, transcripts, states = [], [], [], [], []
+    callbacks = GatewayCallbacks()
+    callbacks.on_state = lambda state, info=None: states.append(state)
+    callbacks.on_user_transcript = transcripts.append
+
+    def factory(**options):
+        """记录设备构造时机，确保服务配置确认先于采集。"""
+        assert inits and options["streaming"]
+        captured.append(SyntheticDevices(**options))
+        return captured[-1]
+
+    async def handler(ws):
+        """模拟百炼服务事件顺序，插话后故意发送带旧 ID 的语音和字幕。"""
+        async def send(kind, **details):
+            """写入一条模拟百炼服务端 JSON 事件。"""
+            await ws.send(json.dumps({"type": kind, **details}))
+
+        await send("session.created", session={"id": "one", "model": MODEL})
+        init = json.loads(await ws.recv())
+        inits.append(init)
+        await send("session.updated", session=init["session"])
+        first = json.loads(await ws.recv())
+        packets.append(first)
+        await send("input_audio_buffer.speech_started", item_id="a", audio_start_ms=50)
+        await send("input_audio_buffer.speech_stopped", item_id="a")
+        await send("conversation.item.input_audio_transcription.completed", transcript="这是什么")
+        await send("response.created", response={"id": "old"})
+        negative = base64.b64encode(np.full(4, -1000, "<i2").tobytes()).decode()
+        await send("response.audio.delta", response_id="old", delta=negative)
+        await send("input_audio_buffer.speech_started", item_id="b", audio_start_ms=80)
+        await send("input_audio_buffer.speech_stopped", item_id="b")
+        await send("response.created", response={"id": "new"})
+        await send("response.audio.delta", response_id="old", delta=negative)
+        await send("response.audio_transcript.delta", response_id="old", delta="过期")
+        await send("conversation.item.input_audio_transcription.completed", item_id="a", transcript="过期")
+        await send("response.done", response={"id": "old", "status": "cancelled"})
+        await send("response.audio_transcript.delta", response_id="new", delta="杯子")
+        await send("response.text.delta", response_id="new", delta="杯子")
+        await send("response.audio_transcript.done", response_id="new", transcript="杯子")
+        positive = base64.b64encode(np.full(4, 8192, "<i2").tobytes()).decode()
+        await send("response.audio.delta", response_id="new", delta=positive)
+        await send("response.done", response={"id": "new", "status": "completed",
+                   "usage": {"input_tokens": 10, "output_tokens": 4, "total_tokens": 14, "private": "skip"}})
+        async for message in ws:
+            packets.append(json.loads(message))
+
+    client = cloud.BailianClient(settings=CONFIG, consent_devices=True, consent_cloud=True, phone_usb=True,
+                                 callbacks=callbacks, device_factory=factory, session_seconds=5, retry_limit=0)
+
+    async def scenario():
+        """隔离目标为随机本机端口，服务和客户端退出后直接释放。"""
+        async with serve(handler, "127.0.0.1", 0) as server:
+            url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+            monkeypatch.setattr(cloud, "open_socket", lambda settings: connect(url, proxy=None))
+            await client.run(max_sessions=1)
+
+    asyncio.run(scenario())
+    assert states == ["connecting", "ready", "closed"]
+    assert inits[0]["type"] == "session.update"
+    assert inits[0]["session"]["audio"]["output"]["voice"] == "Tina"
+    assert not {"tools", "ref_audio_base64", "system_prompt"} & inits[0]["session"].keys()
+    assert packets[0]["type"] == "input_audio_buffer.append"
+    assert len(base64.b64decode(packets[0]["audio"])) == 3200
+    assert [base64.b64decode(p["image"]) for p in packets if "image" in p] == [captured[0].first] * 2
+    assert len(packets) == 52
+    assert transcripts == ["这是什么"] and client.get_reply_text() == "杯子"
+    assert captured[0].stop_event.is_set()
+    np.testing.assert_allclose(captured[0].rendered[:, 0], [.25] * 4)
+    stats = client.stats()
+    assert stats["total_tokens"] == 14 and stats["played_audio_samples"] == 4 and stats["cloud_audio_samples"] == 8
+    assert stats["cleanup_failures"] == 0 and stats["images_sent"] == 2
+    assert all(value not in str(stats) for value in ("private", "这是什么", "杯子", CONFIG.api_key))
+
+
+@pytest.mark.parametrize("consent_devices,consent_cloud", [(False, False), (True, False), (False, True)])
+def test_cloud_requires_both_consents(monkeypatch, consent_devices, consent_cloud):
+    """两项授权均须显式提供，否则不进行握手、不访问设备。"""
+    monkeypatch.setattr(cloud, "open_socket", lambda *_: pytest.fail("没有许可却创建了连接"))
+    client = cloud.BailianClient(settings=CONFIG, consent_devices=consent_devices, consent_cloud=consent_cloud)
+    with pytest.raises(ValueError, match="云端传输"):
+        asyncio.run(client.run(max_sessions=1))
+
+
+class ScriptedSocket:
+    """内存服务回执，用于验证失败清理、重连和纯语音。"""
+
+    def __init__(self, *events):
+        """首条事件模拟服务端开放会话，后续按传入顺序投递。"""
+        self.events = iter([{"type": "session.created", "session": {"id": "s", "model": MODEL}}, *events])
+        self.sent = []
+        self.closed = False
+
+    async def __aenter__(self):
+        """进入模拟连接。"""
+        return self
+
+    async def __aexit__(self, *args):
+        """记录退出，异常照常传播。"""
+        self.closed = True
+
+    async def recv(self):
+        """回执耗尽后模拟无消息等待，允许接收任务被取消。"""
+        event = next(self.events, None)
+        if isinstance(event, Exception):
+            raise event
+        if event is None:
+            await asyncio.Future()
+        return json.dumps(event)
+
+    async def send(self, message):
+        """仅暂存合成的事件，不读写开发者数据。"""
+        self.sent.append(json.loads(message))
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "error", "error": {"code": "InvalidApiKey", "message": CONFIG.api_key}},
+    {"type": "session.updated", "session": {**protocol.session_options(), "model": "other"}},
+    {"type": "session.updated", "session": {**protocol.session_options(), "audio": {
+        "output": {"format": {"type": "wav"}}}}},
+    {"type": "session.updated", "session": {**protocol.session_options(), "turn_detection": None}},
+])
+def test_rejected_handshake_never_opens_devices(event, monkeypatch):
+    """凭据错误或协议不符应明确终止，不重试、不打印原始服务报文。"""
+    socket = ScriptedSocket(event)
+    calls = []
+    monkeypatch.setattr(cloud, "open_socket", lambda *_: calls.append(1) or socket)
+    client = cloud.BailianClient(settings=CONFIG, consent_devices=True, consent_cloud=True,
+                                 device_factory=lambda **kw: pytest.fail("协议未确认即开启设备"))
+    with pytest.raises(protocol.BailianError) as error:
+        asyncio.run(client.run(max_sessions=1))
+    assert CONFIG.api_key not in str(error.value) and socket.closed and len(calls) == 1
+
+
+def test_reconnect_no_video_and_no_replay(monkeypatch):
+    """断开后先释放设备再建会话，纯语音不发图片或跨轮注入历史对话。"""
+    ready = {"type": "session.updated", "session": protocol.session_options()}
+    first = ScriptedSocket(ready, ConnectionError("中断"))
+    second = ScriptedSocket(ready, {"type": "input_audio_buffer.speech_started", "audio_start_ms": 0},
+                            {"type": "input_audio_buffer.speech_stopped"},
+                            {"type": "response.created", "response": {"id": "good"}},
+                            {"type": "response.done", "response": {"id": "good", "status": "completed"}})
+    devices = []
+
+    def open_session(settings):
+        """第二次握手时旧连接和设备必须已回收。"""
+        if not devices:
+            return first
+        assert len(devices) == 1 and devices[0].stop_event.is_set() and first.closed
+        return second
+
+    def factory(**kwargs):
+        """每一代独立构造合成采集队列。"""
+        devices.append(SyntheticDevices(**kwargs))
+        return devices[-1]
+
+    monkeypatch.setattr(cloud, "open_socket", open_session)
+    client = cloud.BailianClient(settings=CONFIG, consent_cloud=True, consent_devices=True, retry_limit=1,
+                                 device_factory=factory, session_seconds=5, video_enabled=False)
+    asyncio.run(client.run(max_sessions=1))
+    assert first.sent[0]["session"] == second.sent[0]["session"]
+    assert len(second.sent) == 51 and all("image" not in message for message in second.sent)
+    assert second.closed and client.stats()["sessions_started"] == 2
+    assert all(d.stop_event.is_set() for d in devices)
+
+
+@pytest.mark.parametrize("args", [
+    ["--backend", "bailian", "--consent-devices"],
+    ["--backend", "bailian", "--consent-cloud"],
+    ["--backend", "bailian", "--consent-cloud", "--consent-devices"],
+    ["--backend", "bailian", "--consent-cloud", "--input-file", "never-read.wav"],
+    ["--consent-cloud", "--consent-devices"],
+])
+def test_cli_rejects_unsafe_options_before_camera(private_path, monkeypatch, args):
+    """终端未授权、缺少配置、冲突参数均不能触发摄像头探测或网络。"""
+    monkeypatch.setattr(gateway_cli, "request_camera_permission", lambda *_: pytest.fail("意外访问摄像头"))
+    monkeypatch.setattr(cloud, "open_socket", lambda *_: pytest.fail("意外访问百炼"))
+    with pytest.raises(SystemExit) as result:
+        gateway_cli.main(args)
+    assert result.value.code == 2
+
+
+def test_cli_and_desktop_choose_only_cloud(private_path, monkeypatch, tmp_path):
+    """终端和桌面共用百炼配置与设备参数，云端无引用音、记忆和任务回调。"""
+    CONFIG.save()
+    options = []
+
+    class Stub:
+        """替换实际云连接，仅记录入口传参。"""
+        def __init__(self, **kwargs):
+            """保留选中的设备选项。"""
+            options.append(kwargs)
+
+        def start(self, timeout):
+            """模拟桌面启动确认。"""
+            return True
+
+        def stop(self):
+            """模拟完整停止。"""
+
+        async def run(self, max_sessions):
+            """模拟终端启动并结束。"""
+
+        def stats(self):
+            """仅回传数值使用量。"""
+            return {"total_tokens": 2}
+
+    for module in (gateway_cli, desktop_runtime):
+        monkeypatch.setattr(module, "BailianClient", Stub)
+        monkeypatch.setattr(module, "GatewayClient", lambda **kw: pytest.fail("同时启动了本地服务"))
+    report = tmp_path / "usage.json"
+    assert gateway_cli.main(["--backend", "bailian", "--consent-cloud", "--consent-devices",
+        "--phone-usb", "--output-device", "7", "--report", str(report)]) == 0
+    data = report.read_text(encoding="utf-8")
+    assert CONFIG.api_key not in data and CONFIG.api_host not in data
+    assert json.loads(data)["backend"] == "bailian" and "m0_acceptance" not in data
+    runtime = desktop_runtime.DesktopRuntime()
+    cfg = Config(omni_backend="bailian", gateway_phone_usb=True, gateway_consent_devices=True,
+                 gateway_output_device=7, omni_ref_audio="missing.wav")
+    with pytest.raises(ValueError, match="同意"):
+        runtime.start(cfg)
+    cfg.bailian_consent = True
+    runtime.start(cfg)
+    runtime._memory_changed(1, True)
+    runtime.stop()
+    assert len(options) == 2
+    for selected in options:
+        assert selected["settings"] == CONFIG and selected["consent_cloud"]
+        assert selected["phone_usb"] and selected["output_device"] == 7
+        assert not {"memory_provider", "ref_audio_path", "context_provider", "task_submitter", "brain_url"} & selected.keys()

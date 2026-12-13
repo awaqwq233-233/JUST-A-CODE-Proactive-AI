@@ -1,4 +1,4 @@
-"""Gateway 语音工作台；浅色分区布局，异步管理客户端与固定后端。"""
+"""语音工作台，异步管理本地 Gateway 或百炼实时语音。"""
 import logging
 import queue
 import sys
@@ -12,11 +12,13 @@ from PySide6.QtGui import (QColor, QFont, QImage, QPixmap, QTextCharFormat, QTex
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout,
     QVBoxLayout, QLabel, QPlainTextEdit, QPushButton, QFrame, QComboBox,
     QSizePolicy, QCheckBox, QProgressBar, QDoubleSpinBox, QSpinBox,
-    QScrollArea, QStackedWidget, QLineEdit, QFileDialog, QSplitter, QDialog, QDialogButtonBox)
+    QScrollArea, QStackedWidget, QLineEdit, QFileDialog, QSplitter, QDialog, QDialogButtonBox, QMessageBox)
 
 from src.utils.config import Config
 from src.omni.desktop_runtime import DesktopRuntime
 from src.omni.backend_control import BackendController, load_profile, save_profile
+from src.omni.bailian_config import BailianConfig, MODEL
+from src.omni.bailian_protocol import VOICE
 from src.utils.context import SharedContext
 
 from src.omni.dialogue import voice_event
@@ -215,7 +217,7 @@ class MainWindow(QMainWindow):
         self._stop_backend_after_client = False
         self.backend_profile = load_profile()
         self._controls = []
-        self.setWindowTitle("J.A.C. · 本地语音工作台")
+        self.setWindowTitle("J.A.C. · 语音工作台")
         self.resize(1280, 810)
         self.setMinimumSize(1100, 700)
         self.setStyleSheet(TECH_QSS)
@@ -262,6 +264,17 @@ class MainWindow(QMainWindow):
         self.state_pill = self._label("● 已停止", "statePill")
         header.addWidget(self.state_pill, 0, Qt.AlignVCenter)
         header.addStretch()
+        self.backend_combo = QComboBox()
+        self.backend_combo.setAccessibleName("语音服务")
+        self.backend_combo.addItem("本地 · MiniCPM", "gateway")
+        self.backend_combo.addItem("云端 · 百炼实时语音", "bailian")
+        self.backend_combo.setCurrentIndex(int(self.config.omni_backend == "bailian"))
+        header.addWidget(self.backend_combo)
+        self.bailian_btn = QPushButton("百炼配置")
+        set_icon(self.bailian_btn, "settings")
+        self.bailian_btn.clicked.connect(self._edit_bailian)
+        header.addWidget(self.bailian_btn)
+        self._controls.extend([self.backend_combo, self.bailian_btn])
         self.backend_btn = QPushButton("启动后端")
         self.backend_btn.setObjectName("backend")
         set_icon(self.backend_btn, "backend")
@@ -301,6 +314,7 @@ class MainWindow(QMainWindow):
         self.diagnostics_btn.toggled.connect(self.log_drawer.expand)
         self.settings_btn.toggled.connect(self._toggle_panel)
         self.source_combo.currentIndexChanged.connect(self._sync_source_controls)
+        self.backend_combo.currentIndexChanged.connect(self._sync_source_controls)
         self._sync_source_controls()
 
     def _build_rail(self):
@@ -488,7 +502,8 @@ class MainWindow(QMainWindow):
         privacy = QLabel()
         privacy.setPixmap(glyph("lock", 16, "#70829e"))
         footer.addWidget(privacy)
-        footer.addWidget(self._label("原始音视频不保存", "hint"))
+        self.privacy_label = self._label("原始音视频不保存", "hint")
+        footer.addWidget(self.privacy_label)
         footer.addStretch()
         self.activity_label = self._label("", "hint")
         footer.addWidget(self.activity_label)
@@ -548,14 +563,14 @@ class MainWindow(QMainWindow):
             op.setSpacing(10)
             scroll.setWidget(content)
             pages.append(op)
-        device, speech, connection = pages
+        device, voice_page, connection = pages
         self.video_enabled_chk = QCheckBox("启用摄像头")
         self.video_enabled_chk.setChecked(self.config.omni_video_enabled)
         device.addWidget(self.video_enabled_chk)
         self._controls.append(self.video_enabled_chk)
         self.camera_spin = self._field(device, "摄像头编号", self._spin(0, 20, self.config.gateway_camera))
         self.fps_spin = self._field(device, "预览帧率", self._spin(5, 10, self.config.omni_fps, " fps"),
-                                    "640 × 480，模型每秒接收一帧。")
+                                    "640 × 480，预览与模型接收帧率独立。")
         self._field(device, "Mac 麦克风", self.input_device_combo)
         self.mic_gain_spin = QDoubleSpinBox()
         self.mic_gain_spin.setRange(.1, 8.)
@@ -564,6 +579,15 @@ class MainWindow(QMainWindow):
         self.mic_gain_spin.setValue(self.config.omni_mic_gain)
         self.mic_gain_spin.setSuffix(" ×")
         self._field(device, "麦克风增益", self.mic_gain_spin, "声音太小时逐步提高，过高会失真。")
+        self.cloud_voice_note = self._label(
+            f"百炼实时语音 · {VOICE}\n{MODEL}\n\n云端负责转写、视觉问答和语音回复。"
+            "本地参考音、长期记忆和电脑任务不参与本次语音。\n\n停止语音后可在顶部修改百炼配置。", "hint", True)
+        voice_page.addWidget(self.cloud_voice_note)
+        self.local_voice_panel = QWidget()
+        speech = QVBoxLayout(self.local_voice_panel)
+        speech.setContentsMargins(0, 0, 0, 0)
+        speech.setSpacing(10)
+        voice_page.addWidget(self.local_voice_panel)
         self.transcription_chk = QCheckBox("本地转写与电脑任务")
         self.transcription_chk.setChecked(self.config.gateway_transcription_enabled)
         self._controls.append(self.transcription_chk)
@@ -594,13 +618,90 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.option_hint)
 
     def _sync_source_controls(self):
-        """按输入源启用有效的设备选项，手机模式只运行感知转写。"""
+        """切换服务时保留另一条路径的设置，不允许会话中途切换设备或模型。"""
+        cloud = self.backend_combo.currentData() == "bailian"
+        self.backend_btn.setVisible(not cloud)
+        self.bailian_btn.setVisible(cloud)
+        self.local_voice_panel.setVisible(not cloud)
+        self.cloud_voice_note.setVisible(cloud)
+        self.clear_websites_btn.setEnabled(not cloud)
+        for widget in (self.url_edit, self.brain_url_edit, self.transcription_chk):
+            widget.setEnabled(not cloud and self.backend_combo.isEnabled())
+        owned = hasattr(self, "backend") and self.backend.owned
+        self.backend_config_btn.setEnabled(not cloud and self.backend_combo.isEnabled() and not owned)
+        self.start_btn.setToolTip("确认云端传输后连接百炼，按实际用量计费" if cloud else "开启所选输入设备和耳机播放")
         phone = self.source_combo.currentData()
         for widget in (self.input_device_combo, self.camera_spin, self.video_enabled_chk):
             widget.setEnabled(self.source_combo.isEnabled() and not phone)
         self.video_enabled_chk.setVisible(not phone)
         self.transcription_chk.setText("本地转写与视觉问答" if phone else "本地转写与电脑任务")
         self.transcription_chk.setToolTip("按开口时的手机画面回答视觉问题" if phone else "开启本地转写及受限电脑任务")
+        if hasattr(self, "backend"):
+            self._update_status()
+
+    def _edit_bailian(self):
+        """只在用户打开配置时读取本机文件，密钥输入框不回填明文。"""
+        try:
+            saved = BailianConfig.load()
+        except ValueError as error:
+            self.console.appendPlainText(str(error))
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("百炼配置")
+        dialog.setMinimumWidth(470)
+        layout = self._panel_layout(dialog, 24)
+        layout.addWidget(self._label("百炼实时语音", "sectionTitle"))
+        layout.addWidget(self._label(f"{MODEL}  ·  {VOICE}", "hint"))
+        host = QLineEdit(saved.api_host)
+        host.setPlaceholderText("业务空间 ID.cn-beijing.maas.aliyuncs.com")
+        key = QLineEdit()
+        key.setEchoMode(QLineEdit.Password)
+        key.setPlaceholderText("已配置，留空保留原密钥" if saved.api_key else "粘贴对应业务空间的 API Key")
+        for title, field in (("API Host", host), ("API Key", key)):
+            field.setAccessibleName(title)
+            layout.addWidget(self._label(title, "hint"))
+            layout.addWidget(field)
+        hint = self._label("从百炼控制台复制业务空间专属域名，不含协议和路径。"
+                           "密钥以明文保存在本机 secrets/bailian.json。保存时不联网。", "hint", True)
+        layout.addWidget(hint)
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText("保存到本机")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+        try:
+            while dialog.exec() == QDialog.Accepted:
+                try:
+                    BailianConfig(host.text().strip().lower(), key.text().strip() or saved.api_key).save()
+                except ValueError as error:
+                    hint.setText(str(error))
+                    continue
+                except OSError:
+                    hint.setText("保存失败，请检查 secrets 目录权限")
+                    continue
+                self.notice.setText("百炼配置已保存到本机，尚未连接")
+                self.notice.show()
+                self.notice_timer.start(4500)
+                break
+        finally:
+            key.clear()
+            dialog.deleteLater()
+
+    def _confirm_cloud(self, video):
+        """说明本次传输范围与费用，授权不写入磁盘，也不沿用上一次点击。"""
+        box = QMessageBox(self)
+        box.setWindowTitle("启动百炼实时语音")
+        box.setText("将麦克风音频持续发送到百炼，可能产生费用。")
+        box.setInformativeText(("每次检测到说话时还会发送一张开口时的画面。" if video else "摄像头已关闭，只发送声音。")
+                               + "请戴好耳机。停止语音后结束传输。")
+        start = box.addButton("同意并启动", QMessageBox.AcceptRole)
+        cancel = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        accepted = box.clickedButton() is start
+        box.deleteLater()
+        return accepted
 
     def _backend_log(self, text):
         """在连接日志中显示后端启动信息，并保留独立的对话区域。"""
@@ -614,8 +715,9 @@ class MainWindow(QMainWindow):
         self.backend_btn.setText(label)
         self.backend_btn.setEnabled(state not in {'stopping', 'external'})
         self.backend_btn.setToolTip(detail)
-        self.backend_config_btn.setEnabled(not self.backend.owned and not self.runtime.running)
-        if state == 'error':
+        local = self.backend_combo.currentData() == "gateway"
+        self.backend_config_btn.setEnabled(local and not self.backend.owned and self.backend_combo.isEnabled())
+        if state == 'error' and local:
             self.console.appendPlainText(detail)
             self.diagnostics_btn.setChecked(True)
             if not self.backend.owned and self.runtime.running:
@@ -1018,6 +1120,7 @@ class MainWindow(QMainWindow):
 
     def _update_status(self):
         """用单个状态胶囊表达启停、重连和听说阶段。"""
+        cloud = self.backend_combo.currentData() == "bailian"
         state = getattr(self.runtime, "state", "ready" if self.runtime.running else "stopped")
         labels = {"connecting": "连接中", "reconnecting": "重连中 · 采集暂停", "ready": "聆听中",
                   "closed": "会话已关闭", "error": "连接异常", "stopped": "已停止"}
@@ -1035,7 +1138,7 @@ class MainWindow(QMainWindow):
                 text = "大脑正在处理"
         else:
             text = "连接异常" if state == "error" else "语音已停止"
-            backend = getattr(self, 'backend', None)
+            backend = None if cloud else getattr(self, 'backend', None)
             if backend and backend.state == 'starting':
                 text = '后端启动中'
             elif backend and backend.state == 'stopping':
@@ -1050,7 +1153,7 @@ class MainWindow(QMainWindow):
             self.state_pill.style().unpolish(self.state_pill)
             self.state_pill.style().polish(self.state_pill)
         self.activity_label.setText("手机输入" if self.source_combo.currentData() else "Mac 输入")
-        hint = ("可以开始说话了" if active else "戴好耳机，点击「启动语音」"
+        hint = ("可以开始说话了" if active else "配置百炼后点击「启动语音」" if cloud else "戴好耳机，点击「启动语音」"
                 if self.backend.state in {"ready", "external"} else "先启动后端，再启动语音")
         if hint != self.console.hint:
             self.console.hint = hint
@@ -1066,13 +1169,15 @@ class MainWindow(QMainWindow):
         self.mic_level_label.setText(f"{percent}%")
         if client and hasattr(client, "stats"):
             stats = client.stats()
-            seconds = stats.get('chunks_sent', 0)
+            seconds = stats.get("audio_blocks_sent", 0) // 10 if cloud else stats.get("chunks_sent", 0)
             self.session_hint.setText(f"{seconds // 60:02d}:{seconds % 60:02d}")
         elif not self.runtime.running:
             self.session_hint.setText("")
         if state in {"closed", "reconnecting", "error"}:
             self.video_label.clear()
         video = self.source_combo.currentData() or self.video_enabled_chk.isChecked()
+        cloud_label = "百炼 · 语音和开口帧" if video else "百炼 · 仅发送语音"
+        self.privacy_label.setText(cloud_label if cloud else "原始音视频不保存")
         self.camera_hint.setText("640 × 480" if video else "仅语音")
         if self.video_label.pixmap().isNull():
             self.video_label.setText("启动语音后显示画面" if video else "摄像头已关闭")
@@ -1089,18 +1194,25 @@ class MainWindow(QMainWindow):
         if self.runtime.running:
             self._safe_stop_runtime()
             return
-        if self.backend.state not in {'ready', 'external'}:
+        config = self._collect_config()
+        cloud = config.omni_backend == "bailian"
+        if not cloud and self.backend.state not in {'ready', 'external'}:
             self.console.appendPlainText('请先启动后端，并等待就绪后再启动语音。')
             return
-        config = self._collect_config()
         try:
-            from src.omni.realtime_protocol import gateway_url
-            gateway_url(config.gateway_url, "video")
-            from pathlib import Path
-            from src.omni.gateway_client import ROOT
-            voice = Path(config.omni_ref_audio)
-            if not (voice if voice.is_absolute() else ROOT/voice).is_file():
-                raise ValueError("参考音频文件不存在")
+            if cloud:
+                BailianConfig.load().validate()
+                if not self._confirm_cloud(config.omni_video_enabled):
+                    return
+                config.bailian_consent = True
+            else:
+                from src.omni.realtime_protocol import gateway_url
+                gateway_url(config.gateway_url, "video")
+                from pathlib import Path
+                from src.omni.gateway_client import ROOT
+                voice = Path(config.omni_ref_audio)
+                if not (voice if voice.is_absolute() else ROOT/voice).is_file():
+                    raise ValueError("参考音频文件不存在")
             if config.omni_video_enabled and not config.gateway_phone_usb:
                 from src.omni.media import request_camera_permission
                 request_camera_permission(config.gateway_camera)
@@ -1126,7 +1238,7 @@ class MainWindow(QMainWindow):
             if self._stop_requested and self.runtime.running:
                 self._stop_runtime_requested.emit()
             elif not self.runtime.running:
-                self._startup_failed.emit("启动未完成，请检查设备和 Gateway 后端。")
+                self._startup_failed.emit("百炼启动未完成，详情见连接日志。" if cloud else "启动未完成，请检查设备和 Gateway 后端。")
 
         self._start_thread = threading.Thread(target=start_runtime, daemon=True, name="gui-start")
         self._start_thread.start()
@@ -1237,12 +1349,11 @@ class MainWindow(QMainWindow):
             control.setEnabled(enabled)
         self._sync_source_controls()
         self.option_hint.setText("设置在下次启动语音时生效" if enabled else "停止语音后可以修改设置")
-        if hasattr(self, 'backend'):
-            self.backend_config_btn.setEnabled(enabled and not self.backend.owned)
 
     def _collect_config(self):
         """收集真实生效的 Gateway 参数，保留未在界面暴露的配置。"""
-        return replace(self.config, omni_enabled=True, omni_backend="gateway",
+        return replace(self.config, omni_enabled=True, omni_backend=self.backend_combo.currentData(),
+            bailian_consent=False,
             gateway_consent_devices=True, gateway_phone_usb=self.source_combo.currentData(),
             gateway_input_device=self.input_device_combo.currentData(),
             gateway_output_device=self.output_device_combo.currentData(),

@@ -16,6 +16,7 @@ from websockets.exceptions import ConnectionClosed
 
 from . import realtime_protocol as protocol
 from .media import LiveDevices
+from .voice_client import GatewayCallbacks, VoiceClient
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PROMPT = (
@@ -24,7 +25,7 @@ DEFAULT_PROMPT = (
     "用户明确问画面时才讲所见。问物品只说名称，问品牌只说可辨认的商标，"
     "看不清就说看不清。只有问整个画面才描述环境。不重复，不编造操作。"
     "要求实时汇报时先用一句话描述此刻动作，随后只说观察到的变化，画面未变时保持聆听。"
-    "感知回复本身不执行电脑操作；只有明确启用的任务通道能执行已支持任务，云端尚未接入。"
+    "感知回复本身不执行电脑操作；只有明确启用的任务通道能执行已支持任务。"
 )
 TASK_PROMPT = (
     "本地大脑已支持查询本机时间、电池、CPU、内存，明确的联网搜索，"
@@ -35,32 +36,7 @@ TASK_PROMPT = (
 )
 
 
-class GatewayCallbacks:
-    """轻量回调契约；重工作由调用者转交后台线程。"""
-
-    def on_state(self, state, info=None):
-        """接收 connecting/ready/reconnecting/closed/error 状态。"""
-
-    def on_text_delta(self, text):
-        """接收独立的文本增量。"""
-
-    def on_listen(self):
-        """接收模型聆听状态，不把它当成上行节拍控制。"""
-
-    def on_audio_chunk(self, pcm_bytes):
-        """接收原生 24k mono float32 音频已入播放队列的通知。"""
-
-    def on_error(self, error):
-        """接收异常类型或经校验的协议错误。"""
-
-    def on_user_transcript(self, text):
-        """接收已核验的转写，包括仅允许停止播放或视觉问答的插话。"""
-
-    def on_task_event(self, state, detail):
-        """接收大脑任务状态；完成事件含真实本机报告路径。"""
-
-
-class GatewayClient:
+class GatewayClient(VoiceClient):
     """支持 asyncio 或线程启动；重连期间明确暂停设备并恢复有限上下文。"""
 
     def __init__(self, *, url="ws://127.0.0.1:8006", ref_audio_path=None,
@@ -73,22 +49,17 @@ class GatewayClient:
                  memory_provider=None, phone_usb=False):
         """仅配置客户端，不打开设备；默认在视频会话上限前 60 秒主动重建。"""
         self.url = protocol.gateway_url(url, "video")
-        if not 5 <= session_seconds <= 240 or retry_limit < 0:
-            raise ValueError("会话轮换须为 5–240 秒，重试次数不能为负数")
+        super().__init__(callbacks=callbacks, consent_devices=consent_devices, input_device=input_device,
+                         output_device=output_device, camera=camera, video_fps=video_fps,
+                         video_enabled=video_enabled, mic_gain=mic_gain, phone_usb=phone_usb,
+                         device_factory=device_factory, session_seconds=session_seconds, retry_limit=retry_limit)
         if not 0 <= drain_seconds <= 10:
             raise ValueError("尾部接收窗口须为 0–10 秒")
         self.ref_audio_path = Path(ref_audio_path or ROOT / "voices/silverwalf_voice.wav")
         self.system_prompt, self.context_provider = system_prompt, context_provider
-        self.phone_usb = phone_usb
-        if phone_usb:
-            from .phone_media import PhoneDevices
-            if not video_enabled:
-                raise ValueError("手机 USB 模式需要同时启用后摄和麦克风")
-            if device_factory is LiveDevices:
-                device_factory = PhoneDevices
         if transcription_enabled and not phone_usb and system_prompt == DEFAULT_PROMPT:
             self.system_prompt = DEFAULT_PROMPT.replace(
-                "感知回复本身不执行电脑操作；只有明确启用的任务通道能执行已支持任务，云端尚未接入。", TASK_PROMPT)
+                "感知回复本身不执行电脑操作；只有明确启用的任务通道能执行已支持任务。", TASK_PROMPT)
         self.transcription_enabled, self.whisper_model_dir = transcription_enabled, whisper_model_dir
         self.brain_url, self.pipeline_factory = brain_url, pipeline_factory
         self._pipeline = None
@@ -96,26 +67,12 @@ class GatewayClient:
         self._speech = None
         self._listening = False
         self._last_assistant_output = 0.0
-        self.callbacks = callbacks or GatewayCallbacks()
-        self.consent_devices = consent_devices
-        self.device_kwargs = dict(input_device=input_device, output_device=output_device,
-                                  camera=camera, fps=video_fps, mic_gain=mic_gain,
-                                  video_enabled=video_enabled)
-        self.device_factory, self.session_seconds, self.retry_limit = device_factory, session_seconds, retry_limit
         self.drain_seconds = drain_seconds
-        self._devices = None
-        self._thread = self._loop = self._task = None
-        self._stop = threading.Event()
         self._listen_requested = threading.Event()
         self._visual_upgrade_notified = False
-        self._ready = threading.Event()
-        self._lock = threading.Lock()
-        self._lifecycle_lock = threading.Lock()
-        self._reply = self._pending_text = ""
+        self._pending_text = ""
         self._recent = deque(maxlen=8)
         self._costs = deque(maxlen=3000)
-        self._stats = Counter()
-        self.last_error = None
         self.memory_provider = memory_provider
         self.memory = None
         self._memory_refresh = threading.Event()
@@ -326,18 +283,7 @@ class GatewayClient:
                         if self.phone_usb:
                             self._pipeline.frame_at = devices.frame_at
                         devices.audio_tap = self._pipeline.offer_audio
-                    startup = asyncio.create_task(asyncio.to_thread(devices.start))
-                    try:
-                        await asyncio.shield(startup)
-                    except asyncio.CancelledError:
-                        # to_thread 不能抢占设备启动，等它返回后再完整释放。
-                        await startup
-                        raise
-                    await asyncio.to_thread(devices.camera_ready.wait, 8)
-                    if getattr(devices, "disconnected", False):
-                        raise ConnectionError(devices.error)
-                    if devices.error or (self.device_kwargs["video_enabled"] and not devices.captured_frames):
-                        raise RuntimeError(devices.error or "摄像头无画面")
+                    await self._start_devices(devices)
                     with self._lock:
                         self._stats["sessions_started"] += 1
                     from .response_gate import ResponseGate
@@ -456,24 +402,10 @@ class GatewayClient:
         finally:
             if self._pipeline is not None:
                 self._pipeline.invalidate()
-            cleaned = await asyncio.to_thread(devices.stop)
+            await self._stop_devices(devices)
             self._remember_text()
             with self._lock:
-                self._stats["played_audio_samples"] += devices.played_samples
-                self._stats["input_status_events"] += devices.input_status_events
-                self._stats["output_status_events"] += devices.output_status_events
-                for name in ("playback_prebuffer_waits", "playback_resume_gap_events"):
-                    self._stats[name] += getattr(devices, name, 0)
-                self._stats["playback_resume_gap_max_ms"] = max(
-                    self._stats["playback_resume_gap_max_ms"], getattr(devices, "playback_resume_gap_max_ms", 0))
-                self._stats["camera_frames"] += devices.captured_frames
-                self._stats["audio_queue_max"] = max(self._stats["audio_queue_max"], devices.audio_queue_max)
-                self._stats["playback_queue_max"] = max(self._stats["playback_queue_max"], devices.playback_queue_max)
-                self._stats["cleanup_failures"] += not cleaned
                 self._costs.extend(costs.values())
-            self._devices = None
-            if not cleaned:
-                raise RuntimeError("采集线程未完整退出")
 
     async def run(self, *, max_sessions=None) -> None:
         """拥有旁路完整生命周期；CPU 就绪后才允许开启生产采集。"""
@@ -561,83 +493,10 @@ class GatewayClient:
                 await asyncio.sleep(min(2 ** failures, 8))
         self.callbacks.on_state("closed")
 
-    def start(self, timeout=180) -> bool:
-        """在专用 asyncio 线程启动并等待 ready；超时完整停止，供 GUI 运行时调用。"""
-        with self._lifecycle_lock:
-            if self._thread is not None and self._thread.is_alive():
-                if self._stop.is_set():
-                    raise RuntimeError("Gateway 上一次停止尚未完成，请等待关闭确认")
-            else:
-                self._stop.clear()
-                self._ready.clear()
-                self.last_error = None
-                self._thread = threading.Thread(target=self._thread_main, name="jac-gateway", daemon=True)
-                self._thread.start()
-            worker = self._thread
-        deadline = time.monotonic() + timeout
-        while not self._ready.wait(0.05):
-            if not worker.is_alive() or time.monotonic() >= deadline:
-                self.stop()
-                return False
-        return self.last_error is None and self.is_running()
-
-    def _thread_main(self) -> None:
-        """拥有独立事件循环，异常通过回调报告且始终关闭线程状态。"""
-        async def owned_run():
-            """暴露线程拥有的 task，供跨线程停止安全地取消。"""
-            self._loop = asyncio.get_running_loop()
-            self._task = asyncio.current_task()
-            try:
-                await self.run()
-            except asyncio.CancelledError:
-                self.callbacks.on_state("closed")
-            except Exception as error:
-                self.last_error = type(error).__name__
-                if isinstance(error, (RuntimeError, ValueError)):
-                    self.last_error += ": " + str(error)[:300]
-                self.callbacks.on_error(self.last_error)
-                self.callbacks.on_state("error")
-            finally:
-                self._task = self._loop = None
-
-        asyncio.run(owned_run())
-
-    def stop(self) -> None:
-        """协作取消 WS/设备任务并等待线程清理，不停止用户已有后端服务。"""
-        with self._lifecycle_lock:
-            stopping = self._stop.is_set()
-            self._stop.set()
-            if self._pipeline is not None:
-                self._pipeline.request_stop()
-            loop, task, worker = self._loop, self._task, self._thread
-            if not stopping and loop is not None and task is not None:
-                try:
-                    loop.call_soon_threadsafe(task.cancel)
-                except RuntimeError:
-                    pass
-        if worker is not None and worker is not threading.current_thread():
-            worker.join(timeout=50)
-            if worker.is_alive():
-                raise RuntimeError("Gateway 客户端停止超时")
-
-    def is_running(self) -> bool:
-        """返回客户端工作线程是否仍在运行。"""
-        return self._thread is not None and self._thread.is_alive() and not self._stop.is_set()
-
-    def get_latest_frame(self):
-        """给 GUI 提供最新后台采集帧，重连暂停时返回空值。"""
-        devices = self._devices
-        return devices.latest_frame() if devices else None
-
-    def get_latest_mic_level(self) -> float:
-        """返回采集音量指标，供 GUI 音量条显示。"""
-        devices = self._devices
-        return devices.mic_rms_current if devices else 0.0
-
-    def get_reply_text(self) -> str:
-        """返回有界助手文本副本，供 GUI 实时记录显示。"""
-        with self._lock:
-            return self._reply
+    def _request_stop(self):
+        """先通知本地转写旁路停止，任务队列随后随会话清理。"""
+        if self._pipeline is not None:
+            self._pipeline.request_stop()
 
     def stats(self) -> dict:
         """只返回计数和延迟，不把参考音、对话文本或原始媒体写入报告。"""

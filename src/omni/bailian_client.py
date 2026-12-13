@@ -1,0 +1,250 @@
+"""百炼实时语音客户端。单连接、单接收器，重连不重放音画或上一轮对话。"""
+
+import asyncio
+import logging
+import queue
+import ssl
+import threading
+import time
+
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidStatus
+
+from . import bailian_protocol as protocol
+from .bailian_config import MODEL, BailianConfig
+from .bailian_protocol import BailianError
+from .voice_client import VoiceClient
+
+
+def open_socket(settings):
+    """固定 WSS 路径和目标主机，禁止跨主机重定向及握手头、音画调试日志。"""
+    settings.validate()
+    host = settings.api_host
+    return connect(
+        f"wss://{host}/api-ws/v1/realtime?model={MODEL}",
+        additional_headers={"Authorization": "Bearer " + settings.api_key},
+        host=host, proxy=None, compression=None, open_timeout=12, close_timeout=3,
+        max_size=2 * 1024 * 1024, logger=logging.Logger("jac.bailian", logging.CRITICAL + 1),
+    )
+
+
+class _Conversation:
+    """单次云会话的音频时钟、输入话轮和可撤销播放，不跨连接保留。"""
+
+    def __init__(self, client, ws, devices):
+        """只在当前 asyncio 事件循环读写话轮，播放线程只读取消标记。"""
+        self.client, self.ws, self.devices = client, ws, devices
+        self.callbacks = client.callbacks
+        self.sent_ms = 0
+        self.last_stamp = 0.0
+        self.item_id = self.response_id = None
+        self.speaking = self.awaiting_reply = False
+        self.guard = threading.Event()
+        self.text_source = None
+
+    async def _speech_started(self, event):
+        """收到 VAD 开口事件立即撤销旧音频，按已发送采样数映射到设备采集时钟。"""
+        item = event.get("item_id")
+        if self.speaking or (item and item == self.item_id):
+            return
+        self.item_id = item
+        self.speaking = self.awaiting_reply = True
+        self.guard.set()
+        self.response_id = None
+        self.callbacks.on_listen()
+        self.client.count(speech_starts=1)
+        if not self.client.device_kwargs["video_enabled"] or not self.sent_ms:
+            return
+        start = event.get("audio_start_ms")
+        image = None
+        if type(start) is int and 0 <= start <= self.sent_ms:
+            stamp = self.last_stamp - (self.sent_ms - start) / 1000
+            image = protocol.encode_image(self.devices.frame_at(stamp))
+        if image is None:
+            self.client.count(images_skipped=1)
+            return
+        await protocol.send(self.ws, "input_image_buffer.append", image=image)
+        self.client.count(images_sent=1)
+
+    def _response_done(self, response):
+        """记录服务端用量，过期响应的结束事件不得终止新回复。"""
+        usage = response.get("usage") or {}
+        if isinstance(usage, dict):
+            self.client.count(**{key: usage[key] for key in ("input_tokens", "output_tokens", "total_tokens")
+                                 if type(usage.get(key)) is int and usage[key] >= 0})
+        if not self.response_id or response.get("id") != self.response_id:
+            return
+        self.response_id = None
+        self.awaiting_reply = False
+        status = response.get("status")
+        if status != "completed":
+            self.guard.set()
+            if status not in ("cancelled", "canceled"):
+                raise BailianError("百炼未能完成语音回复，请检查模型权限与额度")
+        self.client.count(responses_done=1)
+        self.callbacks.on_listen()
+
+    def _output(self, event):
+        """只接收当前响应 ID 的流式字幕与音频，取消后的迟到片段不出声。"""
+        if (not self.response_id or event.get("response_id") != self.response_id
+                or self.guard.is_set() or self.client._stop.is_set()):
+            return
+        kind = event["type"]
+        if kind == "response.audio.delta":
+            samples = protocol.decode_audio(event.get("delta"))
+            self.devices.enqueue_task_output(samples, self.guard)
+            self.client.count(cloud_audio_samples=len(samples))
+            self.callbacks.on_audio_chunk(samples.tobytes())
+        elif kind in ("response.audio_transcript.delta", "response.text.delta", "response.audio_transcript.done"):
+            # 两个字幕通道可能描述同一句，首次收到的增量决定本轮来源。
+            if self.text_source and self.text_source != kind:
+                return
+            text = event.get("transcript" if kind.endswith(".done") else "delta")
+            if isinstance(text, str) and text:
+                self.text_source = kind
+                self.client.deliver_text(text)
+
+    async def receive(self):
+        """由服务端 VAD 自动提交并生成回复，客户端不额外发起第二次生成。"""
+        while True:
+            event = await protocol.receive(self.ws)
+            kind = event["type"]
+            if kind == "input_audio_buffer.speech_started":
+                await self._speech_started(event)
+            elif kind in ("input_audio_buffer.speech_stopped", "input_audio_buffer.committed"):
+                if event.get("item_id", self.item_id) == self.item_id:
+                    self.speaking = False
+            elif kind == "conversation.item.input_audio_transcription.completed":
+                text = event.get("transcript")
+                if event.get("item_id", self.item_id) == self.item_id and isinstance(text, str) and text.strip():
+                    self.callbacks.on_user_transcript(text.strip())
+                    self.client.count(transcriptions=1)
+            elif kind == "conversation.item.input_audio_transcription.failed":
+                self.client.count(transcription_failures=1)
+                self.callbacks.on_task_event("transcription_rejected", {"reason": "no_transcription"})
+            elif kind == "response.created":
+                if self.speaking:
+                    continue
+                self.response_id = event["response"].get("id")
+                if not self.response_id:
+                    raise BailianError("百炼回复缺少响应 ID")
+                self.guard = threading.Event()
+                self.text_source = None
+                self.awaiting_reply = True
+            elif kind == "response.done":
+                self._response_done(event["response"])
+            elif kind.startswith("response."):
+                self._output(event)
+
+    async def stream(self):
+        """全双工持续发送 100ms 采样，收尾限时等待已生成音频，手动停止直接撤销。"""
+        receiver = asyncio.create_task(self.receive())
+        last_input = time.monotonic()
+        try:
+            while self.sent_ms < self.client.session_seconds * 1000:
+                if receiver.done():
+                    await receiver
+                if self.devices.error:
+                    if getattr(self.devices, "disconnected", False):
+                        raise ConnectionError("USB 连接中断")
+                    raise BailianError("采集异常，请检查设备和音频队列")
+                try:
+                    samples, stamp = await asyncio.to_thread(self.devices.audio.get, True, .2)
+                except queue.Empty:
+                    if time.monotonic() - last_input > 3:
+                        raise ConnectionError("未收到音频")
+                    continue
+                if receiver.done():
+                    await receiver
+                last_input = time.monotonic()
+                self.sent_ms += 100
+                self.last_stamp = stamp
+                await protocol.send(self.ws, "input_audio_buffer.append", audio=protocol.encode_audio(samples))
+                self.client.count(audio_blocks_sent=1)
+            await asyncio.to_thread(self.devices.finish_input)
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                if receiver.done():
+                    await receiver
+                if (not self.awaiting_reply and self.devices.playback.empty()
+                        and not len(self.devices.pending_output) and time.monotonic() - last_input >= .5):
+                    break
+                await asyncio.sleep(.05)
+        finally:
+            self.guard.set()
+            receiver.cancel()
+            await asyncio.gather(receiver, return_exceptions=True)
+
+
+class BailianClient(VoiceClient):
+    """复用本机音画设备与 Qt 生命周期，完全独立于本地推理、转写和工具。"""
+
+    def __init__(self, *, settings: BailianConfig, consent_cloud=False, **options):
+        """保留本次显式选择的凭据和授权，不读取本地参考音或创建任务管线。"""
+        super().__init__(**options)
+        self.settings = settings
+        self.consent_cloud = consent_cloud
+        self.device_kwargs.update(streaming=True, playback_prebuffer_seconds=.15)
+
+    def count(self, **counts):
+        """只记录本地定义的计数与服务端的数值用量。"""
+        with self._lock:
+            self._stats.update(counts)
+
+    def deliver_text(self, text):
+        """将云端字幕转给界面，保留与本地一致的有界内存副本。"""
+        with self._lock:
+            self._reply = (self._reply + text)[-8192:]
+        self.callbacks.on_text_delta(text)
+
+    async def _session(self):
+        """先完成鉴权与会话协商，再开设备，连接异常时也先停采集再退避。"""
+        async with open_socket(self.settings) as ws:
+            await protocol.initialize(ws)
+            if self._stop.is_set():
+                return
+            devices = self.device_factory(**self.device_kwargs)
+            self._devices = devices
+            try:
+                await self._start_devices(devices)
+                self.count(sessions_started=1)
+                self.callbacks.on_state("ready")
+                self._ready.set()
+                await _Conversation(self, ws, devices).stream()
+                self.count(sessions_completed=1)
+            finally:
+                await self._stop_devices(devices)
+
+    async def run(self, *, max_sessions=None):
+        """只为暂时断线做有限重试，不重试凭据和协议错误，不回退到另一模型。"""
+        if not self.consent_devices or not self.consent_cloud:
+            raise ValueError("启动百炼需要明确同意设备采集和云端传输")
+        self.settings.validate()
+        completed = failures = 0
+        while not self._stop.is_set() and (max_sessions is None or completed < max_sessions):
+            if not failures:
+                self.callbacks.on_state("reconnecting" if completed else "connecting")
+            try:
+                await self._session()
+                completed += 1
+                failures = 0
+            except BailianError:
+                raise
+            except InvalidStatus as error:
+                status = error.response.status_code
+                if status in (401, 403):
+                    raise BailianError("百炼鉴权失败，请检查 API Key、地域和业务空间") from None
+                if status == 429:
+                    raise BailianError("百炼调用受限，请检查配额与频率") from None
+                raise BailianError(f"百炼连接被拒绝（HTTP {status}），请检查 API Host 和模型权限") from None
+            except (ssl.SSLError, InvalidHandshake):
+                raise BailianError("百炼安全连接失败，请核对业务空间域名与网络") from None
+            except (ConnectionClosed, OSError):
+                failures += 1
+                if failures > self.retry_limit:
+                    raise BailianError("连接中断或超时，请检查百炼网络和输入设备") from None
+                self.callbacks.on_state("reconnecting", {"attempt": failures, "capture_paused": True})
+                await asyncio.sleep(min(2 ** (failures - 1), 4))
+            except Exception:
+                raise BailianError("百炼会话异常，请检查设备、网络及协议配置") from None
+        self.callbacks.on_state("closed")

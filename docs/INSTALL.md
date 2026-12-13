@@ -24,7 +24,7 @@ The file probe proves protocol and native-audio transport only. The pinned Gatew
 
 The 40-second live run, ten rapid lifecycle cycles and two 225-second live sessions passed. The user confirmed satisfactory interaction and accepted M0 without the remaining soak. Original reports retain `soak_30min_verified=false` because that duration was not measured; it no longer blocks migration.
 
-Run `main.py` without arguments (or `main.py --gateway --gui`), click Start Backend and wait for readiness, then start voice. The main script selects the installed project Python 3.11 environment before dependency imports; keep an explicit project interpreter for F5 debugging. Alternatively, start the pinned backend separately and run `main.py --gateway --gui` in the Python 3.11 environment. GUI device permission is enabled by default per the user request; capture begins only after clicking Start Voice. Use headphones. Console/probe device runs still require --consent-devices. `main.py --gateway --consent-devices` runs the console client. The Gateway GUI imports no torch/PyAudio/Whisper/YOLO. All runtime entries use Gateway; --gateway remains a compatible optional flag.
+For local voice, run `main.py` without arguments (or `main.py --gateway --gui`), click Start Backend and wait for readiness, then start voice. The main script selects the installed project Python 3.11 environment before dependency imports. Use headphones. Console device runs require `--consent-devices`. The optional [Bailian voice client](#bailian) runs independently of the local inference backend. It requires a workspace-specific API Host, an API Key and explicit approval for cloud transmission.
 
 `verify_soak_duplex.py --consent-devices` measures 1,800 input seconds across eight 225-second video sessions while keeping the same backend running. It samples local health endpoints and process RSS, and saves aggregate/per-session counts even on failure. Devices restart between sessions; cross-session context restoration is not tested.
 
@@ -698,3 +698,34 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 ```
 
 转写开启时，视觉问句按语音起点取帧，随身入口只处理对话与感知。关闭转写后，模型直接接收每秒配对的音画。连接中断会结束本次采集，按配置的重试次数重新建会话。若重试用尽，重新插线、解锁并确认授权，再启动语音。
+
+<a id="bailian"></a>
+
+## 百炼实时语音（可选）
+
+**需要准备的内容**。已有 Gateway 客户端环境可直接使用。新电脑完成[首页前两步](../README.md#install)，手机输入另装 `--only phone` 并完成 [USB 调试授权](#phone-usb)。复用已固定的 `websockets==16.0` 等依赖。选择百炼时无需构建本地 Metal 后端、准备参考音或运行 LM Studio。
+
+1. 在百炼控制台选择已开通 [qwen3.8-omni-flash-realtime](https://help.aliyun.com/zh/model-studio/qwen3-8-omni-flash-realtime) 的北京或新加坡业务空间，复制该空间的 **API Host** 和对应 **API Key**。请填写专属域名，例如 `llm-xxx.cn-beijing.maas.aliyuncs.com`，其中 `llm-xxx` 换成自己的业务空间 ID。新加坡域名以 `.ap-southeast-1.maas.aliyuncs.com` 结尾。不要带 `https://`、端口或路径。[官方接入地址和鉴权](https://help.aliyun.com/zh/model-studio/omni-realtime-websocket-access) · [业务空间 ID](https://help.aliyun.com/zh/model-studio/obtain-the-app-id-and-workspace-id)
+2. 正常打开工作台，顶部选择「云端 · 百炼实时语音」，点击「百炼配置」，填写以上两项并「保存到本机」。保存只检查格式，不联网。密钥输入框再次打开时留空可保留原值。也可直接编辑项目根目录下的 `secrets/bailian.json`，两个 JSON 字符串字段分别为 `api_host` 和 `api_key`。该文件是本机明文凭据，Git 已忽略整个 `secrets/` 目录，切勿分享或提交。GUI 在 macOS 新建文件的权限为 `0600`。移除配置可在停止语音后将两个字段值清空。
+3. 选择 Mac 或 USB 手机输入，选定耳机作为输出。只发声音时用 Mac 输入并取消「设置 → 设备 → 启用摄像头」。手机模式同时使用后摄和手机麦克风。点击「启动语音」并同意云传输后开始连接。**麦克风音频会持续上传，包括静音和环境声。** 视频开启时，每个检测到的语音起点还会尝试上传一帧 JPEG。百炼可能按用量计费。客户端不保存原始音视频，不把本地记忆、参考音、任务或资料作为上下文发送。
+4. 「停止语音」后可切回本地，重新启动百炼须再次确认。默认启动仍选本地。百炼使用 Tina 音色和云端转写，语音只用于对话与画面问答。断线时暂停采集、有限次重连，不向另一模型转发，不恢复上一连接的聊天记录。
+
+直接打开百炼工作台也可以使用下列命令。
+
+```bash
+.cache/m0/venv/bin/python main.py --gui --backend bailian
+```
+
+终端命令会实际连接云端，只有准备好授权设备与云传输后再执行。下面的 Mac 纯语音示例限制为一轮 30 秒的会话，按 Ctrl+C 可提前结束。
+
+```bash
+.cache/m0/venv/bin/python main.py --backend bailian --consent-devices --consent-cloud --no-video --sessions 1 --session-seconds 30
+```
+
+手机音画使用同一配置，以下示例同样限一轮。默认输出须在系统设置中选好耳机。
+
+```bash
+.cache/m0/venv/bin/python main.py --backend bailian --consent-devices --consent-cloud --phone-usb --sessions 1 --session-seconds 30
+```
+
+**排查与验收**。缺少凭据时先检查「百炼配置」。鉴权失败核对地域、业务空间和模型权限，额度或限流错误在百炼控制台排查。连接日志和终端统计不保存凭据。终端默认报告在 `output/m1/bailian.json`，含收到的用量计数，账单以控制台为准。真实验收时依次核对云端转写、耳机出声、对准 A 开口后转向 B、播报时插话、停止后采集释放。当前只完成了离线模拟，待实际账号和设备验证。

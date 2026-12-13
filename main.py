@@ -1,4 +1,4 @@
-"""J.A.C. 统一 Gateway 入口；旧 MiniCPM 与传统轮询入口已退役。"""
+"""J.A.C. 统一语音入口，默认本地 Gateway，可显式选择百炼。"""
 import os
 from pathlib import Path
 import subprocess

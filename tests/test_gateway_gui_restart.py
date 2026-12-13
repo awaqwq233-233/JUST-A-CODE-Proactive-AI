@@ -588,3 +588,63 @@ def test_phone_source_keeps_independent_output_and_restores_desktop_controls(win
     assert not instance.input_device_combo.isEnabled()
     instance.source_combo.setCurrentIndex(instance.source_combo.findData(False))
     assert instance.input_device_combo.isEnabled() and not instance._collect_config().omni_video_enabled
+
+
+def test_bailian_switch_and_consent(window, monkeypatch, tmp_path):
+    """无本地服务或参考音时也能选云端，每次启动前重新确认，运行中锁定选择。"""
+    from src.omni import bailian_config, media
+    monkeypatch.setattr(bailian_config, "CONFIG_PATH", tmp_path / "bailian.json")
+    monkeypatch.setattr(media, "request_camera_permission", lambda *_: pytest.fail("意外探测摄像头"))
+    window.backend.state = "stopped"
+    window.voice_edit.setText("missing.wav")
+    assert window.backend_combo.currentData() == "gateway"
+    window.backend_combo.setCurrentIndex(window.backend_combo.findData("bailian"))
+    window.source_combo.setCurrentIndex(window.source_combo.findData(True))
+    assert window.backend_btn.isHidden() and not window.bailian_btn.isHidden()
+    assert not window.transcription_chk.isEnabled() and not window.url_edit.isEnabled()
+    assert "开口帧" in window.privacy_label.text()
+    window._toggle_run()
+    assert not window.runtime.starts and "API Key" in window.console.toPlainText()
+    gui.BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "masked").save()
+    answers = iter([False, True, False])
+    monkeypatch.setattr(window, "_confirm_cloud", lambda video: video and next(answers))
+    window._toggle_run()
+    assert not window.runtime.starts
+    window._toggle_run()
+    wait_gui(lambda: window.start_btn.text() == "停止语音")
+    assert window.runtime.starts == 1 and not window.backend_combo.isEnabled()
+    assert not window.bailian_btn.isEnabled() and window.config.bailian_consent
+    window._on_backend_change("error", "本地后端已退出")
+    assert window.runtime.running
+    window._safe_stop_runtime()
+    wait_gui(lambda: not window._stopping)
+    window._toggle_run()
+    assert window.runtime.starts == 1 and not window._collect_config().bailian_consent
+    window.backend_combo.setCurrentIndex(0)
+    assert not window.backend_btn.isHidden() and window.transcription_chk.isEnabled()
+    assert window.voice_edit.text() == "missing.wav" and "masked" not in window.console.toPlainText()
+
+
+def test_bailian_gui_writes_only_private_file(window, monkeypatch, tmp_path):
+    """通过真实 Qt 密码框填写配置，后续打开不显示原密钥，保存不会启动会话。"""
+    from src.omni import bailian_config
+    monkeypatch.setattr(bailian_config, "CONFIG_PATH", tmp_path / "secrets" / "bailian.json")
+    window.backend_combo.setCurrentIndex(1)
+    seen = []
+
+    def edit(dialog):
+        """检查密码控件后第一次输入，第二次留空保留。"""
+        host, key = dialog.findChildren(gui.QLineEdit)
+        assert key.echoMode() == gui.QLineEdit.Password and not key.text()
+        if not seen:
+            host.setText("llm-test.cn-beijing.maas.aliyuncs.com")
+            key.setText("private-value")
+        seen.append(True)
+        return gui.QDialog.Accepted
+
+    monkeypatch.setattr(gui.QDialog, "exec", edit)
+    window.bailian_btn.click()
+    window.bailian_btn.click()
+    assert len(seen) == 2 and gui.BailianConfig.load().api_key == "private-value"
+    assert "private-value" not in repr(window._collect_config()) + window.console.toPlainText()
+    assert not window.runtime.starts

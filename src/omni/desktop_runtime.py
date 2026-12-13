@@ -5,6 +5,8 @@ import sys
 import threading
 
 from .gateway_client import GatewayClient, GatewayCallbacks, ROOT
+from .bailian_client import BailianClient
+from .bailian_config import BailianConfig
 from .dialogue import voice_event
 from src.utils.context import SharedContext
 
@@ -18,7 +20,7 @@ class DesktopCallbacks(GatewayCallbacks):
 
     def on_state(self, state, info=None):
         """显示重连状态，在异常时恢复 GUI 可启动状态。"""
-        print(f"[Gateway] {state}" + ("（采集暂停）" if state == "reconnecting" else ""))
+        print(f"[{self.runtime.voice_name}] {state}" + ("（采集暂停）" if state == "reconnecting" else ""))
         self.runtime.state = state
         if state in {"connecting", "reconnecting", "closed", "error"}:
             self.runtime.finish_reply()
@@ -50,11 +52,12 @@ class DesktopCallbacks(GatewayCallbacks):
 
     def on_error(self, error):
         """打印不含原始媒体的异常类型。"""
-        print(f"[Gateway] 错误：{error}")
+        print(f"[{self.runtime.voice_name}] 错误：{error}")
 
     def on_user_transcript(self, text):
         """仅缓存确认的用户原话，独立投递至 GUI，不混入助手增量。"""
-        self.runtime.context.push_transcription(text)
+        if self.runtime.voice_name == "Gateway":
+            self.runtime.context.push_transcription(text)
         if self.runtime.transcript_callback:
             self.runtime.transcript_callback(text)
         else:
@@ -81,6 +84,7 @@ class GatewayRuntime:
         """绑定上下文，不访问网络或设备。"""
         self.context, self.on_state_change = context or SharedContext(), on_state_change
         self.state = "stopped"
+        self.voice_name = "Gateway"
         self.text_callback = self.reply_finished_callback = None
         self.transcript_callback = self.task_callback = None
         self.running = self.omni_mode = False
@@ -116,7 +120,7 @@ class GatewayRuntime:
             with self.context._lock:
                 self.context._transcriptions.clear()
         client = self.omni_client
-        if client is not None:
+        if client is not None and hasattr(client, "memory_changed"):
             client.memory_changed(revision, invalidated)
 
     def _memory_context(self):
@@ -129,9 +133,9 @@ class GatewayRuntime:
             self.on_state_change(running)
 
     def start(self, config):
-        """同意后连接固定 Gateway，失败时保持 GUI 可再次启动。"""
-        if config.omni_backend != "gateway":
-            raise ValueError("旧 MiniCPM 后端已移除，请使用固定 Gateway")
+        """按本次授权只构造一个语音客户端，百炼不接收本地任务和记忆回调。"""
+        if config.omni_backend not in {"gateway", "bailian"}:
+            raise ValueError("旧 MiniCPM 后端已移除，请选择本地 Gateway 或百炼")
         if self.omni_client is not None:
             raise RuntimeError("上一客户端尚未释放，请先停止")
         if sys.version_info[:2] != (3, 11):
@@ -141,23 +145,27 @@ class GatewayRuntime:
             print("[Gateway] 请先授权使用设备并戴好耳机。")
             self.notify(False)
             return
-        self.brain_url = config.gateway_brain_url
-        ref = Path(config.omni_ref_audio)
-        if not ref.is_absolute():
-            ref = ROOT / ref
+        cloud = config.omni_backend == "bailian"
+        if cloud and not config.bailian_consent:
+            raise ValueError("请先明确同意向百炼发送本次会话的音画")
+        self.voice_name = "百炼" if cloud else "Gateway"
+        media = dict(callbacks=DesktopCallbacks(self), phone_usb=config.gateway_phone_usb,
+                     consent_devices=True, input_device=config.gateway_input_device,
+                     output_device=config.gateway_output_device, camera=config.gateway_camera,
+                     video_fps=config.omni_fps, video_enabled=config.omni_video_enabled,
+                     mic_gain=config.omni_mic_gain, session_seconds=config.gateway_session_seconds,
+                     retry_limit=config.gateway_retry_limit)
         try:
-            self.omni_client = GatewayClient(
-                url=config.gateway_url, ref_audio_path=ref, callbacks=DesktopCallbacks(self),
-                phone_usb=config.gateway_phone_usb, consent_devices=True, input_device=config.gateway_input_device,
-                output_device=config.gateway_output_device, camera=config.gateway_camera, video_fps=config.omni_fps,
-                video_enabled=config.omni_video_enabled, mic_gain=config.omni_mic_gain,
-                session_seconds=config.gateway_session_seconds, retry_limit=config.gateway_retry_limit,
-                context_provider=self._memory_context,
-                transcription_enabled=config.gateway_transcription_enabled,
-                whisper_model_dir=config.whisper_model_dir, brain_url=config.gateway_brain_url,
-                task_submitter=self.accept_voice_task,
-                memory_provider=self.start_memory,
-            )
+            if cloud:
+                self.omni_client = BailianClient(settings=BailianConfig.load(), consent_cloud=True, **media)
+            else:
+                self.brain_url = config.gateway_brain_url
+                self.omni_client = GatewayClient(
+                    url=config.gateway_url, ref_audio_path=ROOT / Path(config.omni_ref_audio),
+                    context_provider=self._memory_context,
+                    transcription_enabled=config.gateway_transcription_enabled,
+                    whisper_model_dir=config.whisper_model_dir, brain_url=config.gateway_brain_url,
+                    task_submitter=self.accept_voice_task, memory_provider=self.start_memory, **media)
             self.running = self.omni_mode = True
             if not self.omni_client.start(timeout=180):
                 self.stop()
@@ -285,4 +293,4 @@ class GatewayRuntime:
 
 
 class DesktopRuntime(GatewayRuntime):
-    """桌面只有 Gateway 路径，不再懒加载旧 MiniCPM 或传统运行时。"""
+    """桌面只启动所选的语音客户端，显式文字任务仍独立运行。"""

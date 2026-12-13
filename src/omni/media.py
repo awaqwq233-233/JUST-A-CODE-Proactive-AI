@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import queue
 import threading
 import time
@@ -32,7 +33,7 @@ class LiveDevices:
 
     def __init__(self, input_device: int | None, output_device: int | None, camera: int,
                  *, fps: int = 5, mic_gain: float = 1.0, video_enabled: bool = True,
-                 playback_prebuffer_seconds: float = .8, clock=time.monotonic):
+                 playback_prebuffer_seconds: float = .8, clock=time.monotonic, streaming=False):
         """创建缓冲与统计项，不在构造时打开设备。"""
         self.input_device, self.output_device, self.camera = input_device, output_device, camera
         if not 5 <= fps <= 10 or not np.isfinite(mic_gain) or mic_gain <= 0:
@@ -40,9 +41,13 @@ class LiveDevices:
         self.fps, self.mic_gain, self.video_enabled = fps, mic_gain, video_enabled
         self.frames = queue.Queue(maxsize=1)
         self.raw_audio = queue.Queue(maxsize=30)
-        self.audio = queue.Queue(maxsize=5)
+        self.streaming = streaming
+        self.pending_audio = np.empty(0, dtype="<f4")
+        self.audio = queue.Queue(maxsize=50 if streaming else 5)
         self.video = queue.Queue(maxsize=1)
-        self.playback = queue.Queue(maxsize=32)
+        self.history = deque(maxlen=18 * fps)
+        self.history_lock = threading.Lock()
+        self.playback = queue.Queue(maxsize=256 if streaming else 32)
         self.stop_event = threading.Event()
         self.camera_ready = threading.Event()
         self.error = None
@@ -129,9 +134,8 @@ class LiveDevices:
                 and end > self.playback_started_at and end - duration < self.playback_active_until)
 
     def audio_worker(self) -> None:
-        """后台流式重采样 48k→16k，按完整一秒入队并保留波形顺序。"""
+        """后台流式重采样 48k→16k，按所选协议分块，保留波形顺序。"""
         resampler = soxr.ResampleStream(48000, 16000, 1, dtype="float32")
-        pending = np.zeros(0, dtype="<f4")
         while not self.stop_event.is_set():
             try:
                 raw = self.raw_audio.get(timeout=0.2)
@@ -142,15 +146,27 @@ class LiveDevices:
             converted = np.clip(resampler.resample_chunk(raw) * self.mic_gain, -1, 1)
             if self.audio_tap is not None:
                 self.audio_tap(converted, self.playing_at(self._clock(), len(converted) / 16000))
-            pending = np.concatenate((pending, converted))
-            while len(pending) >= 16000:
-                try:
-                    self.audio.put_nowait(pending[:16000].copy())
-                except queue.Full:
-                    self.error = "一秒音频队列溢出，终止探针而不丢弃语音"
-                    return
-                self.audio_queue_max = max(self.audio_queue_max, self.audio.qsize())
-                pending = pending[16000:]
+            try:
+                self._publish_audio(converted, self._clock())
+            except queue.Full:
+                self.error = "音频队列溢出，终止采集而不丢弃语音"
+                return
+
+    def _publish_audio(self, samples, end):
+        """在采集线程切分本地一秒包或带末采样时间的百炼 100ms 包。"""
+        self.pending_audio = np.concatenate((self.pending_audio, samples))
+        size = 1600 if self.streaming else 16000
+        while len(self.pending_audio) >= size:
+            block = self.pending_audio[:size].copy()
+            self.pending_audio = self.pending_audio[size:]
+            stamp = end - len(self.pending_audio) / 16000
+            packet = (block, stamp) if self.streaming else self._gateway_packet(block, stamp)
+            self.audio.put_nowait(packet)
+            self.audio_queue_max = max(self.audio_queue_max, self.audio.qsize())
+
+    def _gateway_packet(self, block, end):
+        """桌面 Gateway 只排入音频，发送时由客户端匹配实时画面。"""
+        return block
 
     def camera_worker(self) -> None:
         """独立线程读取与编码 640×480 JPEG，5–10fps 采集且只保留最新帧。"""
@@ -175,8 +191,16 @@ class LiveDevices:
             camera.release()
             self.camera_ready.set()
 
-    def publish_frame(self, frame):
+    def frame_at(self, timestamp):
+        """按采集时钟回取开口前最近一帧，拒绝借用未来或一秒以上的旧画面。"""
+        with self.history_lock:
+            return next((jpeg for stamp, jpeg in reversed(self.history)
+                         if 0 <= timestamp - stamp <= 1), None)
+
+    def publish_frame(self, frame, *, stamp=None):
         """发布最新预览和上行 JPEG，返回同一份编码供手机按时间检索。"""
+        if stamp is None and self.streaming:
+            stamp = self._clock()
         if frame.shape[:2] != (480, 640):
             frame = cv2.resize(frame, (640, 480))
         success, encoded = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
@@ -186,6 +210,9 @@ class LiveDevices:
         if self.video.full():
             self.video.get_nowait()
         jpeg = encoded.tobytes()
+        if stamp is not None:
+            with self.history_lock:
+                self.history.append((stamp, jpeg))
         self.video.put_nowait(jpeg)
         if self.frames.full():
             self.frames.get_nowait()

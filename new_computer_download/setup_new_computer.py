@@ -529,6 +529,7 @@ def step_m0(args):
     if args.dry_run:
         log(f"[dry-run] Python 3.11 创建独立环境: {m0_root}")
         log(f"[dry-run] 安装依赖: {requirements}; index={index}")
+        log("[dry-run] 自检百炼实时语音适配器，复用 websockets，不读取密钥或发起连接。")
         log("[dry-run] 保留现有 .venv，不启动服务。")
         if not args.skip_transcription_model:
             log(f"[dry-run] 准备仓库外锁定 Whisper 资源及 CPU 自检：{args.whisper_model_dir}")
@@ -551,6 +552,9 @@ def step_m0(args):
         return False
     verification = run_cmd(
         [m0_python, "-c", "import sys; from src.omni import GatewayClient; "
+         "from src.omni.bailian_client import BailianClient; "
+         "from src.omni.bailian_protocol import session_options; "
+         "assert session_options()['audio']['output']['format']['sample_rate'] == 24000; "
          "from PySide6.QtWidgets import QApplication; from PySide6.QtSvg import QSvgRenderer; import gui, main; "
          "assert all(QSvgRenderer('jacIcons:' + name + '.svg').isValid() for name in ('up','down')); "
          "main.ensure_runtime(); "
@@ -604,9 +608,9 @@ def step_m0(args):
         log("[自检失败] Gateway 或 GUI 依赖未就绪，请检查安装输出。")
         log(verification.stderr or verification.stdout)
         return False
-    log("[自检通过] Gateway、GUI、后端控制和独立 Qwen 依赖已就绪；未联网或打开设备。")
+    log("[自检通过] Gateway、百炼适配器、GUI、后端控制和独立 Qwen 依赖已就绪；未联网或打开设备。")
     log(f"GUI 启动：{m0_python} {os.path.join(PROJECT_ROOT, 'main.py')} --gateway --gui")
-    log("仍须按 docs/INSTALL.md 配置仓库外模型并启动固定版本后端。")
+    log("仅使用百炼时，在工作台选择云端并填写「百炼配置」。启用本地语音须按 docs/INSTALL.md 配置模型并启动固定后端。")
     log("音色前端资源安装：prepare_native_voice.py --model-dir <GGUF目录>/voice-frontend --download-models --self-test")
     log("物品及品牌问答需要 visual_focus=1。旧机器停止后端后，用项目 Python 运行 new_computer_download/update_native_backend.py --build。")
     log(f"Qwen 独立只读验证：{m0_python} {os.path.join(PROJECT_ROOT, 'verify_toolcall.py')}")

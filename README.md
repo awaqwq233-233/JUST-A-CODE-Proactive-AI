@@ -2,11 +2,11 @@
 
 A local-first multimodal assistant that can observe, listen, and decide when to speak. The current release is a Mac desktop prototype. The confirmed roadmap starts with a chest-mounted Xiaomi MIX 2S and two voice paths, followed by wired DIY glasses and field trials. Screen-aware Mac task execution is a later extension. The installation commands below deploy the existing desktop release on Apple Silicon. [Roadmap](docs/PLAN.md) · [Setup guide](docs/INSTALL.md)
 
-J.A.C. 的目标是随身主动 AI 管家。你看向一件展品时可以直接问“这是什么”；当两件展品有值得一提的联系，助手也可以先静默核对，等合适的时机讲一句。当前可部署的是 **Mac 桌面原型**，已支持本地 MiniCPM 听看说、Qwen4 工具任务和长期记忆。
+J.A.C. 的目标是随身主动 AI 管家。你看向一件展品时可以直接问“这是什么”。未来，助手也可以先静默核对，等合适的时机讲一句。当前 **Mac 桌面原型** 默认使用本地 MiniCPM，另有 Qwen4 工具任务和长期记忆。工作台可选[百炼实时语音](docs/INSTALL.md#bailian)，云端适配器已做离线验证，实际服务与真人体验待验。
 
 | 开发阶段 | 目标及当前进度 |
 |---|---|
-| 一 · 胸前手机 | MIX 2S 后摄与麦克风已接入正式 Gateway，耳机独立输出。对着 A 提问、转向 B 后仍回答 A 的本地路径已完成一轮真人验收。待测胸前走动、主动讲解与百炼对照。 |
+| 一 · 胸前手机 | MIX 2S 后摄与麦克风、Mac 耳机输出可供两条语音路径使用。对着 A 提问、转向 B 后仍回答 A 的本地路径已完成一轮真人验收。待测百炼真机问答、胸前走动、主动讲解与双路对照。 |
 | 二 · DIY 眼镜 | 待第一阶段基本可用后，将镜架摄像头通过镜腿线缆接到 Mac，在景点、博物馆和街道反复实测准确性、速度与开口时机。 |
 | 三 · 长期 DLC | 以后按需扩展看到 Mac 屏幕后定位窗口、读取实际数据和执行任务等能力。前两阶段集中完成视觉与主动交互。 |
 
@@ -53,6 +53,14 @@ python3.11 new_computer_download/setup_new_computer.py --only gateway
 ```bash
 python3.11 new_computer_download/setup_new_computer.py --only phone
 ```
+
+**只用百炼实时语音时**，完成上面的环境安装后即可打开工作台，跳过本地模型下载和后端构建。
+
+```bash
+.cache/m0/venv/bin/python main.py --gui --backend bailian
+```
+
+在顶部「百炼配置」填写同一业务空间的 API Host 与 API Key。保存只写入本机已忽略的 `secrets/bailian.json`。点击「启动语音」并同意后，客户端持续发送麦克风音频，启用视频时每次检测到说话还会尝试发送一张开口时的画面。使用百炼可能产生费用。[配置、传输范围及排查](docs/INSTALL.md#bailian)
 
 ### 3. 在仓库外准备固定后端
 

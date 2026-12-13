@@ -1,6 +1,5 @@
 """用单条 USB scrcpy 流为 Gateway 提供同一时钟上的手机后摄和麦克风。"""
 
-from collections import deque
 import json
 import os
 from pathlib import Path
@@ -28,18 +27,13 @@ class PhoneDevices(LiveDevices):
         super().__init__(**kwargs)
         self.process = None
         self.work = None
-        self.history = deque(maxlen=18 * self.fps)
-        self.history_lock = threading.Lock()
         self.origin = None
         self.next_video_time = None
-        self.pending_audio = np.empty(0, dtype="float32")
         self.disconnected = False
 
-    def frame_at(self, timestamp):
-        """选取目标时间之前最近的帧；一秒以上的旧帧不能代表当前对象。"""
-        with self.history_lock:
-            return next((jpeg for stamp, jpeg in reversed(self.history)
-                         if 0 <= timestamp - stamp <= 1), None)
+    def _gateway_packet(self, block, end):
+        """本地一秒上行仍按手机媒体时间匹配中点之前最近的后摄画面。"""
+        return block, self.frame_at(end - .5)
 
     def start(self):
         """确认 USB 已获授权，创建私有命名管道，只启动手机输入及 Mac 输出。"""
@@ -120,11 +114,9 @@ class PhoneDevices(LiveDevices):
         if schedule is None or stamp - schedule >= period:
             schedule = stamp
         self.next_video_time = schedule + period
-        jpeg = self.publish_frame(frame.to_ndarray(format="bgr24"))
+        jpeg = self.publish_frame(frame.to_ndarray(format="bgr24"), stamp=stamp)
         if jpeg is None:
             raise RuntimeError(self.error)
-        with self.history_lock:
-            self.history.append((stamp, jpeg))
 
     def _receive_audio(self, pcm):
         """将手机 PCM 分给 VAD，并让每秒上行音频携带同时段的画面。"""
@@ -135,12 +127,7 @@ class PhoneDevices(LiveDevices):
         samples = np.clip(samples * self.mic_gain, -1, 1)
         if self.audio_tap is not None:
             self.audio_tap(samples, self.playing_at(end, len(samples) / 16000), ended_at=end)
-        self.pending_audio = np.concatenate((self.pending_audio, samples))
-        while len(self.pending_audio) >= 16000:
-            middle = end - len(self.pending_audio) / 16000 + .5
-            self.audio.put_nowait((self.pending_audio[:16000].copy(), self.frame_at(middle)))
-            self.audio_queue_max = max(self.audio_queue_max, self.audio.qsize())
-            self.pending_audio = self.pending_audio[16000:]
+        self._publish_audio(samples, end)
 
     def finish_input(self):
         """先停本会话的桥接进程以唤醒管道读取，保留 Mac 播放流收尾。"""
