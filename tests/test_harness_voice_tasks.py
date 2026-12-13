@@ -104,6 +104,46 @@ def installed():
         pytest.skip("独立 Harness 环境未安装")
 
 
+@pytest.mark.parametrize("model", ["qwen4-35b-a3b", "qwen4-max"])
+def test_bailian_sdk_uses_only_authorized_endpoint(installed, tmp_path, monkeypatch, model):
+    """真实 SDK 两回合只访问模拟百炼，任务文件和 SDK 子进程均不接触真实业务凭据。"""
+    from http.client import HTTPConnection
+    from src.brain.agent import bailian
+    from src.omni.bailian_config import BailianConfig
+    settings = BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "only-in-parent")
+    monkeypatch.setattr(BailianConfig, "load", lambda: settings)
+    monkeypatch.setattr(production, "CACHE", tmp_path / "agent")
+    (production.CACHE / "venv").mkdir(parents=True)
+    (production.CACHE / "venv/bin").symlink_to(ROOT / ".cache/agent/venv/bin", target_is_directory=True)
+    monkeypatch.setattr(production, "loaded_context", lambda *_: pytest.fail("云端不能探测 LM Studio"))
+    monkeypatch.setattr("src.brain.task_runner.execute_tool", lambda *_: "电池电量：80%")
+    with model_server() as (url, requests):
+        class TestConnection(HTTPConnection):
+            """拦截送往百炼的请求，模拟成功工具流。"""
+
+            def __init__(self, host, timeout):
+                """核对 HTTPS 目标，连接回环模拟服务。"""
+                assert host == settings.api_host
+                super().__init__(url.removeprefix("http://"), timeout=timeout)
+
+            def request(self, method, path, body, headers):
+                """确保只在发往专用模型路径时携带父进程凭据。"""
+                assert method == "POST" and path == "/compatible-mode/v1/chat/completions"
+                assert headers["Authorization"] == "Bearer " + settings.api_key
+                super().request(method, path, body, headers)
+
+        monkeypatch.setattr(bailian, "HTTPSConnection", TestConnection)
+        job = JACBrainTaskRunner(brain=HarnessBrain(model=model), output_dir=tmp_path / "reports")
+        result = job.run("查一下电池电量", info_types=("battery",))
+    assert len(requests) == 2 and "80%" in speech_summary(result, ("battery",))
+    assert all(item["model"] == model and item["stream_options"]["include_usage"] for item in requests)
+    assert job.manifest["model"] == model
+    for file in job.run_dir.rglob("*"):
+        if file.is_file():
+            assert settings.api_key.encode() not in file.read_bytes()
+            assert settings.api_host.encode() not in file.read_bytes()
+
+
 def test_live_sdk_system_evidence_and_identity(installed, tmp_path, monkeypatch):
     """实际 SDK 两回合读取真实工具反馈，报告与原生摘要绑定同一任务。"""
     invoked, evidence = [], []

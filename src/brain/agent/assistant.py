@@ -296,7 +296,7 @@ class AssistantTaskRunner:
             run_dir = CACHE / "runs" / task_id
             run_dir.mkdir(parents=True, mode=0o700)
             state = {"task_id": task_id, "request": task, "source": source, "scope": materials.inventory(),
-                     "status": "running", "model": MODEL, "domain": "assistant"}
+                     "status": "running", "model": getattr(self.brain, "model", MODEL), "domain": "assistant"}
             atomic_json(run_dir / "state.json", state)
             try:
                 if not reason:

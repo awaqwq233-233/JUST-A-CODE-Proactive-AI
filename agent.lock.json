@@ -68,7 +68,7 @@
   "production_plugins": [
     {
       "path": "src/brain/agent/production_plugin.mjs",
-      "sha256": "2c231bd8e5e30f85b0ad37ec4b8f21554606fd14a91239551b5ddbc2d20ed344"
+      "sha256": "21fd0a228937dcffc6785b7c6d3063d550a62b628bfdcc920cf7f6416d2855f2"
     },
     {
       "path": "src/brain/agent/visible_stream.mjs",

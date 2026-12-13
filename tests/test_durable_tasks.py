@@ -52,6 +52,68 @@ def wait_state(manager, identifier, statuses, seconds=5):
     pytest.fail(str(manager.list()))
 
 
+def test_cloud_model_pin_restore_and_private_inputs(tmp_path, monkeypatch):
+    """旧任务不转云，两个百炼型号不能互换，重启需要手动恢复，文件不能通过补充带入。"""
+    from src.brain.agent import production
+    from src.brain.model_config import MODEL, BAILIAN_35B, BAILIAN_MAX
+    store = TaskStore(tmp_path / "tasks")
+    for inputs in ({"files": ["secret"]}, {"actions": {"apps": ["app"]}}, {"directories": ["private"]}):
+        with pytest.raises(AgentRefused, match="本地"):
+            store.create("比较资料", inputs, {"brain_model": BAILIAN_MAX})
+    with pytest.raises(AgentRefused, match="记忆"):
+        store.create("比较资料", {}, {"brain_model": BAILIAN_MAX, "memory_refs": [{"id": "x"}]})
+    old = store.create("写一段文字")
+    old.pop("brain_model")
+    store.save(old)
+    record = store.create("写一段文字", source={"brain_model": BAILIAN_MAX})
+    current = [BAILIAN_35B]
+    invoked = []
+
+    def respond(self, prompt, system, tools, execute, *args, **kwargs):
+        """仅替换模型回合，使用真实检查点和产物发布。"""
+        invoked.append(self.model)
+        execute(*finish(""))
+
+    monkeypatch.setattr(production.HarnessBrain, "_run", respond)
+    monkeypatch.setattr(production, "check_installation", lambda: None)
+    runner = DurableTaskRunner(store, AssistantTaskRunner(output_dir=tmp_path / "reports"),
+                               brain_config=lambda: (current[0], "http://localhost:12345"))
+    manager = TaskManager(store, runner)
+    manager.start()
+    identifier = record["task_id"]
+    try:
+        wait_state(manager, old["task_id"], {"completed"})
+        assert invoked == [MODEL] and store.load(identifier)["status"] == "paused"
+        with pytest.raises(AgentRefused, match="本地"):
+            manager.resume(identifier, inputs={"files": ["private"]})
+        manager.resume(identifier)
+        assert "云端 Max" in wait_state(manager, identifier, {"paused"})["message"]
+        current[0] = BAILIAN_MAX
+        manager.resume(identifier)
+        result = wait_state(manager, identifier, {"completed"})
+        assert invoked == [MODEL, BAILIAN_MAX]
+        assert json.loads(Path(result["report"]).with_name("evidence.json").read_text())["model"] == BAILIAN_MAX
+    finally:
+        manager.close()
+
+
+def test_text_and_voice_pin_selection_before_async_memory(tmp_path, monkeypatch):
+    """不启动语音即可选择型号，记忆回调延迟时不改投，两个入口均不附带私有事实。"""
+    from types import SimpleNamespace
+    from src.omni.desktop_runtime import DesktopRuntime, BailianConfig
+    from src.brain.model_config import BAILIAN_35B, BAILIAN_MAX
+    monkeypatch.setattr(BailianConfig, "load", lambda: BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "dummy"))
+    runtime, replies, sources = DesktopRuntime(), [], []
+    runtime.memory = SimpleNamespace(offer=lambda text, source, callback: replies.append(callback))
+    runtime.start_tasks = lambda: SimpleNamespace(submit=lambda text, inputs, source: sources.append(source))
+    runtime.select_brain(BAILIAN_35B)
+    assert runtime.submit_task("整理以下文字")
+    runtime.select_brain(BAILIAN_MAX)
+    replies[0]({"facts": [{"id": "private", "revision": 1}]})
+    runtime.accept_voice_task("写一段文字", source={"kind": "voice", "memory_refs": ["private"]})
+    assert sources == [{"kind": "gui", "brain_model": BAILIAN_35B}, {"kind": "voice", "brain_model": BAILIAN_MAX}]
+
+
 def test_atomic_store_integrity_and_exclusive_owner(tmp_path):
     """损坏和第二进程所有权不会静默恢复或并发执行。"""
     store = TaskStore(tmp_path)

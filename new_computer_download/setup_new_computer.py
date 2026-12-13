@@ -408,10 +408,10 @@ def step_ffmpeg(args):
 # 步骤 4：外部 AI 软件指引（模型不再由本工具下载）
 # ----------------------------------------------------------------------------
 def step_external_software(args):
-    """说明固定后端和待接入的大脑，不下载模型或启动设备。"""
+    """说明固定后端和三个大脑选项，不下载模型或启动设备。"""
     hr("外部模型服务")
     log("感知与语音：按 backend.lock.json 配置仓库外固定版本模型，使用 start_m0_backend.py。")
-    log("Qwen 大脑：未来使用 LM Studio 127.0.0.1:12345；本轮 GUI 尚未接线。")
+    log("Qwen4 大脑：工作台可选本地 LM Studio 35B、百炼 35B 或百炼 Max。")
     log("参考音：voices/silverwalf_voice.wav，由 Gateway 原生语音输出使用。")
     return True
 
@@ -529,7 +529,7 @@ def step_m0(args):
     if args.dry_run:
         log(f"[dry-run] Python 3.11 创建独立环境: {m0_root}")
         log(f"[dry-run] 安装依赖: {requirements}; index={index}")
-        log("[dry-run] 自检百炼实时语音适配器，复用 websockets，不读取密钥或发起连接。")
+        log("[dry-run] 自检百炼实时语音适配器及 Qwen4 三档模型，不读取密钥或发起连接。")
         log("[dry-run] 保留现有 .venv，不启动服务。")
         if not args.skip_transcription_model:
             log(f"[dry-run] 准备仓库外锁定 Whisper 资源及 CPU 自检：{args.whisper_model_dir}")
@@ -561,7 +561,9 @@ def step_m0(args):
          "from src.omni.backend_control import BackendController; import httpx, fastapi, uvicorn; "
          "import onnxruntime, kaldi_native_fbank; from src.omni.voice_conditioning import prepare_voice; "
          "from src.brain.lm_studio import LMStudioClient; from src.brain.task_runner import BrainTaskRunner; "
-         "from src.brain.agent.production import JACBrainTaskRunner; "
+         "from src.brain.agent.production import JACBrainTaskRunner, HarnessBrain; "
+         "from src.brain.agent.bailian import BailianServer; from src.brain.model_config import BRAIN_LABELS; "
+         "assert len(BRAIN_LABELS) == 3 and all(HarnessBrain(model=m).model == m for m in BRAIN_LABELS); "
          "from src.brain.agent.assistant import AssistantTaskRunner; "
          "from src.brain.agent.task_manager import TaskManager; import pypdf; "
          "from src.tools.wechat import check_wechat; "
@@ -610,7 +612,7 @@ def step_m0(args):
         return False
     log("[自检通过] Gateway、百炼适配器、GUI、后端控制和独立 Qwen 依赖已就绪；未联网或打开设备。")
     log(f"GUI 启动：{m0_python} {os.path.join(PROJECT_ROOT, 'main.py')} --gateway --gui")
-    log("仅使用百炼时，在工作台选择云端并填写「百炼配置」。启用本地语音须按 docs/INSTALL.md 配置模型并启动固定后端。")
+    log("在「百炼配置」填写共用凭据后，可独立选择语音和 Qwen4 大脑。启用本地语音须按 docs/INSTALL.md 配置模型并启动固定后端。")
     log("音色前端资源安装：prepare_native_voice.py --model-dir <GGUF目录>/voice-frontend --download-models --self-test")
     log("物品及品牌问答需要 visual_focus=1。旧机器停止后端后，用项目 Python 运行 new_computer_download/update_native_backend.py --build。")
     log(f"Qwen 独立只读验证：{m0_python} {os.path.join(PROJECT_ROOT, 'verify_toolcall.py')}")

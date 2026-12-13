@@ -12,7 +12,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 QtWidgets = pytest.importorskip("PySide6.QtWidgets")
 from PySide6.QtTest import QTest
-from PySide6.QtCore import QCoreApplication, QEvent
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, Qt
 
 import gui
 from src.utils.config import Config
@@ -52,6 +52,16 @@ class FakeRuntime:
         self.omni_client = None
         self.starts = 0
         self.tasks = None
+        self.brain_model = gui.LOCAL_BRAIN
+
+    def select_brain(self, model):
+        """复用正式的模型授权检查，保持模拟设备隔离。"""
+        from src.omni.desktop_runtime import DesktopRuntime
+        DesktopRuntime.select_brain(self, model)
+
+    def set_task_inputs(self, inputs):
+        """记录清除尚未提交的资料。"""
+        self.task_inputs = inputs
 
     def start(self, config=None):
         """模拟新会话创建并通知 GUI。"""
@@ -597,8 +607,8 @@ def test_bailian_switch_and_consent(window, monkeypatch, tmp_path):
     monkeypatch.setattr(media, "request_camera_permission", lambda *_: pytest.fail("意外探测摄像头"))
     window.backend.state = "stopped"
     window.voice_edit.setText("missing.wav")
-    assert window.backend_combo.currentData() == "gateway"
-    window.backend_combo.setCurrentIndex(window.backend_combo.findData("bailian"))
+    assert window.voice_switch.currentData() == "gateway"
+    window.voice_switch.setValue(1)
     window.source_combo.setCurrentIndex(window.source_combo.findData(True))
     assert window.backend_btn.isHidden() and not window.bailian_btn.isHidden()
     assert not window.transcription_chk.isEnabled() and not window.url_edit.isEnabled()
@@ -612,7 +622,8 @@ def test_bailian_switch_and_consent(window, monkeypatch, tmp_path):
     assert not window.runtime.starts
     window._toggle_run()
     wait_gui(lambda: window.start_btn.text() == "停止语音")
-    assert window.runtime.starts == 1 and not window.backend_combo.isEnabled()
+    assert window.runtime.starts == 1 and not window.voice_switch.isEnabled()
+    assert not window.brain_switch.isEnabled()
     assert not window.bailian_btn.isEnabled() and window.config.bailian_consent
     window._on_backend_change("error", "本地后端已退出")
     assert window.runtime.running
@@ -620,7 +631,7 @@ def test_bailian_switch_and_consent(window, monkeypatch, tmp_path):
     wait_gui(lambda: not window._stopping)
     window._toggle_run()
     assert window.runtime.starts == 1 and not window._collect_config().bailian_consent
-    window.backend_combo.setCurrentIndex(0)
+    window.voice_switch.setValue(0)
     assert not window.backend_btn.isHidden() and window.transcription_chk.isEnabled()
     assert window.voice_edit.text() == "missing.wav" and "masked" not in window.console.toPlainText()
 
@@ -629,7 +640,7 @@ def test_bailian_gui_writes_only_private_file(window, monkeypatch, tmp_path):
     """通过真实 Qt 密码框填写配置，后续打开不显示原密钥，保存不会启动会话。"""
     from src.omni import bailian_config
     monkeypatch.setattr(bailian_config, "CONFIG_PATH", tmp_path / "secrets" / "bailian.json")
-    window.backend_combo.setCurrentIndex(1)
+    window.voice_switch.setValue(1)
     seen = []
 
     def edit(dialog):
@@ -648,3 +659,52 @@ def test_bailian_gui_writes_only_private_file(window, monkeypatch, tmp_path):
     assert len(seen) == 2 and gui.BailianConfig.load().api_key == "private-value"
     assert "private-value" not in repr(window._collect_config()) + window.console.toPlainText()
     assert not window.runtime.starts
+
+
+def test_drag_independent_models_and_cancel(window, monkeypatch, tmp_path):
+    """拖动跨过中档不提前授权，取消回原档，六种组合都独立生效。"""
+    from src.omni import bailian_config
+    monkeypatch.setattr(bailian_config, "CONFIG_PATH", tmp_path / "config.json")
+    approvals = []
+
+    def confirm(model):
+        """只拒绝第二次，验证从 Max 切回云端 35B 时可撤销。"""
+        approvals.append(model)
+        return len(approvals) != 2
+
+    monkeypatch.setattr(window, "_confirm_brain", confirm)
+    gui.BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "private-test").save()
+    window.resize(1100, 700)
+    window.show()
+    QTest.qWait(30)
+    brain, voice = window.brain_switch, window.voice_switch
+    assert not brain.geometry().intersects(voice.geometry())
+    assert not brain.geometry().intersects(window.bailian_btn.geometry())
+    QTest.mousePress(brain, Qt.LeftButton, pos=QPoint(36, 20))
+    QTest.mouseMove(brain, QPoint(148, 20))
+    assert not approvals and 0.5 < brain.position < 1.5
+    QTest.mouseRelease(brain, Qt.LeftButton, pos=QPoint(246, 20))
+    assert approvals == ["qwen4-max"] and window.runtime.brain_model == "qwen4-max"
+    QTest.keyClick(brain, Qt.Key_Left)
+    assert approvals == ["qwen4-max", "qwen4-35b-a3b"] and brain.value() == 2
+    for index, model in enumerate(gui.BRAIN_LABELS):
+        QTest.mouseClick(brain, Qt.LeftButton, pos=QPoint(40 + 94 * index, 20))
+        for option, backend in enumerate(("gateway", "bailian")):
+            QTest.mouseClick(voice, Qt.LeftButton, pos=QPoint(42 + 116 * option, 20))
+            config = window._collect_config()
+            assert config.omni_backend == backend
+            assert config.brain_model == window.runtime.brain_model == model
+            assert window.brain_url_edit.isEnabled() == (index == 0)
+            assert window.url_edit.isEnabled() == (option == 0)
+    assert not window.runtime.starts
+
+
+def test_missing_cloud_brain_key_does_not_switch(window, monkeypatch, tmp_path):
+    """无密钥的云端大脑不会影响已选择的语音。"""
+    from src.omni import bailian_config
+    monkeypatch.setattr(bailian_config, "CONFIG_PATH", tmp_path / "missing.json")
+    monkeypatch.setattr(window, "_confirm_brain", lambda *_: True)
+    window.voice_switch.setValue(1)
+    window.brain_switch.setValue(2)
+    assert window.brain_switch.value() == 0 and window.voice_switch.value() == 1
+    assert "API Key" in window.console.toPlainText()

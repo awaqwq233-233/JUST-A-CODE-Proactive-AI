@@ -3,6 +3,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl, QSaveFile, QIODevice
 from PySide6.QtGui import QDesktopServices, QPixmap, QPainter, QPen, QColor
+from src.brain.model_config import BRAIN_LABELS, CLOUD_MODELS, MODEL
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                                QTreeWidget, QTreeWidgetItem, QPlainTextEdit, QCheckBox,
                                QDialogButtonBox, QFileDialog, QMessageBox)
@@ -120,7 +121,8 @@ class TaskCenter(QDialog):
         """显示目标、计划与当前障碍，不编造完成百分比。"""
         record = next((r for r in self.manager.list() if r['task_id'] == self.selected()), None)
         if record:
-            lines = [record['request'], record['task_id'], record.get('message', ''),
+            brain = BRAIN_LABELS.get(record.get('brain_model', MODEL), '未知型号')
+            lines = [record['request'], 'Qwen4 · ' + brain, record['task_id'], record.get('message', ''),
                      '阶段：' + str(record.get('stage', 0))]
             lines += [f'{i}. {step}' for i, step in enumerate(record.get('plan', []), 1)]
             if record.get('action_request'):
@@ -152,6 +154,11 @@ class TaskCenter(QDialog):
         layout.addWidget(refresh)
         reviewed = QCheckBox('已核对上次结果不明的操作；上方填写实际结果，继续时重新观察')
         layout.addWidget(reviewed)
+        record = next(r for r in self.manager.list() if r['task_id'] == identifier)
+        if record.get('brain_model') in CLOUD_MODELS:
+            label.setText('补充文字将交给原百炼模型，文件和电脑操作仅限本地任务。')
+            for widget in (choose, refresh, reviewed):
+                widget.hide()
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)

@@ -1,6 +1,7 @@
 """工作台会话选项。百炼密钥独立保存在本机，云端授权仅限当前启动。"""
 import os
 from dataclasses import dataclass
+from src.brain.model_config import MODEL
 
 
 @dataclass
@@ -26,6 +27,7 @@ class Config:
     gateway_transcription_enabled: bool = True
     whisper_model_dir: str = os.path.expanduser("~/.cache/jac/models/whisper-small")
     gateway_brain_url: str = "http://127.0.0.1:12345"
+    brain_model: str = MODEL
 
     @classmethod
     def load(cls):

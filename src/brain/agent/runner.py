@@ -91,10 +91,10 @@ class ToolServer(ThreadingHTTPServer):
     """仅监听 IPv4 loopback；所有调用仍由随机凭据和任务身份校验。"""
     daemon_threads = True
 
-    def __init__(self, boundary):
+    def __init__(self, boundary, *, handler=None):
         """为单任务分配临时端口和不可猜测凭据，不使用固定全局权限。"""
         self.boundary, self.token = boundary, secrets.token_urlsafe(32)
-        super().__init__(("127.0.0.1", 0), ToolHandler)
+        super().__init__(("127.0.0.1", 0), handler or ToolHandler)
 
 
 class ToolHandler(BaseHTTPRequestHandler):

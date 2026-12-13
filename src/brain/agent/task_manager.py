@@ -9,7 +9,8 @@ import time
 from .boundary import AgentRefused
 from .durable import DurableTaskRunner, changed_inputs
 from .materials import Materials, read_bytes
-from .task_store import TaskStore, TERMINAL
+from .task_store import TaskStore, TERMINAL, check_brain_inputs
+from ..model_config import CLOUD_MODELS, MODEL
 
 
 class TaskManager:
@@ -70,7 +71,7 @@ class TaskManager:
     def list(self):
         """返回内存中的轻量任务列表，Qt 刷新不重复读取资料正文。"""
         with self.lock:
-            keys = ('task_id', 'request', 'status', 'message', 'report', 'stage', 'plan', 'budget',
+            keys = ('task_id', 'request', 'brain_model', 'status', 'message', 'report', 'stage', 'plan', 'budget',
                     'created_at', 'updated_at', 'changed_inputs', 'notification', 'order', 'action_request', 'action_scope')
             return [copy.deepcopy({k: r[k] for k in keys if k in r})
                     for r in sorted(self.records.values(), key=lambda value: value.get('order', 0))]
@@ -109,6 +110,7 @@ class TaskManager:
                 raise AgentRefused('该任务已有交付清单，不能修改恢复目标；请新建后续任务')
             if inputs and 'actions' in inputs:
                 raise AgentRefused('继续任务不能扩大操作权限，请以明确范围新建任务')
+            check_brain_inputs(record.get('brain_model', MODEL), inputs)
             if record.get('action_request') and time.time() - record['action_request']['created_at'] > 300:
                 record.pop('action_request', None)
                 record.pop('approved_action', None)
@@ -272,6 +274,9 @@ class TaskManager:
                             record['status'] = 'cancelled' if control == 'cancel' else 'paused' if control == 'pause' else 'queued'
                             self.store.save(record)
                         selected = record.get('action_scope', {})
+                        if record['status'] == 'queued' and record.get('brain_model') in CLOUD_MODELS:
+                            record.update(status='paused', message='请先选择原百炼模型，再手动继续任务')
+                            self.store.save(record)
                         if record['status'] == 'queued' and (selected.get('apps') or selected.get('origins')):
                             record.update(status='paused', message='电脑操作任务恢复前请确认继续；执行器将重新观察窗口')
                             self.store.save(record)

@@ -16,7 +16,8 @@ from .materials import Materials, read_bytes
 from .profile import MODEL
 from .routing import cloud_reason
 from .runner import CACHE, serial_task
-from .task_store import digest
+from .task_store import digest, check_brain_inputs
+from ..model_config import CLOUD_MODELS, BRAIN_LABELS
 from .action_tools import NAMES, VOLATILE, RECOVERY, ApprovalRequired, ActionUncertain, action_schemas, execute_action
 from .action_policy import VERSION, LEGACY, scope
 from src.tools.web_search import SearchError
@@ -122,6 +123,8 @@ class DurableTools(AssistantTools):
                     spec['function']['parameters']['properties'].pop('citations')
                     spec['function']['parameters']['required'].remove('citations')
         specs += action_schemas(self.record)
+        if self.record.get('brain_model') in CLOUD_MODELS:
+            specs = [s for s in specs if s['function']['name'] not in {'read_wechat', 'read_wechat_history'}]
         if getattr(self, 'memory_facts', None):
             specs = [spec for spec in specs if spec['function']['name'] not in {'web_search', 'read_web_page'}]
         specs += [schema('plan_task', '保存计划。steps_json示例：["读取资料","汇总","交付"]。criteria_json只支持required_columns字段数组、required_files文件名数组、expected_rows精确数据行数、min_rows最小行数；不确定项省略，用{}也可。',
@@ -318,14 +321,31 @@ class DurableTools(AssistantTools):
 class DurableTaskRunner:
     """一次运行一个有界阶段；由 TaskManager 决定继续、暂停或等待补充。"""
 
-    def __init__(self, store, runner=None, memory_provider=None, desktop_directory=None):
+    def __init__(self, store, runner=None, memory_provider=None, desktop_directory=None, brain_config=None):
         """复用现有本机模型、受控工具与原子产物发布，不安装新运行时。"""
         self.store, self.runner = store, runner or AssistantTaskRunner()
         self.memory_provider = memory_provider
         self.desktop_directory = desktop_directory
+        self.brain_config = brain_config
 
     def run_stage(self, record, should_stop=None, on_tool_result=None, publication_lock=None):
         """从已保存检查点续跑；异常与已完成工具证据分开处理。"""
+        model = record.get('brain_model', MODEL)
+        check_brain_inputs(model, record['inputs'])
+        if model in CLOUD_MODELS:
+            if (scope(record) or record.get('source', {}).get('memory_refs')
+                    or (record.get('checkpoint') or {}).get('paths')):
+                raise AgentRefused('百炼任务不能携带本地记忆、文件或电脑操作范围')
+            if not self.brain_config or self.brain_config()[0] != model:
+                record.update(status='paused', message=f'请切回「{BRAIN_LABELS[model]}」后继续此任务')
+                self.store.save(record)
+                return None
+            original_stop = should_stop
+
+            def should_stop():
+                """切换模型后停止旧云端阶段，不能将上下文改投另一模型。"""
+                return self.brain_config()[0] != model or (original_stop and original_stop())
+
         if record.get('authorization') not in {LEGACY, VERSION}:
             record.update(status='needs_input', message='授权版本不兼容，请重新发布任务')
             self.store.save(record)
@@ -396,8 +416,8 @@ class DurableTaskRunner:
                     action = approved['action']
                     tools.execute(action['tool'], {'operation': action['operation'], 'parameters_json': json.dumps(action['parameters'], ensure_ascii=False)})
                 if tools.finished is None:
-                    brain = self.runner.brain
                     from .production import HarnessBrain, check_installation
+                    brain = HarnessBrain(self.brain_config()[1], model=model) if self.brain_config else self.runner.brain
                     if isinstance(brain, HarnessBrain):
                         check_installation()
                     brain.task_id = record['task_id']
@@ -420,6 +440,8 @@ class DurableTaskRunner:
                             raise ApprovalRequired(record['action_request']['detail']) from error
                         if should_stop and should_stop():
                             raise TaskPause('已保存进度') from error
+                        if model in CLOUD_MODELS and tools.finished is None:
+                            raise TaskPause('百炼任务已暂停，' + str(error)[:240]) from error
                         if tools.unchanged_calls >= 3:
                             raise TaskPause('连续三次仅重复已有结果或计划，任务已暂停') from error
                         if tools.finished is None:
@@ -439,7 +461,7 @@ class DurableTaskRunner:
         except ApprovalRequired as error:
             record.update(status='needs_input', message='需要确认具体操作：' + str(error))
         except TaskPause as error:
-            record.update(status='paused' if tools.unchanged_calls >= 3 or (should_stop and should_stop()) else 'queued', message=str(error))
+            record.update(status='paused' if model in CLOUD_MODELS or tools.unchanged_calls >= 3 or (should_stop and should_stop()) else 'queued', message=str(error))
         except BrainCancelled:
             if references and not tools.memory_guard():
                 record.update(status='needs_input', message='引用的记忆已变化，旧结果未交付；请重新发布任务')
@@ -518,7 +540,7 @@ class DurableTaskRunner:
                     status = 'partial'
                     answer += '\n要交付到桌面，请在任务中心选择“另存 Word”。'
             report = 'J.A.C. 任务报告\n状态：' + status + '\n任务：' + record['request'] + '\n\n' + answer
-            evidence = {'task_id': record['task_id'], 'model': MODEL, 'tools': tools.trace,
+            evidence = {'task_id': record['task_id'], 'model': record.get('brain_model', MODEL), 'tools': tools.trace,
                         'sources': tools.materials.sources, 'read_ranges': tools.read_ranges,
                         'plan': record['plan'], 'acceptance': record['acceptance'], 'verification': verification, 'budget': record['budget']}
             files.update({'report.txt': report.encode('utf-8'),

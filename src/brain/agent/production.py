@@ -14,7 +14,7 @@ from src.brain.lm_studio import BrainCancelled, BrainError, LMStudioClient, chec
 from src.brain.task_runner import BrainTaskRunner
 from src.tools.validation import validate_arguments
 from .boundary import atomic_json
-from ..model_config import harness_output_limit, reasoning_effort
+from ..model_config import CLOUD_MODELS, CONTEXT_LIMIT, harness_output_limit, reasoning_effort
 from .profile import ROOT, MODEL, build_patch
 from .runner import CACHE, ToolServer, child_environment, loaded_context, serial_task, stop_child
 
@@ -211,10 +211,16 @@ class VoiceToolBoundary:
 class HarnessBrain:
     """适配既有大脑接口，所有模型回合只由独立 Harness 执行。"""
 
-    def __init__(self, base_url="http://127.0.0.1:12345", context_reader=None):
-        """保留可注入的本机容量读取器供离线测试，默认核对精确已加载 Qwen。"""
-        self.base_url = LMStudioClient(base_url).base_url
-        self.context_reader = context_reader or (lambda: loaded_context(self.base_url))
+    def __init__(self, base_url="http://127.0.0.1:12345", context_reader=None, *, model=MODEL):
+        """本机核对已加载实例，显式授权百炼时沿用相同上下文预算并跳过 LM Studio。"""
+        self.model = model
+        if model == MODEL:
+            self.base_url = LMStudioClient(base_url).base_url
+            self.context_reader = context_reader or (lambda: loaded_context(self.base_url))
+        elif model in CLOUD_MODELS:
+            self.context_reader = lambda: CONTEXT_LIMIT
+        else:
+            raise ValueError("不支持的大脑模型")
         self.task_id = self.run_dir = self.current_call = self.runtime = None
         self.web_projection = None
 
@@ -233,22 +239,35 @@ class HarnessBrain:
                                      reuse_repeated=domain == "assistant")
         server, process, thread = None, None, None
         try:
+            cloud = self.model in CLOUD_MODELS
+            if cloud:
+                from .bailian import BailianServer
+                from src.omni.bailian_config import BailianConfig
+                if domain not in {"voice", "assistant"}:
+                    raise BrainError("私有记忆仅使用本地大脑")
+                server = BailianServer(boundary, BailianConfig.load(), self.model, steps)
+                endpoint = f"http://127.0.0.1:{server.server_port}/v1"
+            else:
+                server = ToolServer(boundary)
+                endpoint = self.base_url + "/v1"
             persona = system + ("只登记一次工具提议；返回已登记后结束，不重复调用。" if execute is None else "")
             patch = self.run_dir / "jac.patch.json"
-            atomic_json(patch, build_patch(context, self.base_url + "/v1", persona=persona, plugin="production_plugin.mjs"))
+            atomic_json(patch, build_patch(context, endpoint, persona=persona, plugin="production_plugin.mjs", model=self.model))
             plugin_config = self.run_dir / "voice-tools.json"
             atomic_json(plugin_config, {"tools": tools, "max_steps": steps, "session_id": self.task_id,
-                                       "proposal_only": execute is None, "domain": domain, "stop_tool": stop_tool})
+                                       "proposal_only": execute is None, "domain": domain, "stop_tool": stop_tool, "model": self.model})
             config = {"dsh_home": str(self.run_dir / "home"), "profile": "sdk-minimal", "patches": [str(patch)],
-                      "cwd": str(self.run_dir), "runtime_cwd": str(ROOT), "provider": "jac-local", "model": MODEL,
+                      "cwd": str(self.run_dir), "runtime_cwd": str(ROOT),
+                      "provider": "jac-bailian" if cloud else "jac-local", "model": self.model,
                       "reasoning_effort": reasoning_effort(), "max_tokens": harness_output_limit(context), "request_timeout_seconds": min(timeout, 90),
                       "initialize_timeout_seconds": 10, "shutdown_timeout_seconds": 1, "session_id": self.task_id,
                       "prompt": prompt, "production": True}
             atomic_json(self.run_dir / "worker.json", config)
-            server = ToolServer(boundary)
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
             thread.start()
             env = child_environment(boundary, server, context)
+            if cloud:
+                env["JAC_LOCAL_KEY"] = server.model_token
             env["JAC_VOICE_CONFIG"] = str(plugin_config)
             with (self.run_dir / "worker.out").open("wb") as out, (self.run_dir / "worker.err").open("wb") as err:
                 process = subprocess.Popen([str(CACHE / "venv/bin/python"), "-m", "src.brain.agent.worker",
@@ -272,15 +291,17 @@ class HarnessBrain:
                 raise BrainError("Agent 单动作提议未完整登记")
             self.runtime = {key: value for key, value in result.items() if key != "final_response"}
             self.runtime["context_length"] = context
+            self.runtime["model"] = self.model
             return result.get("final_response", ""), boundary.trace
         finally:
             boundary.closed.set()
             if process is not None:
                 stop_child(process)
             if server is not None:
-                server.shutdown()
+                if thread is not None and thread.is_alive():
+                    server.shutdown()
+                    thread.join(timeout=1)
                 server.server_close()
-                thread.join(timeout=1)
 
     def think_with_tools(self, messages, tools, temperature=0, max_tokens=512, should_stop=None):
         """只收集完整单动作提议；外部原执行器在核验后才实际派发。"""
@@ -356,7 +377,7 @@ class JACBrainTaskRunner(BrainTaskRunner):
             self.brain.current_call, self.brain.runtime = None, None
             self.brain.web_projection = None
             self.manifest = {"task_id": self.identity, "source": copy.deepcopy(task_context or {"kind": "explicit_text"}),
-                             "request": task, "scope": fields, "status": "running", "events": [], "model": MODEL}
+                             "request": task, "scope": fields, "status": "running", "events": [], "model": getattr(self.brain, "model", MODEL)}
             atomic_json(self.run_dir / "state.json", self.manifest)
             for key in ("on_tool_result", "on_action_dispatched"):
                 original = options.get(key)

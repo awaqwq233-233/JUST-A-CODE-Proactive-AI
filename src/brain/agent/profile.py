@@ -1,7 +1,7 @@
-"""固定 Harness 版本及本机 Qwen 的最小权限配置。"""
+"""固定 Harness 版本及 Qwen 的最小权限配置。"""
 from pathlib import Path
 
-from ..model_config import MODEL, CONTEXT_LIMIT, harness_output_limit, REASONING_EFFORTS
+from ..model_config import MODEL, CLOUD_MODELS, CONTEXT_LIMIT, harness_output_limit, REASONING_EFFORTS
 
 ROOT = Path(__file__).resolve().parents[3]
 VERSION = "0.2.1rc2"
@@ -9,8 +9,12 @@ TOOLS = ("jac_read_text", "jac_compare_texts", "jac_stage_report")
 
 
 def build_patch(context_length, endpoint="http://127.0.0.1:12345/v1", *, persona=None,
-                plugin="plugin.mjs"):
-    """禁用 shipped minimal 的执行工具，显式装入本地 provider 和专用插件。"""
+                plugin="plugin.mjs", model=MODEL):
+    """只装入本次模型，云端也只允许 SDK 连接父进程的临时本机端口。"""
+    bailian = model in CLOUD_MODELS
+    if not bailian and model != MODEL:
+        raise ValueError("不支持的大脑模型")
+    provider = "jac-bailian" if bailian else "jac-local"
     disabled = ("llm-deepseek", "persistent-bash", "persistent-pwsh", "tool-fs",
                 "tool-working-directory", "terminal-bash", "terminal-pwsh", "pty",
                 "subprocess", "compaction-basic", "image-offload")
@@ -24,15 +28,15 @@ def build_patch(context_length, endpoint="http://127.0.0.1:12345/v1", *, persona
         {"id": "tools", "config": {"mode": "native"}},
         {"insert": [
             {"id": "llm-pi-ai", "name": "@deepseek-ai/dsh-llm-pi-ai", "config": {
-                "providers": {"jac-local": {
+                "providers": {provider: {
                     "api": "openai-completions", "baseURL": endpoint,
                     "apiKeyEnv": "JAC_LOCAL_KEY",
                     "retryPolicy": {"mode": "normal", "maxRetries": 0},
                     "compat": {"supportsStore": False, "supportsDeveloperRole": False,
                                "supportsReasoningEffort": True, "maxTokensField": "max_tokens",
                                "thinkingFormat": "openai"},
-                    "models": [{"id": MODEL, "contextWindow": min(context_length, CONTEXT_LIMIT),
-                                "maxTokens": harness_output_limit(context_length), "input": ["text", "image"],
+                    "models": [{"id": model, "contextWindow": min(context_length, CONTEXT_LIMIT),
+                                "maxTokens": harness_output_limit(context_length), "input": ["text"] if bailian else ["text", "image"],
                                 "reasoningEfforts": REASONING_EFFORTS}]}}}},
             {"id": "jac-tools", "name": str(ROOT / "src/brain/agent" / plugin)},
         ]}]

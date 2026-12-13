@@ -3,9 +3,9 @@
 from pathlib import Path
 
 from PySide6.QtCore import QDir, Qt, QRectF, QSize, QVariantAnimation, QEasingCurve
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QPainterPath
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap, QPainterPath, QPen
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QFrame, QLabel, QPlainTextEdit, QWidget
+from PySide6.QtWidgets import QFrame, QLabel, QPlainTextEdit, QSlider, QWidget
 
 
 QDir.setSearchPaths("jacIcons", [str(Path(__file__).resolve().with_name("icons"))])
@@ -21,6 +21,7 @@ QLabel { border: none; }
 QLabel#brand { color: #192650; font-weight: 700; font-size: 22px; letter-spacing: 1px; }
 QLabel#heading { font-weight: 700; font-size: 25px; }
 QLabel#sectionTitle { font-size: 17px; font-weight: 600; }
+QLabel#modelLabel { color: #354663; font-weight: 600; }
 QLabel#hint, QLabel#session { color: #61718b; font-size: 13px; }
 QLabel#railTitle { color: #78869e; font-size: 12px; padding: 10px 12px 3px; }
 QLabel#separator { background: #e6eaf3; min-height: 1px; max-height: 1px; }
@@ -146,6 +147,100 @@ def panel():
     frame = QFrame()
     frame.setObjectName("panel")
     return frame
+
+
+class ModelSlider(QSlider):
+    """带文字的分档滑块。拖动时仅预览，松手才发出一次模型选择变更。"""
+
+    def __init__(self, title, choices, segment_width):
+        """将稳定模型标识与可读标签分开，保留原生键盘和无障碍滑块操作。"""
+        super().__init__(Qt.Horizontal)
+        self.keys, self.labels = tuple(choices), tuple(choices.values())
+        self.segment_width = segment_width
+        self.position = 0.0
+        self.setRange(0, len(choices) - 1)
+        self.setPageStep(1)
+        self.setAccessibleName(title)
+        self.setAccessibleDescription("、".join(self.labels))
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFixedSize(segment_width * len(choices) + 8, 40)
+        self.animation = QVariantAnimation(self)
+        self.animation.setDuration(155)
+        self.animation.setEasingCurve(QEasingCurve.OutCubic)
+        self.animation.valueChanged.connect(self._move_thumb)
+        self.valueChanged.connect(self._snap)
+
+    def currentData(self):
+        """只返回已提交的选项，拖动经过中间档时不触发授权。"""
+        return self.keys[self.value()]
+
+    def _move_thumb(self, position):
+        """刷新滑块的连续位置，避免在绘制期间改变模型。"""
+        self.position = position
+        self.update()
+
+    def _snap(self, index):
+        """从当前连续位置平滑吸附至选中档位。"""
+        self.animation.stop()
+        if not self.isVisible():
+            self._move_thumb(float(index))
+            return
+        self.animation.setStartValue(self.position)
+        self.animation.setEndValue(float(index))
+        self.animation.start()
+
+    def _position(self, event):
+        """将鼠标横坐标约束于首尾两个档位的中心。"""
+        return max(0.0, min(float(self.maximum()), (event.position().x() - 4) / self.segment_width - .5))
+
+    def mousePressEvent(self, event):
+        """按下后接管拖动，禁用原生滑槽的连续翻页。"""
+        if event.button() == Qt.LeftButton:
+            self.animation.stop()
+            self.setSliderDown(True)
+
+    def mouseMoveEvent(self, event):
+        """指针跨越多个选项时，色块连续跟随。"""
+        if self.isSliderDown():
+            self._move_thumb(self._position(event))
+
+    def mouseReleaseEvent(self, event):
+        """点击或拖放均取最近档位，释放后才允许弹出确认框。"""
+        if event.button() == Qt.LeftButton and self.isSliderDown():
+            self.setSliderDown(False)
+            target = int(self._position(event) + .5)
+            if target == self.value():
+                self._snap(target)
+            else:
+                self.setValue(target)
+
+    def wheelEvent(self, event):
+        """滚动工作区时不误切换计费模型。"""
+        event.ignore()
+
+    def paintEvent(self, event):
+        """分别绘制底轨和滑块内文字，拖动到任意位置时仍保持对比度。"""
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        active = self.isEnabled()
+        painter.setPen(QPen(QColor("#7890ef" if self.hasFocus() else "#d9e0ee"), 1))
+        painter.setBrush(QColor("#e8edf6" if active else "#edf0f6"))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(.5, .5, -.5, -.5), 20, 20)
+        font = self.font()
+        font.setPixelSize(13)
+        font.setWeight(font.Weight.DemiBold)
+        painter.setFont(font)
+        width = self.segment_width
+        thumb = QPainterPath()
+        thumb.addRoundedRect(QRectF(4 + width * self.position, 4, width, 32), 16, 16)
+        for selected in (False, True):
+            if selected:
+                painter.fillPath(thumb, QColor("#405ee5" if active else "#8293c5"))
+                painter.setClipPath(thumb)
+            painter.setPen(QColor("#ffffff" if selected else "#4c6080" if active else "#76869d"))
+            for index, label in enumerate(self.labels):
+                painter.drawText(QRectF(4 + index * width, 4, width, 32), Qt.AlignCenter, label)
+        painter.end()
 
 
 class Reveal(QWidget):

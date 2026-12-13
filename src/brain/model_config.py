@@ -1,7 +1,11 @@
-"""直连客户端和独立 Harness 共用的本机大脑配置，无第三方依赖。"""
+"""直连客户端和独立 Harness 共用的精确模型标识与预算，无第三方依赖。"""
 import os
 
 MODEL = "qwen/qwen4-35b-a3b"
+BAILIAN_35B = "qwen4-35b-a3b"
+BAILIAN_MAX = "qwen4-max"
+CLOUD_MODELS = (BAILIAN_35B, BAILIAN_MAX)
+BRAIN_LABELS = {MODEL: "本地 35B", BAILIAN_35B: "云端 35B", BAILIAN_MAX: "云端 Max"}
 CONTEXT_LIMIT = 15000
 REASONING_EFFORTS = {"off": "none", "low": "low", "high": "high", "xhigh": "xhigh"}
 

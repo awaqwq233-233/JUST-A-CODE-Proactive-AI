@@ -17,6 +17,7 @@ from websockets.exceptions import ConnectionClosed
 from . import realtime_protocol as protocol
 from .media import LiveDevices
 from .voice_client import GatewayCallbacks, VoiceClient
+from src.brain.model_config import MODEL
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PROMPT = (
@@ -46,7 +47,7 @@ class GatewayClient(VoiceClient):
                  context_provider=None, device_factory=LiveDevices, retry_limit=3, drain_seconds=8,
                  transcription_enabled=False, whisper_model_dir=None,
                  brain_url="http://127.0.0.1:12345", pipeline_factory=None, task_submitter=None,
-                 memory_provider=None, phone_usb=False):
+                 memory_provider=None, phone_usb=False, brain_model=MODEL):
         """仅配置客户端，不打开设备；默认在视频会话上限前 60 秒主动重建。"""
         self.url = protocol.gateway_url(url, "video")
         super().__init__(callbacks=callbacks, consent_devices=consent_devices, input_device=input_device,
@@ -62,6 +63,7 @@ class GatewayClient(VoiceClient):
                 "感知回复本身不执行电脑操作；只有明确启用的任务通道能执行已支持任务。", TASK_PROMPT)
         self.transcription_enabled, self.whisper_model_dir = transcription_enabled, whisper_model_dir
         self.brain_url, self.pipeline_factory = brain_url, pipeline_factory
+        self.brain_model = brain_model
         self._pipeline = None
         self.task_submitter = task_submitter
         self._speech = None
@@ -418,6 +420,8 @@ class GatewayClient(VoiceClient):
                 factory = self.pipeline_factory or TaskPipeline
                 self._pipeline = factory(self.callbacks, self.whisper_model_dir or DEFAULT_MODEL_DIR, self.brain_url)
                 self._pipeline.perception_only = self.phone_usb
+                if not self.phone_usb and self.brain_model != MODEL:
+                    self._pipeline.brain_model = self.brain_model
                 if self.memory_provider is not None and not self.phone_usb:
                     self.memory = self.memory_provider()
                     self._pipeline.memory = self.memory

@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout,
     QScrollArea, QStackedWidget, QLineEdit, QFileDialog, QSplitter, QDialog, QDialogButtonBox, QMessageBox)
 
 from src.utils.config import Config
+from src.brain.model_config import MODEL as LOCAL_BRAIN, BRAIN_LABELS, CLOUD_MODELS
 from src.omni.desktop_runtime import DesktopRuntime
 from src.omni.backend_control import BackendController, load_profile, save_profile
 from src.omni.bailian_config import BailianConfig, MODEL
@@ -22,7 +23,7 @@ from src.omni.bailian_protocol import VOICE
 from src.utils.context import SharedContext
 
 from src.omni.dialogue import voice_event
-from src.omni.workbench import (LIGHT_QSS, ConversationLog, Reveal, RoundedVideoLabel,
+from src.omni.workbench import (LIGHT_QSS, ConversationLog, ModelSlider, Reveal, RoundedVideoLabel,
                                 glyph, panel, set_icon)
 
 TECH_QSS = LIGHT_QSS
@@ -103,7 +104,7 @@ class _QtLogHandler(logging.Handler):
 class AssistantDialog(QDialog):
     """显式任务和资料范围入口；不扫描用户目录，不把附件持久化到配置。"""
 
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, brain_model=LOCAL_BRAIN):
         """创建可选文字任务、资料文件和粘贴区，微信会话由本句完整名称限定。"""
         super().__init__(parent)
         self.setWindowTitle('任务与资料')
@@ -112,22 +113,31 @@ class AssistantDialog(QDialog):
         self.action_scope = None
         layout = QVBoxLayout(self)
         hint = QLabel('发布任务，或只选择资料后用语音下达任务。\n微信直读请在任务中写明“微信”和完整会话名；只读取已加载消息。')
+        cloud = brain_model in CLOUD_MODELS
+        if cloud:
+            hint.setText(f'Qwen4 · {BRAIN_LABELS[brain_model]}　任务、粘贴文字与必要工具结果将发给百炼。\n'
+                         '如需处理文件、微信、长期记忆或电脑操作范围，请先切回本地 35B。')
         hint.setWordWrap(True)
         layout.addWidget(hint)
         self.task = QPlainTextEdit()
         self.task.setPlaceholderText('例如：比较两份资料的差异并生成报告；或总结微信“完整群名”的已加载消息')
+        if cloud:
+            self.task.setPlaceholderText('例如：请把下面的文字整理成三条要点')
         self.task.setMaximumHeight(110)
         layout.addWidget(self.task)
         self.action_button = QPushButton('设置本次电脑操作范围（可选）')
+        self.action_button.setHidden(cloud)
         self.action_button.clicked.connect(self.choose_actions)
         layout.addWidget(self.action_button)
         buttons = QHBoxLayout()
         for label, handler in [('选择文件', self.choose_files), ('选择目录', self.choose_directory), ('清除资料', self.clear_inputs)]:
             button = QPushButton(label)
+            button.setHidden(cloud and label != '清除资料')
             button.clicked.connect(handler)
             buttons.addWidget(button)
         layout.addLayout(buttons)
         self.sources = QLabel('尚未选择文件')
+        self.sources.setHidden(cloud)
         self.sources.setWordWrap(True)
         layout.addWidget(self.sources)
         self.pasted = QPlainTextEdit()
@@ -205,6 +215,7 @@ class MainWindow(QMainWindow):
         self._transcript_received.connect(self._append_transcript, Qt.QueuedConnection)
         self._task_received.connect(self._append_task, Qt.QueuedConnection)
         self.runtime = DesktopRuntime(context=self.context, on_state_change=self._on_state_change)
+        self.runtime.brain_url = config.gateway_brain_url
         self.runtime.text_callback = self._reply_received.emit
         self.runtime.reply_finished_callback = self._reply_finished.emit
         self.runtime.transcript_callback = self._transcript_received.emit
@@ -264,17 +275,6 @@ class MainWindow(QMainWindow):
         self.state_pill = self._label("● 已停止", "statePill")
         header.addWidget(self.state_pill, 0, Qt.AlignVCenter)
         header.addStretch()
-        self.backend_combo = QComboBox()
-        self.backend_combo.setAccessibleName("语音服务")
-        self.backend_combo.addItem("本地 · MiniCPM", "gateway")
-        self.backend_combo.addItem("云端 · 百炼实时语音", "bailian")
-        self.backend_combo.setCurrentIndex(int(self.config.omni_backend == "bailian"))
-        header.addWidget(self.backend_combo)
-        self.bailian_btn = QPushButton("百炼配置")
-        set_icon(self.bailian_btn, "settings")
-        self.bailian_btn.clicked.connect(self._edit_bailian)
-        header.addWidget(self.bailian_btn)
-        self._controls.extend([self.backend_combo, self.bailian_btn])
         self.backend_btn = QPushButton("启动后端")
         self.backend_btn.setObjectName("backend")
         set_icon(self.backend_btn, "backend")
@@ -287,7 +287,25 @@ class MainWindow(QMainWindow):
         self.start_btn.clicked.connect(self._toggle_run)
         header.addWidget(self.start_btn)
         root.addLayout(header)
-        root.addSpacing(20)
+        root.addSpacing(14)
+        models = QHBoxLayout()
+        models.setSpacing(10)
+        models.addWidget(self._label("语音", "modelLabel"))
+        self.voice_switch = ModelSlider("语音服务", {"gateway": "本地 MiniCPM", "bailian": "云端 百炼"}, 116)
+        self.voice_switch.setValue(int(self.config.omni_backend == "bailian"))
+        models.addWidget(self.voice_switch)
+        models.addSpacing(16)
+        models.addWidget(self._label("大脑 · Qwen4", "modelLabel"))
+        self.brain_switch = ModelSlider("Qwen4 大脑", BRAIN_LABELS, 94)
+        models.addWidget(self.brain_switch)
+        models.addStretch()
+        self.bailian_btn = QPushButton("百炼配置")
+        set_icon(self.bailian_btn, "settings")
+        self.bailian_btn.clicked.connect(self._edit_bailian)
+        models.addWidget(self.bailian_btn)
+        self._controls.extend([self.voice_switch, self.brain_switch, self.bailian_btn])
+        root.addLayout(models)
+        root.addSpacing(16)
 
         body = QHBoxLayout()
         body.setSpacing(0)
@@ -314,7 +332,9 @@ class MainWindow(QMainWindow):
         self.diagnostics_btn.toggled.connect(self.log_drawer.expand)
         self.settings_btn.toggled.connect(self._toggle_panel)
         self.source_combo.currentIndexChanged.connect(self._sync_source_controls)
-        self.backend_combo.currentIndexChanged.connect(self._sync_source_controls)
+        self.voice_switch.valueChanged.connect(self._sync_source_controls)
+        self.brain_switch.valueChanged.connect(self._select_brain)
+        self.brain_url_edit.editingFinished.connect(self._apply_brain_url)
         self._sync_source_controls()
 
     def _build_rail(self):
@@ -619,16 +639,20 @@ class MainWindow(QMainWindow):
 
     def _sync_source_controls(self):
         """切换服务时保留另一条路径的设置，不允许会话中途切换设备或模型。"""
-        cloud = self.backend_combo.currentData() == "bailian"
+        cloud = self.voice_switch.currentData() == "bailian"
+        cloud_brain = self.brain_switch.currentData() in CLOUD_MODELS
         self.backend_btn.setVisible(not cloud)
-        self.bailian_btn.setVisible(cloud)
         self.local_voice_panel.setVisible(not cloud)
         self.cloud_voice_note.setVisible(cloud)
         self.clear_websites_btn.setEnabled(not cloud)
-        for widget in (self.url_edit, self.brain_url_edit, self.transcription_chk):
-            widget.setEnabled(not cloud and self.backend_combo.isEnabled())
+        for widget in (self.url_edit, self.transcription_chk):
+            widget.setEnabled(not cloud and self.voice_switch.isEnabled())
+        self.brain_url_edit.setEnabled(not cloud_brain and self.brain_switch.isEnabled())
+        self.voice_switch.setToolTip(MODEL if cloud else "本机 Gateway · MiniCPM-o-4_5")
+        self.brain_switch.setToolTip("任务模型 · " + self.brain_switch.currentData() +
+                                     "\n本地 35B 由 LM Studio 提供，云端 35B A3B 和 Max 由百炼提供。")
         owned = hasattr(self, "backend") and self.backend.owned
-        self.backend_config_btn.setEnabled(not cloud and self.backend_combo.isEnabled() and not owned)
+        self.backend_config_btn.setEnabled(not cloud and self.voice_switch.isEnabled() and not owned)
         self.start_btn.setToolTip("确认云端传输后连接百炼，按实际用量计费" if cloud else "开启所选输入设备和耳机播放")
         phone = self.source_combo.currentData()
         for widget in (self.input_device_combo, self.camera_spin, self.video_enabled_chk):
@@ -638,6 +662,43 @@ class MainWindow(QMainWindow):
         self.transcription_chk.setToolTip("按开口时的手机画面回答视觉问题" if phone else "开启本地转写及受限电脑任务")
         if hasattr(self, "backend"):
             self._update_status()
+
+    def _apply_brain_url(self):
+        """让本地文字任务使用界面地址，无须先开麦克风。"""
+        self.runtime.brain_url = self.brain_url_edit.text().strip()
+
+    def _select_brain(self, index):
+        """仅在确认具体计费模型后更改任务路由，取消或缺少凭据时恢复原档。"""
+        model = self.brain_switch.currentData()
+        previous = self.runtime.brain_model
+        if model == previous:
+            return
+        try:
+            if model in CLOUD_MODELS and not self._confirm_brain(model):
+                return
+            self.runtime.select_brain(model)
+            self.config.brain_model = model
+        except ValueError as error:
+            self.console.appendPlainText(str(error))
+        finally:
+            if self.runtime.brain_model != model:
+                self.brain_switch.setValue(self.brain_switch.keys.index(previous))
+            self._sync_source_controls()
+
+    def _confirm_brain(self, model):
+        """语音和任务单独授权，说明文字、工具结果和用量范围。"""
+        box = QMessageBox(self)
+        box.setWindowTitle("切换 Qwen4 大脑")
+        box.setText(f"使用百炼 {model} 处理新任务？")
+        box.setInformativeText("百炼按用量计费，多步任务可能多次调用。任务文字、粘贴资料、补充说明和必要工具结果"
+                               "会发送给百炼。本地语音启用电脑任务时，也包括明确任务的转写。\n\n"
+                               "本地文件、微信和长期记忆不会随任务上传。切换会清空待用资料，原云端任务将暂停。")
+        accept = box.addButton("使用" + BRAIN_LABELS[model], QMessageBox.AcceptRole)
+        box.setDefaultButton(box.addButton("取消", QMessageBox.RejectRole))
+        box.exec()
+        accepted = box.clickedButton() is accept
+        box.deleteLater()
+        return accepted
 
     def _edit_bailian(self):
         """只在用户打开配置时读取本机文件，密钥输入框不回填明文。"""
@@ -650,8 +711,8 @@ class MainWindow(QMainWindow):
         dialog.setWindowTitle("百炼配置")
         dialog.setMinimumWidth(470)
         layout = self._panel_layout(dialog, 24)
-        layout.addWidget(self._label("百炼实时语音", "sectionTitle"))
-        layout.addWidget(self._label(f"{MODEL}  ·  {VOICE}", "hint"))
+        layout.addWidget(self._label("语音和大脑共用百炼配置", "sectionTitle"))
+        layout.addWidget(self._label(f"语音　{MODEL}  ·  {VOICE}\n大脑　" + "  ·  ".join(CLOUD_MODELS), "hint"))
         host = QLineEdit(saved.api_host)
         host.setPlaceholderText("业务空间 ID.cn-beijing.maas.aliyuncs.com")
         key = QLineEdit()
@@ -715,8 +776,8 @@ class MainWindow(QMainWindow):
         self.backend_btn.setText(label)
         self.backend_btn.setEnabled(state not in {'stopping', 'external'})
         self.backend_btn.setToolTip(detail)
-        local = self.backend_combo.currentData() == "gateway"
-        self.backend_config_btn.setEnabled(local and not self.backend.owned and self.backend_combo.isEnabled())
+        local = self.voice_switch.currentData() == "gateway"
+        self.backend_config_btn.setEnabled(local and not self.backend.owned and self.voice_switch.isEnabled())
         if state == 'error' and local:
             self.console.appendPlainText(detail)
             self.diagnostics_btn.setChecked(True)
@@ -959,7 +1020,7 @@ class MainWindow(QMainWindow):
 
     def _assistant_dialog(self):
         """发布显式文字任务或设置下一项语音任务资料，执行仍由后台负责。"""
-        dialog = AssistantDialog(self)
+        dialog = AssistantDialog(self, brain_model=self.brain_switch.currentData())
         if dialog.exec() != QDialog.Accepted:
             return
         text, inputs = dialog.task.toPlainText().strip(), dialog.inputs()
@@ -1120,7 +1181,7 @@ class MainWindow(QMainWindow):
 
     def _update_status(self):
         """用单个状态胶囊表达启停、重连和听说阶段。"""
-        cloud = self.backend_combo.currentData() == "bailian"
+        cloud = self.voice_switch.currentData() == "bailian"
         state = getattr(self.runtime, "state", "ready" if self.runtime.running else "stopped")
         labels = {"connecting": "连接中", "reconnecting": "重连中 · 采集暂停", "ready": "聆听中",
                   "closed": "会话已关闭", "error": "连接异常", "stopped": "已停止"}
@@ -1352,7 +1413,8 @@ class MainWindow(QMainWindow):
 
     def _collect_config(self):
         """收集真实生效的 Gateway 参数，保留未在界面暴露的配置。"""
-        return replace(self.config, omni_enabled=True, omni_backend=self.backend_combo.currentData(),
+        return replace(self.config, omni_enabled=True, omni_backend=self.voice_switch.currentData(),
+            brain_model=self.brain_switch.currentData(),
             bailian_consent=False,
             gateway_consent_devices=True, gateway_phone_usb=self.source_combo.currentData(),
             gateway_input_device=self.input_device_combo.currentData(),

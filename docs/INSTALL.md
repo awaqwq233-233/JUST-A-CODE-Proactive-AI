@@ -701,12 +701,24 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 <a id="bailian"></a>
 
-## 百炼实时语音（可选）
+## 百炼实时语音和 Qwen4 大脑（可选）
+
+两个滑块分别控制语音会话和任务推理。普通启动默认本地。停下语音再切换。需要云端时，在同一业务空间为所选型号开启模型调用，检查密钥的授权范围。共用一份「百炼配置」，只填域名和密钥。
+
+| 大脑档位 | 精确模型 | 部署 |
+|---|---|---|
+| 本地 35B | `qwen/qwen4-35b-a3b` | LM Studio 加载 35B A3B，默认端口 12345，见本页第 11 节 |
+| 云端 35B | `qwen4-35b-a3b` | 百炼按量计费，任务推理无需启动 LM Studio |
+| 云端 Max | `qwen4-max` | 同一空间独立授权，按所选型号计费 |
+
+两个云端档位使用[百炼 Chat Completions](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope)。[官方模型能力](https://help.aliyun.com/zh/model-studio/text-generation-model)包含工具调用。保留安装器的独立 Harness 环境。选择云端大脑并确认后，通过「任务与资料」直接发布文字任务，或使用 Mac 本地语音的任务通道。多步任务可能产生多次调用。新任务只传任务原文、主动粘贴或补充的文字和必要工具结果，包括允许的系统状态或公开搜索结果。本地文件、目录、微信、持续记忆和电脑操作范围请用本地档。切换会清除待用资料，已提交的任务绑定原型号；重启后需选回同一个云端档，在「任务中心」手动继续。模型故障时不会自动换档。
+
+云端语音及手机输入只承担对话和感知，另选大脑仍可从工作台独立提交任务。以下步骤适用于实时语音。
 
 **需要准备的内容**。已有 Gateway 客户端环境可直接使用。新电脑完成[首页前两步](../README.md#install)，手机输入另装 `--only phone` 并完成 [USB 调试授权](#phone-usb)。复用已固定的 `websockets==16.0` 等依赖。选择百炼时无需构建本地 Metal 后端、准备参考音或运行 LM Studio。
 
 1. 在百炼控制台选择已开通 [qwen3.8-omni-flash-realtime](https://help.aliyun.com/zh/model-studio/qwen3-8-omni-flash-realtime) 的北京或新加坡业务空间，复制该空间的 **API Host** 和对应 **API Key**。请填写专属域名，例如 `llm-xxx.cn-beijing.maas.aliyuncs.com`，其中 `llm-xxx` 换成自己的业务空间 ID。新加坡域名以 `.ap-southeast-1.maas.aliyuncs.com` 结尾。不要带 `https://`、端口或路径。[官方接入地址和鉴权](https://help.aliyun.com/zh/model-studio/omni-realtime-websocket-access) · [业务空间 ID](https://help.aliyun.com/zh/model-studio/obtain-the-app-id-and-workspace-id)
-2. 正常打开工作台，顶部选择「云端 · 百炼实时语音」，点击「百炼配置」，填写以上两项并「保存到本机」。保存只检查格式，不联网。密钥输入框再次打开时留空可保留原值。也可直接编辑项目根目录下的 `secrets/bailian.json`，两个 JSON 字符串字段分别为 `api_host` 和 `api_key`。该文件是本机明文凭据，Git 已忽略整个 `secrets/` 目录，切勿分享或提交。GUI 在 macOS 新建文件的权限为 `0600`。移除配置可在停止语音后将两个字段值清空。
+2. 打开工作台，将「语音」滑至「云端 百炼」，点击「百炼配置」，填写以上两项并保存。保存只检查格式，不联网。密钥输入框再次打开时留空可保留原值。也可直接编辑项目根目录下的 `secrets/bailian.json`，两个 JSON 字符串字段分别为 `api_host` 和 `api_key`。该文件是本机明文凭据，Git 已忽略整个 `secrets/` 目录，切勿分享或提交。GUI 在 macOS 新建文件的权限为 `0600`。移除配置可在停止语音后将两个字段值清空。
 3. 选择 Mac 或 USB 手机输入，选定耳机作为输出。只发声音时用 Mac 输入并取消「设置 → 设备 → 启用摄像头」。手机模式同时使用后摄和手机麦克风。点击「启动语音」并同意云传输后开始连接。**麦克风音频会持续上传，包括静音和环境声。** 视频开启时，每个检测到的语音起点还会尝试上传一帧 JPEG。百炼可能按用量计费。客户端不保存原始音视频，不把本地记忆、参考音、任务或资料作为上下文发送。
 4. 「停止语音」后可切回本地，重新启动百炼须再次确认。默认启动仍选本地。百炼使用 Tina 音色和云端转写，语音只用于对话与画面问答。断线时暂停采集、有限次重连，不向另一模型转发，不恢复上一连接的聊天记录。
 

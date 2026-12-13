@@ -16,6 +16,7 @@ from .dialogue import (focused_question, greeting_answer, noise_transcript,
 from .transcription_worker import WhisperProcess, DEFAULT_MODEL_DIR
 from src.tools.search_query import web_instruction
 from src.tools.local_intents import local_instruction, is_local_request, SCOPE_PROMPT
+from src.brain.model_config import MODEL, CLOUD_MODELS
 
 
 @dataclass
@@ -239,6 +240,7 @@ class TaskPipeline:
                  decoder_factory=WhisperProcess, runner_factory=None):
         """仅创建有界缓冲，网络和模型初始化发生在 start 或任务线程。"""
         self.callbacks, self.brain_url = callbacks, brain_url
+        self.brain_model = MODEL
         self.decoder = decoder_factory(model_dir)
         self.perception_only = False
         self.frame_at = None
@@ -273,7 +275,10 @@ class TaskPipeline:
     def start(self):
         """后台完成资源/模型就绪，启动三个有界处理线程。"""
         from src.brain.lm_studio import LMStudioClient
-        LMStudioClient(self.brain_url)  # 仅校验本机地址，不探测或加载大脑。
+        if self.brain_model == MODEL:
+            LMStudioClient(self.brain_url)  # 仅校验本机地址，不探测或加载大脑。
+        elif self.brain_model not in CLOUD_MODELS or self.assistant_submitter is None:
+            raise ValueError("云端大脑须由工作台选择并授权")
         if not self.perception_only and self.runner_factory is None:
             from src.brain.agent.production import check_installation
             check_installation()
@@ -824,8 +829,11 @@ class TaskPipeline:
                     self._notify("running", {"id": utterance.identifier})
                 if not clarification and runner is None:
                     if self.runner_factory is None:
-                        from src.brain.agent.production import JACBrainTaskRunner
-                        runner = JACBrainTaskRunner(self.brain_url)
+                        from src.brain.agent.production import HarnessBrain, JACBrainTaskRunner
+                        if self.brain_model == MODEL:
+                            runner = JACBrainTaskRunner(self.brain_url)
+                        else:
+                            runner = JACBrainTaskRunner(brain=HarnessBrain(model=self.brain_model))
                     else:
                         runner = self.runner_factory()
                 def tool_result(entry):

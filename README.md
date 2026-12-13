@@ -60,7 +60,9 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 .cache/m0/venv/bin/python main.py --gui --backend bailian
 ```
 
-在顶部「百炼配置」填写同一业务空间的 API Host 与 API Key。保存只写入本机已忽略的 `secrets/bailian.json`。点击「启动语音」并同意后，客户端持续发送麦克风音频，启用视频时每次检测到说话还会尝试发送一张开口时的画面。使用百炼可能产生费用。[配置、传输范围及排查](docs/INSTALL.md#bailian)
+工作台的**语音**滑块可选本地 MiniCPM 或云端百炼。**大脑 · Qwen4** 滑块可选本地 35B A3B、云端 35B A3B 或云端 Max。两项独立，默认本地。不打开麦克风也能从「任务与资料」发布文字任务。
+
+在「百炼配置」填写同一业务空间的 API Host 与 API Key，三种云端模型共用已忽略的 `secrets/bailian.json`。云端任务经确认后会发送任务文字、粘贴资料和必要工具结果。云端语音另行确认，启动后持续发送麦克风音频，启用视频时会尝试发送开口帧。百炼按实际用量计费。[配置、传输范围及排查](docs/INSTALL.md#bailian)
 
 ### 3. 在仓库外准备固定后端
 

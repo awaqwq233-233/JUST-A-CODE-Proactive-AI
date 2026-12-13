@@ -14,9 +14,20 @@ from uuid import uuid4
 
 from .boundary import AgentRefused, open_directory
 from .profile import ROOT
+from ..model_config import CLOUD_MODELS, MODEL
 
 TERMINAL = {'completed', 'partial', 'cancelled', 'deferred', 'failed'}
 MAX_STATE = 128 * 1024 * 1024
+
+
+def check_brain_inputs(model, inputs):
+    """新任务和补充资料共用同一限制，云端仅允许直接提供的文字。"""
+    if model == MODEL:
+        return
+    if model not in CLOUD_MODELS:
+        raise AgentRefused("未知的大脑模型，请重新选择")
+    if any(value for key, value in (inputs or {}).items() if key != "text"):
+        raise AgentRefused("文件、目录和电脑操作范围仅供本地大脑使用，请切回本地 35B")
 
 
 def digest(value):
@@ -93,9 +104,14 @@ class TaskStore:
             raise AgentRefused('任务文字须为2–4000字')
         from .action_policy import authorize, VERSION
         inputs = dict(inputs or {})
+        source = dict(source or {'kind': 'gui'})
+        model = source.pop('brain_model', MODEL)
+        check_brain_inputs(model, inputs)
+        if model in CLOUD_MODELS and source.get('memory_refs'):
+            raise AgentRefused('百炼任务不能引用本地记忆')
         selected = authorize(inputs.pop('actions', None))
         record = {'version': 1, 'task_id': 'jac-' + uuid4().hex, 'request': task.strip(),
-                  'source': source or {'kind': 'gui'}, 'inputs': inputs or {}, 'status': 'queued',
+                  'source': source, 'brain_model': model, 'inputs': inputs or {}, 'status': 'queued',
                   'created_at': time.time(), 'order': time.time_ns(), 'control': None,
                   'budget': {'seconds': 1800, 'calls': 120, 'used_seconds': 0.0, 'used_calls': 0},
                   'stage': 0, 'failures': 0, 'stalls': 0, 'checkpoint': None, 'pending': None,

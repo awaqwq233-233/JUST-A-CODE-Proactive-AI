@@ -9,6 +9,7 @@ from .bailian_client import BailianClient
 from .bailian_config import BailianConfig
 from .dialogue import voice_event
 from src.utils.context import SharedContext
+from src.brain.model_config import MODEL, CLOUD_MODELS
 
 
 class DesktopCallbacks(GatewayCallbacks):
@@ -93,6 +94,7 @@ class GatewayRuntime:
         self.application_closing = threading.Event()
         self.tasks = None
         self.brain_url = "http://127.0.0.1:12345"
+        self.brain_model = MODEL
         self._assistant_thread = None
         self._assistant_cancel = threading.Event()
         self._assistant_lock = threading.RLock()
@@ -148,6 +150,8 @@ class GatewayRuntime:
         cloud = config.omni_backend == "bailian"
         if cloud and not config.bailian_consent:
             raise ValueError("请先明确同意向百炼发送本次会话的音画")
+        if config.brain_model != self.brain_model:
+            raise ValueError("大脑选择已变化，请在工作台重新确认")
         self.voice_name = "百炼" if cloud else "Gateway"
         media = dict(callbacks=DesktopCallbacks(self), phone_usb=config.gateway_phone_usb,
                      consent_devices=True, input_device=config.gateway_input_device,
@@ -165,6 +169,7 @@ class GatewayRuntime:
                     context_provider=self._memory_context,
                     transcription_enabled=config.gateway_transcription_enabled,
                     whisper_model_dir=config.whisper_model_dir, brain_url=config.gateway_brain_url,
+                    brain_model=self.brain_model,
                     task_submitter=self.accept_voice_task, memory_provider=self.start_memory, **media)
             self.running = self.omni_mode = True
             if not self.omni_client.start(timeout=180):
@@ -207,12 +212,22 @@ class GatewayRuntime:
         return bool(pipeline and pipeline.forget_websites())
 
     def set_task_inputs(self, inputs):
-        """GUI选择的资料只用于下一项任务，不写入长期配置或云端。"""
+        """仅为下一项任务保留资料，切换模型时清除，避免带入另一条路径。"""
         pipeline = getattr(self.omni_client, '_pipeline', None)
         if pipeline:
             pipeline.set_task_inputs(inputs)
         else:
             self.task_inputs = inputs
+
+    def select_brain(self, model):
+        """GUI 确认后立即切换新任务的模型，已提交任务仍绑定原模型。"""
+        if model != MODEL:
+            if model not in CLOUD_MODELS:
+                raise ValueError("未知的大脑模型")
+            BailianConfig.load().validate()
+        if model != self.brain_model:
+            self.set_task_inputs({})
+            self.brain_model = model
 
     def start_tasks(self):
         """建立与语音独立的任务管理器，允许不打开设备时恢复和执行任务。"""
@@ -223,12 +238,10 @@ class GatewayRuntime:
                 from src.brain.agent.task_manager import TaskManager
                 from src.brain.agent.task_store import TaskStore
                 from src.brain.agent.durable import DurableTaskRunner
-                from src.brain.agent.assistant import AssistantTaskRunner
-                from src.brain.agent.production import HarnessBrain
                 from PySide6.QtCore import QStandardPaths
                 store = TaskStore()
-                self.tasks = TaskManager(store, DurableTaskRunner(store,
-                    AssistantTaskRunner(HarnessBrain(self.brain_url)), memory_provider=self.start_memory,
+                self.tasks = TaskManager(store, DurableTaskRunner(store, memory_provider=self.start_memory,
+                    brain_config=lambda: (self.brain_model, self.brain_url),
                     desktop_directory=QStandardPaths.writableLocation(QStandardPaths.DesktopLocation)), self._managed_event)
             self.tasks.start()
         return self.tasks
@@ -242,11 +255,19 @@ class GatewayRuntime:
 
     def accept_voice_task(self, text, inputs=None, source=None):
         """仅接受语音管线已核验的完整任务，不重新解析或扩大原句授权。"""
+        return self._submit_selected(text, inputs, source or {'kind': 'voice'}, self.brain_model)
+
+    def _submit_selected(self, text, inputs, source, model):
+        """锁定提交时的具体型号，云端不接收任何长期记忆引用。"""
+        source = dict(source, brain_model=model)
+        if model in CLOUD_MODELS:
+            source.pop('memory_refs', None)
         return self.start_tasks().submit(text, inputs, source)
 
     def submit_task(self, text, inputs=None):
         """GUI文字任务进入持久化队列，停止语音不影响执行。"""
         selected = inputs if inputs is not None else self.task_inputs
+        model = self.brain_model
         memory = self.start_memory()
 
         def after_memory(result):
@@ -257,13 +278,13 @@ class GatewayRuntime:
                 self._memory_event('memory_answer', {'managed': True, 'answer': result.get('answer', '')})
                 return
             try:
-                self.start_tasks().submit(text, selected, {'kind': 'gui', 'memory_refs': [
-                    {'id': fact['id'], 'revision': fact['revision']} for fact in result.get('facts', [])]})
+                self._submit_selected(text, selected, {'kind': 'gui', 'memory_refs': [
+                    {'id': fact['id'], 'revision': fact['revision']} for fact in result.get('facts', [])]}, model)
             except Exception as error:
                 DesktopCallbacks(self).on_task_event('rejected', {'answer': str(error)})
         try:
             from .task_pipeline import route_task
-            memory.offer(text, {'kind': 'gui', 'task': bool(route_task(text))}, after_memory)
+            memory.offer(text, {'kind': 'gui', 'task': model in CLOUD_MODELS or bool(route_task(text))}, after_memory)
             self.task_inputs = {}
             return True
         except Exception as error:
