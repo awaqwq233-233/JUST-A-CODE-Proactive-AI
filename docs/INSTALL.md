@@ -728,4 +728,6 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 .cache/m0/venv/bin/python main.py --backend bailian --consent-devices --consent-cloud --phone-usb --sessions 1 --session-seconds 30
 ```
 
-**排查与验收**。缺少凭据时先检查「百炼配置」。鉴权失败核对地域、业务空间和模型权限，额度或限流错误在百炼控制台排查。连接日志和终端统计不保存凭据。终端默认报告在 `output/m1/bailian.json`，含收到的用量计数，账单以控制台为准。真实验收时依次核对云端转写、耳机出声、对准 A 开口后转向 B、播报时插话、停止后采集释放。当前只完成了离线模拟，待实际账号和设备验证。
+**排查与验收**。客户端会自动将 API Host 拼成完整的 WSS 地址。收到 `session.created` 后仍须等待 `session.updated`。遇到 `Model.AccessDenied`，请由超级管理员在对应业务空间的「模型列表」核对目标模型的「模型调用」开关，另查 API Key 的自定义模型范围。[百炼权限管理](https://help.aliyun.com/zh/model-studio/permission-management-overview)
+
+连接日志和终端统计不保存凭据。终端默认报告在 `output/m1/bailian.json`，含收到的用量计数，账单以控制台为准。真实验收时依次核对云端转写、耳机出声、对准 A 开口后转向 B、播报时插话、停止后采集释放。最新进展见[开发计划](PLAN.md)。
