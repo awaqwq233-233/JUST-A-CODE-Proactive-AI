@@ -2,7 +2,7 @@
 
 A local-first multimodal assistant that can observe, listen, and decide when to speak. The current release is a Mac desktop prototype. The confirmed roadmap starts with a chest-mounted Xiaomi MIX 2S and two voice paths, followed by wired DIY glasses and field trials. Screen-aware Mac task execution is a later extension. The installation commands below deploy the existing desktop release on Apple Silicon. [Roadmap](docs/PLAN.md) · [Setup guide](docs/INSTALL.md)
 
-J.A.C. 的目标是随身主动 AI 管家。你看向一件展品时可以直接问“这是什么”。未来，助手也可以先静默核对，等合适的时机讲一句。当前 **Mac 桌面原型** 默认使用本地 MiniCPM，另有 Qwen4 工具任务和长期记忆。工作台可选[百炼实时语音](docs/INSTALL.md#bailian)，云端适配器已做离线验证，实际服务与真人体验待验。
+J.A.C. 的目标是随身主动 AI 管家。你看向一件展品时可以直接问“这是什么”。未来，助手也可以先静默核对，等合适的时机讲一句。当前 **Mac 桌面原型** 默认使用本地 MiniCPM，另有 Qwen4 工具任务和长期记忆。工作台可选[百炼实时语音](docs/INSTALL.md#bailian)，已通过云端授权和会话初始化验证，实际音画问答与真人体验待验。
 
 | 开发阶段 | 目标及当前进度 |
 |---|---|
