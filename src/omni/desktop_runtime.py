@@ -53,7 +53,11 @@ class DesktopCallbacks(GatewayCallbacks):
 
     def on_error(self, error):
         """打印不含原始媒体的异常类型。"""
-        print(f"[{self.runtime.voice_name}] 错误：{error}")
+        message = f"[{self.runtime.voice_name}] 错误：{error}"
+        if self.runtime.diagnostic_callback:
+            self.runtime.diagnostic_callback(message)
+        else:
+            print(message)
 
     def on_user_transcript(self, text):
         """仅缓存确认的用户原话，独立投递至 GUI，不混入助手增量。"""
@@ -88,6 +92,7 @@ class GatewayRuntime:
         self.voice_name = "Gateway"
         self.text_callback = self.reply_finished_callback = None
         self.transcript_callback = self.task_callback = None
+        self.diagnostic_callback = None
         self.running = self.omni_mode = False
         self.omni_client = None
         self.task_inputs = {}
@@ -264,10 +269,12 @@ class GatewayRuntime:
             source.pop('memory_refs', None)
         return self.start_tasks().submit(text, inputs, source)
 
-    def submit_task(self, text, inputs=None):
+    def submit_task(self, text, inputs=None, *, expected_model=None):
         """GUI文字任务进入持久化队列，停止语音不影响执行。"""
         selected = inputs if inputs is not None else self.task_inputs
         model = self.brain_model
+        if expected_model is not None and expected_model != model:
+            raise ValueError("任务模型已变化，请重新核对")
         memory = self.start_memory()
 
         def after_memory(result):

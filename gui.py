@@ -1,6 +1,8 @@
 """语音工作台，异步管理本地 Gateway 或百炼实时语音。"""
 import logging
+import os
 import queue
+import subprocess
 import sys
 import threading
 from dataclasses import replace
@@ -1463,7 +1465,16 @@ class MainWindow(QMainWindow):
 
 
 def run_gui(config):
-    """采用系统中文字体和高 DPI，启动浅色语音工作台。"""
+    """macOS 26 起优先运行系统 SwiftUI 窗口，旧系统与离屏测试保留 Qt。"""
+    from new_computer_download.prepare_macos import build, supported
+    if supported() and os.getenv("JAC_GUI") != "qt" and os.getenv("QT_QPA_PLATFORM") not in {"offscreen", "minimal"}:
+        try:
+            executable = build()
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+            print(f"[工作台] 原生组件构建失败，使用 Qt 界面。{error}", file=sys.stderr)
+        else:
+            from src.omni.mac_host import run_native
+            return run_native(config, executable)
     QApplication.setHighDpiScaleFactorRoundingPolicy(Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyle("Fusion")

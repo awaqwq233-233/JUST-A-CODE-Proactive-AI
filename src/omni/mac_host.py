@@ -1,0 +1,452 @@
+"""SwiftUI 工作台的本机进程桥。只在匿名管道上接收有限界面命令，不开网络端口。"""
+import base64
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, replace
+import hashlib
+import json
+from pathlib import Path
+import sys
+import threading
+
+from PySide6.QtCore import QCoreApplication, QObject, QProcess, QTimer, Qt, Signal
+
+from src.brain.model_config import BRAIN_LABELS, CLOUD_MODELS, MODEL
+from .backend_control import BackendController, load_profile, save_profile
+from .bailian_config import BailianConfig
+from .desktop_runtime import DesktopRuntime
+from .gateway_client import ROOT
+from .dialogue import voice_event
+
+
+def settings_for_start(config, changes, selected, consent):
+    """以运行时实际授权的型号为准，拒绝使用过期界面状态启动云端会话。"""
+    allowed = set(asdict(config)) - {'brain_model', 'gateway_consent_devices', 'bailian_consent', 'omni_enabled'}
+    values = {key: value for key, value in changes.items() if key in allowed}
+    cfg = replace(config, **values, brain_model=selected, gateway_consent_devices=True, bailian_consent=False)
+    if cfg.gateway_phone_usb:
+        cfg.gateway_input_device = None
+        cfg.omni_video_enabled = True
+    if cfg.omni_backend == 'bailian':
+        if consent is not True:
+            raise ValueError('需确认本次音画传输')
+        BailianConfig.load().validate()
+        cfg.bailian_consent = True
+    elif cfg.omni_backend == 'gateway':
+        from .realtime_protocol import gateway_url
+        gateway_url(cfg.gateway_url, 'video')
+        if not (ROOT / cfg.omni_ref_audio).is_file():
+            raise ValueError('参考音频文件不存在')
+    else:
+        raise ValueError('语音服务无效')
+    return cfg
+
+
+def checked_docs(manager, identifier, selected=None):
+    """只导出原子交付清单内且哈希匹配的 Word 文档，保存位置由系统面板选择。"""
+    from src.brain.agent.materials import read_bytes
+    record = manager.store.load(identifier)
+    if record['status'] not in {'completed', 'partial'} or not record.get('report'):
+        raise ValueError('任务尚未交付')
+    files = record['publication']['files']
+    names = [n for n in files if n.endswith('.docx') and Path(n).name == n]
+    if not names:
+        raise ValueError('没有可导出的 Word 文档')
+    if selected is None:
+        return names
+    if selected not in names:
+        raise ValueError('文件未在交付清单内')
+    data = read_bytes(Path(record['report']).parent / selected)
+    if hashlib.sha256(data).hexdigest() != files[selected]:
+        raise ValueError('文档与已交付版本不符')
+    return base64.b64encode(data).decode('ascii')
+
+
+def task_action(manager, message):
+    """按稳定编号处理任务控制，批准时再次核对界面实际展示过的动作摘要。"""
+    identifier, action = message['id'], message['action']
+    if action in {'pause', 'cancel'}:
+        manager.control(identifier, action)
+    elif action == 'resume':
+        manager.resume(identifier)
+    elif action == 'extend':
+        manager.resume(identifier, extra_seconds=1800, extra_calls=120)
+    elif action == 'supplement':
+        manager.resume(identifier, inputs={'files': message.get('files', [])}, note=message['note'],
+                       refresh=message.get('refresh') is True, reviewed=message.get('reviewed') is True)
+    elif action == 'approve':
+        with manager.lock:
+            request = manager.records[identifier].get('action_request')
+            if not request or request['digest'] != message.get('digest'):
+                raise ValueError('操作已变化，请重新核对')
+            manager.approve_action(identifier)
+    elif action == 'prioritize':
+        manager.prioritize(identifier)
+    elif action == 'delete':
+        manager.delete(identifier)
+    elif action == 'stopActions':
+        manager.stop_computer_actions()
+    else:
+        raise ValueError('不支持的任务操作')
+
+
+class MacHost(QObject):
+    """复用桌面运行时和后端控制器，SwiftUI 独占窗口、菜单、输入和绘制。"""
+
+    event = Signal(str, object)
+
+    def __init__(self, config, *, auto_probe=True):
+        """只建立本机管线，不读密钥、不申请设备权限。"""
+        super().__init__()
+        self.config = replace(config, brain_model=MODEL, bailian_consent=False)
+        self.profile = load_profile()
+        self.runtime = DesktopRuntime(on_state_change=lambda running: self.event.emit('_running', running))
+        self.runtime.brain_url = config.gateway_brain_url
+        self.runtime.text_callback = lambda text: self.event.emit('delta', text)
+        self.runtime.reply_finished_callback = lambda: self.event.emit('end', None)
+        self.runtime.transcript_callback = lambda text: self.event.emit('user', text)
+        self.runtime.task_callback = self.task_event
+        self.runtime.diagnostic_callback = lambda message: self.event.emit('log', message)
+        self.backend = BackendController(self, auto_probe=auto_probe)
+        self.backend.changed.connect(self.backend_changed)
+        self.backend.log.connect(lambda text: self.send('log', text))
+        self.process = QProcess(self)
+        self.process.readyReadStandardOutput.connect(self.receive)
+        self.process.readyReadStandardError.connect(self.drain)
+        self.process.finished.connect(self.shutdown)
+        self.event.connect(self.dispatch, Qt.QueuedConnection)
+        self.worker = ThreadPoolExecutor(1, thread_name_prefix='mac-commands')
+        self.encoder = ThreadPoolExecutor(1, thread_name_prefix='mac-preview')
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.update)
+        self.page = 'home'
+        self.phase = 'idle'
+        self.start_thread = None
+        self.closing = self.closed = self.stop_backend = self.encoding = False
+        self.tick = 0
+        self.last_view = self.last_state = None
+
+    def run(self, executable):
+        """启动原生子进程，启动失败时关闭后端控制器并报告，避免两个窗口并发控制设备。"""
+        self.process.start(str(executable), ['--stdio'])
+        if not self.process.waitForStarted(5000):
+            self.backend.close()
+            raise RuntimeError('无法启动原生工作台')
+        self.timer.start(100)
+        return QCoreApplication.instance().exec()
+
+    def drain(self):
+        """消耗 AppKit 诊断输出，不把界面内容或输入回显到日志。"""
+        self.process.readAllStandardError()
+
+    def send(self, kind, payload=None):
+        """仅主线程写管道，保留消息顺序，预览帧可丢弃，任务回执不可丢弃。"""
+        if self.process.state() == QProcess.Running:
+            self.process.write((json.dumps({'kind': kind, 'data': payload}, ensure_ascii=False,
+                                           default=str, separators=(',', ':')) + '\n').encode('utf-8'))
+
+    def receive(self):
+        """逐行接收本应用子进程消息，原始 JSON 可能包含新密钥，不写日志。"""
+        while self.process.canReadLine():
+            raw = bytes(self.process.readLine())
+            try:
+                if len(raw) > 2 * 1024 * 1024:
+                    raise ValueError('本次输入过大')
+                self.command(json.loads(raw))
+            except (TypeError, KeyError, json.JSONDecodeError):
+                self.send('error', '无法解析原生工作台消息')
+            except Exception as error:
+                self.send('error', str(error))
+
+    def dispatch(self, kind, data):
+        """把设备、任务及模型回调排回主事件循环，过滤已停止会话的迟到预览。"""
+        if kind == '_running':
+            if self.phase in {'stopping', 'retry'}:
+                return
+            if data and self.runtime.running:
+                self.phase = 'live'
+            elif not data and not self.runtime.running and self.phase in {'starting', 'live'}:
+                self.stop()
+        elif kind == '_stopped':
+            if data:
+                self.phase = 'retry'
+                self.send('error', data)
+                if self.closing and self.process.state() == QProcess.Running:
+                    self.closing = False
+                    self.send('quitFailed')
+                return
+            self.phase = 'idle'
+            self.send('clearVideo')
+            if self.closing:
+                if not self.runtime.application_closing.is_set():
+                    self.stop()
+                else:
+                    self.finish()
+            elif self.stop_backend:
+                self.stop_backend = False
+                self.backend.stop()
+        elif kind == '_frame':
+            self.encoding = False
+            client, image = data
+            if image and self.phase == 'live' and self.runtime.omni_client is client and self.runtime.state == 'ready':
+                self.send('frame', image)
+        else:
+            self.send(kind, data)
+
+    def task_event(self, state, detail):
+        """只投递文字、已验证报告及待选择站点，不通过进程桥转交记忆引用和工具参数。"""
+        if state == 'task_restored':
+            return
+        if state == 'website_choices_cleared':
+            self.event.emit('websites', None)
+            return
+        if detail.get('website'):
+            self.event.emit('websites', detail['website'])
+        if voice_event(state, detail) or state.startswith('speech_'):
+            self.event.emit('log', '语音 · ' + state + ' ' + str(detail.get('code', '')))
+            return
+        if state.startswith('memory_') and not detail.get('answer'):
+            return
+        self.event.emit('taskEvent', {'state': state, 'name': detail.get('name', ''),
+                        'answer': detail.get('answer') or detail.get('code') or '',
+                        'output': str(detail.get('output', ''))[:2000], 'path': detail.get('path')})
+
+    def command(self, msg):
+        """路由系统控件的显式动作，耗时任务和资料操作交给后台串行执行。"""
+        cmd = msg['cmd']
+        if self.closing:
+            return
+        if cmd == 'hello':
+            self.send('setup', {'config': asdict(self.config), 'profile': self.profile, 'models': BRAIN_LABELS})
+            self.worker.submit(self.background, {'cmd': 'restore'})
+        elif cmd == 'quit':
+            self.shutdown()
+        elif cmd == 'page':
+            self.page = msg['page']
+            self.last_view = None
+            if self.page == 'memory':
+                self.worker.submit(self.background, {'cmd': 'loadMemory'})
+        elif cmd == 'backend':
+            if self.backend.owned:
+                if self.phase == 'idle' or self.config.omni_backend == 'bailian':
+                    self.backend.stop()
+                else:
+                    self.stop_backend = True
+                    self.stop()
+            else:
+                self.backend.start(self.profile)
+        elif cmd == 'stop':
+            self.stop()
+        elif cmd == 'cancel':
+            self.worker.submit(self.background, msg)
+        elif cmd == 'website':
+            if not self.runtime.choose_website(msg['token'], msg['index']):
+                raise ValueError('候选已失效，请重新说出网址')
+        elif cmd == 'forgetWebsites':
+            if not self.runtime.forget_websites():
+                raise ValueError('请在本地语音启动且任务空闲时清除网站缓存')
+        elif cmd in {'brain', 'start', 'credentials', 'saveKey', 'profile', 'localURL'}:
+            if self.phase != 'idle':
+                raise ValueError('停止语音后可修改模型和设置')
+            self.configure(cmd, msg)
+        elif cmd in {'submit', 'control', 'docs', 'memory', 'devices'}:
+            if cmd == 'submit':
+                if msg.get('model') != self.runtime.brain_model:
+                    raise ValueError('任务模型已变化，请重新核对')
+                msg = dict(msg, model=self.runtime.brain_model)
+            self.worker.submit(self.background, msg)
+
+    def configure(self, cmd, msg):
+        """凭据只按需读取，保存留空时沿用原密钥，云端大脑和语音分别授权。"""
+        if cmd == 'brain':
+            model = msg['model']
+            if model in CLOUD_MODELS and msg.get('consent') is not True:
+                raise ValueError('需确认使用选中的百炼大脑')
+            self.runtime.select_brain(model)
+            self.send('brain', model)
+        elif cmd == 'credentials':
+            saved = BailianConfig.load()
+            self.send('credentials', {'host': saved.api_host, 'exists': bool(saved.api_key)})
+        elif cmd == 'saveKey':
+            key = msg['key'].strip() or BailianConfig.load().api_key
+            BailianConfig(msg['host'].strip().lower(), key).save()
+            self.send('saved', '百炼配置已保存到本机')
+        elif cmd == 'profile':
+            if self.backend.owned:
+                raise ValueError('请先停止本窗口启动的后端')
+            profile = {key: msg[key] for key in ('demo_dir', 'engine_dir', 'model_dir', 'verify_sha')}
+            save_profile(profile)
+            self.profile = profile
+            self.send('saved', '后端路径已保存')
+        elif cmd == 'localURL':
+            from src.brain.lm_studio import LMStudioClient
+            self.runtime.brain_url = LMStudioClient(msg['url'].strip()).base_url
+        elif cmd == 'start':
+            cfg = settings_for_start(self.config, msg['config'], self.runtime.brain_model, msg.get('consent'))
+            if cfg.omni_backend == 'gateway' and self.backend.state not in {'ready', 'external'}:
+                raise ValueError('请先启动本地后端并等待就绪')
+            if cfg.omni_video_enabled and not cfg.gateway_phone_usb:
+                from .media import request_camera_permission
+                request_camera_permission(cfg.gateway_camera)
+            self.config = cfg
+            self.phase = 'starting'
+            self.start_thread = threading.Thread(target=self.start, daemon=True, name='mac-voice-start')
+            self.start_thread.start()
+
+    def background(self, msg):
+        """不从采集线程或 UI 线程等待磁盘、模型、设备枚举与任务管理器。"""
+        try:
+            cmd = msg['cmd']
+            if cmd == 'restore':
+                self.runtime.start_tasks()
+            elif cmd == 'loadMemory':
+                self.runtime.start_memory()
+            elif cmd == 'devices':
+                import sounddevice as sd
+                self.event.emit('devices', [{'id': i, 'name': d['name'], 'input': d['max_input_channels'] > 0,
+                                             'output': d['max_output_channels'] > 0} for i, d in enumerate(sd.query_devices())])
+            elif cmd == 'submit':
+                from src.brain.agent.action_policy import authorize
+                from src.brain.agent.task_store import check_brain_inputs
+                inputs, text = msg['inputs'], msg['text'].strip()
+                check_brain_inputs(msg['model'], inputs)
+                authorize(inputs.get('actions'))
+                if self.runtime.brain_model != msg['model']:
+                    raise ValueError('任务模型已变化，请重新提交')
+                if text:
+                    if not 2 <= len(text) <= 4000:
+                        raise ValueError('任务须为 2 至 4000 字')
+                    if not self.runtime.submit_task(text, inputs, expected_model=msg['model']):
+                        raise ValueError('任务未接受，请查看连接日志')
+                else:
+                    self.runtime.set_task_inputs(inputs)
+                self.event.emit('submitted', text)
+            elif cmd == 'control':
+                task_action(self.runtime.start_tasks(), msg)
+                self.event.emit('saved', '已处理任务操作')
+            elif cmd == 'cancel':
+                self.runtime.cancel_task()
+            elif cmd == 'docs':
+                value = checked_docs(self.runtime.start_tasks(), msg['id'], msg.get('name'))
+                self.event.emit('docs', {'id': msg['id'], 'name': msg.get('name'), 'value': value})
+            elif cmd == 'memory':
+                op = msg['op']
+                if op not in {'settings', 'pause', 'edit', 'delete', 'rebuild_index', 'resolve_pending'}:
+                    raise ValueError('不支持的记忆操作')
+                self.runtime.start_memory().request(op, **msg['values']).result(timeout=15)
+                self.event.emit('notice', '记忆变更已保存')
+        except Exception as error:
+            self.event.emit('error', str(error))
+
+    def start(self):
+        """后台启动语音，失败时走同一停止和清理流程。"""
+        try:
+            self.runtime.start(self.config)
+        except Exception as error:
+            self.event.emit('error', str(error))
+            self.event.emit('_running', False)
+
+    def stop(self):
+        """请求异步停止，旧启动线程退出并释放设备之前禁止再启动。"""
+        if self.phase == 'stopping':
+            return
+        self.phase = 'stopping'
+
+        def release():
+            """先停止语音并处理启动竞态，关闭程序时再保存持久任务和记忆。"""
+            try:
+                self.runtime.stop()
+                if self.start_thread:
+                    self.start_thread.join(6)
+                    if self.start_thread.is_alive():
+                        raise RuntimeError('语音仍在启动，请稍后重试停止')
+                if self.closing:
+                    self.worker.shutdown(wait=True)
+                    self.runtime.close()
+                else:
+                    self.runtime.stop()
+                self.event.emit('_stopped', '')
+            except Exception as error:
+                self.event.emit('_stopped', str(error))
+
+        threading.Thread(target=release, daemon=True, name='mac-voice-stop').start()
+
+    def backend_changed(self, state, detail):
+        """后端故障只结束使用它的会话，外部后端永远不接管。"""
+        self.send('log', detail)
+        if self.closing and self.phase == 'idle' and not self.backend.owned:
+            self.finish()
+        elif state == 'error' and self.config.omni_backend == 'gateway' and self.phase == 'live':
+            self.stop()
+
+    def encode(self, client):
+        """一次只编码一帧本机预览，不保存录像，也不复用云端的发送队列。"""
+        import cv2
+        image = None
+        try:
+            frame = client.get_latest_frame()
+            if frame is not None:
+                ok, data = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
+                if ok:
+                    image = base64.b64encode(data).decode('ascii')
+        finally:
+            self.event.emit('_frame', (client, image))
+
+    def update(self):
+        """仅状态变化时通知原生界面，页面不可见时不读取记忆和任务列表。"""
+        runtime, client = self.runtime, self.runtime.omni_client
+        ctx = runtime.context
+        live = client and self.phase == 'live' and runtime.state == 'ready'
+        if live and self.page == 'home' and self.config.omni_video_enabled and not self.encoding and self.process.bytesToWrite() < 262144:
+            self.encoding = True
+            self.encoder.submit(self.encode, client)
+        stats = client.stats() if client else {}
+        seconds = stats.get('audio_blocks_sent', 0) // 10 if self.config.omni_backend == 'bailian' else stats.get('chunks_sent', 0)
+        state = dict(phase=self.phase, state=runtime.state, backend=self.backend.state, owned=self.backend.owned,
+                     speaking=ctx.is_speaking, thinking=ctx.is_thinking, listening=ctx.is_listening,
+                     level=min(1, max(0, client.get_latest_mic_level() / .15)) if live else 0, seconds=seconds)
+        if self.last_state != state:
+            self.send('state', state)
+            self.last_state = state
+        self.tick += 1
+        if self.tick % 5 == 0 and not self.closing:
+            view = None
+            if self.page == 'tasks' and runtime.tasks and runtime.tasks.ready.is_set():
+                view = runtime.tasks.list()
+            elif self.page == 'memory' and runtime.memory:
+                view = runtime.memory.view()
+            if view is not None and view != self.last_view:
+                self.last_view = view
+                self.send(self.page, view)
+
+    def shutdown(self, *_):
+        """正常退出或原生窗口异常消失时均停止本机资源。"""
+        if self.closed:
+            QCoreApplication.quit()
+        elif not self.closing:
+            self.closing = True
+            self.stop()
+
+    def finish(self):
+        """仅回收本窗口拥有的后端，确认回收后才允许原生窗口退出。"""
+        if self.backend.owned:
+            if self.backend.state != 'stopping':
+                self.backend.stop()
+            return
+        if self.closed:
+            return
+        self.closed = True
+        self.timer.stop()
+        self.encoder.shutdown(wait=False)
+        self.backend.close()
+        if self.process.state() == QProcess.Running:
+            self.send('quitReady')
+        else:
+            QCoreApplication.quit()
+
+
+def run_native(config, executable):
+    """启动无窗口的 QtCore 协调器，所有可视界面由 SwiftUI 提供。"""
+    app = QCoreApplication.instance() or QCoreApplication(sys.argv)
+    app.setApplicationName('J.A.C.')
+    host = MacHost(config)
+    return host.run(executable)

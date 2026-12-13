@@ -530,6 +530,7 @@ def step_m0(args):
         log(f"[dry-run] Python 3.11 创建独立环境: {m0_root}")
         log(f"[dry-run] 安装依赖: {requirements}; index={index}")
         log("[dry-run] 自检百炼实时语音适配器及 Qwen4 三档模型，不读取密钥或发起连接。")
+        log("[dry-run] macOS 26+ 使用系统 swiftc 构建并自检 SwiftUI Liquid Glass 工作台。")
         log("[dry-run] 保留现有 .venv，不启动服务。")
         if not args.skip_transcription_model:
             log(f"[dry-run] 准备仓库外锁定 Whisper 资源及 CPU 自检：{args.whisper_model_dir}")
@@ -556,6 +557,7 @@ def step_m0(args):
          "from src.omni.bailian_protocol import session_options; "
          "assert session_options()['audio']['output']['format']['sample_rate'] == 24000; "
          "from PySide6.QtWidgets import QApplication; from PySide6.QtSvg import QSvgRenderer; import gui, main; "
+         "from src.omni.mac_host import MacHost; from new_computer_download.prepare_macos import supported; "
          "assert all(QSvgRenderer('jacIcons:' + name + '.svg').isValid() for name in ('up','down')); "
          "main.ensure_runtime(); "
          "from src.omni.backend_control import BackendController; import httpx, fastapi, uvicorn; "
@@ -611,6 +613,10 @@ def step_m0(args):
         log(verification.stderr or verification.stdout)
         return False
     log("[自检通过] Gateway、百炼适配器、GUI、后端控制和独立 Qwen 依赖已就绪；未联网或打开设备。")
+    if IS_MACOS and int(platform.mac_ver()[0].split(".")[0]) >= 26:
+        native = run_cmd([m0_python, os.path.join(SCRIPT_DIR, "prepare_macos.py")], cwd=PROJECT_ROOT, check=False)
+        if native.returncode:
+            log("[提示] 请更新 Xcode Command Line Tools 至 macOS 26 SDK 或更高版本。暂用 Qt 工作台。")
     log(f"GUI 启动：{m0_python} {os.path.join(PROJECT_ROOT, 'main.py')} --gateway --gui")
     log("在「百炼配置」填写共用凭据后，可独立选择语音和 Qwen4 大脑。启用本地语音须按 docs/INSTALL.md 配置模型并启动固定后端。")
     log("音色前端资源安装：prepare_native_voice.py --model-dir <GGUF目录>/voice-frontend --download-models --self-test")

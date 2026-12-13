@@ -194,6 +194,8 @@ def test_installer_rejects_existing_wrong_environment(tmp_path, monkeypatch):
 
 def test_installer_mirror_failure_falls_back_without_disabling_tls(tmp_path, monkeypatch):
     """镜像失败时只切换官方 HTTPS 源，不关闭证书校验或覆盖生产环境。"""
+    monkeypatch.setattr(installer, "IS_MACOS", True)
+    monkeypatch.setattr(installer.platform, "mac_ver", lambda: ("26.0", (), "arm64"))
     monkeypatch.setattr(installer, "PROJECT_ROOT", str(tmp_path))
     monkeypatch.setattr(installer.os.path, "exists", lambda path: True)
     calls = []
@@ -210,8 +212,9 @@ def test_installer_mirror_failure_falls_back_without_disabling_tls(tmp_path, mon
     monkeypatch.setattr(installer, "run_cmd", command)
     assert installer.step_m0(SimpleNamespace(mirror=None, no_mirror=False, dry_run=False,
         skip_transcription_model=True, whisper_model_dir=str(tmp_path / "external-whisper"))) is True
-    assert calls[-2][-1] == installer.OFFICIAL_PIP_INDEX
-    assert "PySide6" in calls[-1][-1] and "GatewayClient" in calls[-1][-1]
+    assert calls[-3][-1] == installer.OFFICIAL_PIP_INDEX
+    assert "PySide6" in calls[-2][-1] and "GatewayClient" in calls[-2][-1]
+    assert calls[-1][-1].endswith("prepare_macos.py")
     assert all("--trusted-host" not in call for call in calls)
     assert all(str(tmp_path / ".venv") not in argument for call in calls for argument in call)
     assert agent == [{"mirror": installer.DEFAULT_PIP_INDEX}]
