@@ -798,4 +798,8 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 4. 若结果未知，点击「核对创建结果」只查询，不重传。未查到时先到控制台确认，确需重建再单独同意。音色选择存入 Git 忽略的 `secrets/bailian-voice-*.json`，不含 API Key 或音频。切换业务空间时分开存储。切回 Tina 不会删除云端音色。
 5. 启动百炼实时语音并单独同意传输，客户端在打开设备前检查专属音色回执。若不匹配，会话终止。可在「百炼配置」切回 Tina 排查。工作台与终端共用本机选择。测试时用同一句短问和一段数字对照发音、响应时间与打断，真人反馈和原始材料只留在本机。
 
-**已开通模型仍返回 HTTP 403** 时，注意区分错误码。`AllocationQuota.FreeTierOnly` 表示当前请求受免费额度限制。用电脑打开百炼控制台的[免费额度](https://bailian.console.aliyun.com/cn-beijing/costing-balance/free-quota)，搜索 `qwen-voice-enrollment`，核对剩余额度、有效期和「免费额度用完即停」。关闭该模型的保护后，后续调用可按量计费。额度耗尽后可能无法重新开启。请按需决定是否保留保护，J.A.C. 不会代为调整。若列表查询就被拒绝，程序不会上传模板。[百炼免费额度规则](https://help.aliyun.com/zh/model-studio/new-free-quota)
+**已开通模型仍返回 HTTP 403** 时，注意区分错误码。`AllocationQuota.FreeTierOnly` 表示当前请求受免费额度限制。若列表查询就被拒绝，程序不会上传模板。
+
+1. 使用北京地域时，在电脑端的[业务空间管理](https://bailian.console.aliyun.com/cn-beijing/settings/workspace)核对 API Host，确认登录的账号包含当前业务空间。
+2. 打开[免费额度](https://bailian.console.aliyun.com/cn-beijing/costing-balance/free-quota)。若默认筛选下搜不到 `qwen-voice-enrollment`，先选「额度用尽或过期模型」，再按完整模型代码搜索。
+3. 核对该行的额度及「用完即停」状态。若决定按量付费，只调整该模型所在行的开关，并核对确认框内的模型代码。关闭后该模型后续调用可按量计费，额度耗尽后可能无法重新开启。J.A.C. 不会自行修改此设置。详情见[百炼免费额度规则](https://help.aliyun.com/zh/model-studio/new-free-quota)。

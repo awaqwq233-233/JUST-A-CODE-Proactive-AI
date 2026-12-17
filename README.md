@@ -66,7 +66,7 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 在「百炼配置」填写同一业务空间的 API Host 与 API Key，三种云端模型共用已忽略的 `secrets/bailian.json`。云端任务经确认后会发送任务文字、粘贴资料和必要工具结果。J.A.C. 在转发前核对任务输入并排除 Harness 自动附加的本机工作目录。云端语音另行确认，启动后持续发送麦克风音频，启用视频时会尝试发送开口帧。百炼按实际用量计费。[配置、传输范围及排查](docs/INSTALL.md#bailian)
 
-百炼实时语音默认用 Tina。可选的[银狼音色复刻](docs/INSTALL.md#bailian-voice)需要单独开通 `qwen-voice-enrollment`。安装只在本机校验随仓库提供的模板。停止语音后，在「百炼配置」单独确认创建才会上传模板。切回 Tina 会保留已创建音色。复刻流程已通过模拟验证，真实复刻效果待验。
+百炼实时语音默认用 Tina。可选的[银狼音色复刻](docs/INSTALL.md#bailian-voice)需要单独开通 `qwen-voice-enrollment`。安装只在本机校验随仓库提供的模板。停止语音后，在「百炼配置」单独确认创建才会上传模板。切回 Tina 会保留已创建音色。已通过真实服务创建、列表回查和本机选择验证，实时音色与听感待验。
 
 ### 3. 在仓库外准备固定后端
 
