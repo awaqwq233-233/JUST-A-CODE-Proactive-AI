@@ -708,3 +708,52 @@ def test_missing_cloud_brain_key_does_not_switch(window, monkeypatch, tmp_path):
     window.brain_switch.setValue(2)
     assert window.brain_switch.value() == 0 and window.voice_switch.value() == 1
     assert "API Key" in window.console.toPlainText()
+
+
+def test_bailian_voice_dialog_cancel_create_and_switch(window, monkeypatch, tmp_path):
+    """验证复刻确认默认取消、后台请求、状态回显和本地切换，始终不启动设备。"""
+    from src.omni import bailian_config, bailian_voice
+    monkeypatch.setattr(bailian_config, "CONFIG_PATH", tmp_path / "secrets" / "bailian.json")
+    settings = bailian_config.BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "private-key")
+    settings.save()
+    identifier = f"qwen-omni-vc-{bailian_voice._name(settings)}-voice-offline"
+    calls = []
+    approvals = iter([False, True])
+
+    def answer(box):
+        """模拟先取消再明确同意，检查默认键不会批准上传。"""
+        assert box.defaultButton().text() == "取消"
+        text = "同意上传并创建" if next(approvals) else "取消"
+        next(button for button in box.buttons() if button.text() == text).click()
+
+    def response(saved, fields):
+        """仅在工作线程返回内存数据，禁止模拟动作占用界面线程。"""
+        assert threading.current_thread() != threading.main_thread() and saved == settings
+        calls.append(fields["action"])
+        if fields["action"] == "list":
+            return {"voice_list": []}
+        return {"voice": identifier, "target_model": bailian_config.MODEL}
+
+    def edit(dialog):
+        """检查未保存的密钥不会用于复刻，立即切换不影响设备授权。"""
+        assert dialog.voice_button.isEnabled()
+        dialog.key.setText("editing")
+        assert not dialog.voice_button.isEnabled()
+        dialog.key.clear()
+        dialog.voice_button.click()
+        assert not calls and not dialog.busy
+        dialog.voice_button.click()
+        assert dialog.busy
+        wait_gui(lambda: not dialog.busy)
+        assert dialog.voice_button.text() == "切回 Tina" and identifier not in dialog.voice_label.text()
+        dialog.voice_button.click()
+        wait_gui(lambda: not dialog.busy)
+        assert dialog.voice_button.text() == "使用银狼"
+        return gui.QDialog.Rejected
+
+    monkeypatch.setattr(bailian_voice, "_post", response)
+    monkeypatch.setattr(gui.QMessageBox, "exec", answer)
+    monkeypatch.setattr(gui.BailianDialog, "exec", edit)
+    window._edit_bailian()
+    assert calls == ["list", "create"] and bailian_voice.selected_voice(settings) == "Tina"
+    assert not window.runtime.starts and not window.config.bailian_consent

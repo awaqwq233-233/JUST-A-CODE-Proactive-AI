@@ -75,6 +75,7 @@ final class Workbench: ObservableObject {
     @Published var memory: Fields = [:]
     @Published var websites: Fields = [:]
     @Published var credentials: Fields = [:]
+    @Published var voiceBusy = false
     @Published var brain = 0
     @Published var entries: [Entry] = []
     @Published var logs: [String] = []
@@ -163,6 +164,9 @@ final class Workbench: ObservableObject {
         case "frame": preview.update(text)
         case "clearVideo": preview.frame = nil; websites = [:]
         case "credentials": credentials = data; panel = .credentials
+        case "voiceSelection":
+            credentials["voice"] = data
+            voiceBusy = false
         case "devices": devices = value as? [Fields] ?? []
         case "tasks": tasks = value as? [Fields] ?? []
         case "memory": memory = data

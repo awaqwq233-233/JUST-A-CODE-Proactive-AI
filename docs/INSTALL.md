@@ -763,7 +763,7 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 1. 在百炼控制台选择已开通 [qwen3.8-omni-flash-realtime](https://help.aliyun.com/zh/model-studio/qwen3-8-omni-flash-realtime) 的北京或新加坡业务空间，复制该空间的 **API Host** 和对应 **API Key**。请填写专属域名，例如 `llm-xxx.cn-beijing.maas.aliyuncs.com`，其中 `llm-xxx` 换成自己的业务空间 ID。新加坡域名以 `.ap-southeast-1.maas.aliyuncs.com` 结尾。不要带 `https://`、端口或路径。[官方接入地址和鉴权](https://help.aliyun.com/zh/model-studio/omni-realtime-websocket-access) · [业务空间 ID](https://help.aliyun.com/zh/model-studio/obtain-the-app-id-and-workspace-id)
 2. 打开工作台，将「语音」滑至「云端 百炼」，点击「百炼配置」，填写以上两项并保存。保存只检查格式，不联网。密钥输入框再次打开时留空可保留原值。也可直接编辑项目根目录下的 `secrets/bailian.json`，两个 JSON 字符串字段分别为 `api_host` 和 `api_key`。该文件是本机明文凭据，Git 已忽略整个 `secrets/` 目录，切勿分享或提交。GUI 在 macOS 新建文件的权限为 `0600`。移除配置可在停止语音后将两个字段值清空。
 3. 选择 Mac 或 USB 手机输入，选定耳机作为输出。只发声音时用 Mac 输入并关闭「设置 → 输入与输出 → 启用摄像头」（Qt 在「设备」页）。手机模式同时使用后摄和手机麦克风。点击「启动语音」并同意云传输后开始连接。**麦克风音频会持续上传，包括静音和环境声。** 视频开启时，每个检测到的语音起点还会尝试上传一帧 JPEG。百炼可能按用量计费。客户端不保存原始音视频，不把本地记忆、参考音、任务或资料作为上下文发送。
-4. 「停止语音」后可切回本地，重新启动百炼须再次确认。默认启动仍选本地。百炼使用 Tina 音色和云端转写，语音只用于对话与画面问答。断线时暂停采集、有限次重连，不向另一模型转发，不恢复上一连接的聊天记录。
+4. 「停止语音」后可切回本地，重新启动百炼须再次确认。默认启动仍选本地。百炼默认使用 Tina 音色和云端转写，语音只用于对话与画面问答。断线时暂停采集、有限次重连，不向另一模型转发，不恢复上一连接的聊天记录。
 
 直接打开百炼工作台也可以使用下列命令。
 
@@ -786,3 +786,14 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 **排查与验收**。客户端会自动将 API Host 拼成完整的 WSS 地址。收到 `session.created` 后仍须等待 `session.updated`。遇到 `Model.AccessDenied`，请由超级管理员在对应业务空间的「模型列表」核对目标模型的「模型调用」开关，另查 API Key 的自定义模型范围。[百炼权限管理](https://help.aliyun.com/zh/model-studio/permission-management-overview)
 
 连接日志和终端统计不保存凭据。终端默认报告在 `output/m1/bailian.json`，含收到的用量计数，账单以控制台为准。真实验收时依次核对云端转写、耳机出声、对准 A 开口后转向 B、播报时插话、停止后采集释放。最新进展见[开发计划](PLAN.md)。
+
+<a id="bailian-voice"></a>
+### 百炼实时音色（可选）
+
+预设 Tina 只需要实时语音模型。复刻使用单独的 [Omni 音色接口](https://help.aliyun.com/zh/model-studio/qwen-omni-voice-cloning)，可能产生一次创建费。后续语音按实际用量计费。已安装三档大脑的机器更新代码、重启工作台即可，无新依赖或本地模型下载。新装的 Gateway 自检只读模板，校验失败会提示，仍可使用 Tina。
+
+1. 核对当前业务空间的「模型列表」。实时对话使用 `qwen3.8-omni-flash-realtime`，创建和查询复刻音色使用 `qwen-voice-enrollment`。出现 `403 Model.AccessDenied` 时请分别核对目标模型的「模型调用」权限和密钥自定义范围。[百炼权限管理](https://help.aliyun.com/zh/model-studio/permission-management-overview)
+2. 停止语音，打开「百炼配置」。首次填入或修改凭据后，先「保存到本机」，再重新打开。SwiftUI 和 Qt 都有「实时音色」一栏。只有具备所需的云端复刻授权时才选择「创建并使用银狼…」，阅读确认框后点「同意上传并创建」。
+3. 程序只接受随仓库提供的 `voices/silverwalf_voice.wav`，不会取用设备录音或用户在本地语音页另选的 WAV。先查同一空间、模板和目标模型的匹配音色，能复用时不上传。新建时通过 HTTPS 提交一次模板，创建完成后自动选中。创建过程不启动麦克风。
+4. 若结果未知，点击「核对创建结果」只查询，不重传。未查到时先到控制台确认，确需重建再单独同意。音色选择存入 Git 忽略的 `secrets/bailian-voice-*.json`，不含 API Key 或音频。切换业务空间时分开存储。切回 Tina 不会删除云端音色。
+5. 启动百炼实时语音并单独同意传输，客户端在打开设备前检查专属音色回执。若不匹配，会话终止。可在「百炼配置」切回 Tina 排查。工作台与终端共用本机选择。测试时用同一句短问和一段数字对照发音、响应时间与打断，真人反馈和原始材料只留在本机。

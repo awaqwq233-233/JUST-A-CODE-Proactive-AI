@@ -128,3 +128,26 @@ def test_native_application_and_signature():
     subprocess.run(['codesign','--verify','--strict',str(executable.parents[2])], check=True, timeout=15)
     result = subprocess.run([str(executable),'--check'], capture_output=True, text=True, timeout=15, check=True)
     assert "SwiftUI Liquid Glass ready" in result.stdout
+
+
+def test_native_voice_creation_requires_separate_consent(host, monkeypatch):
+    """原生音色指令独立校验空间、上传许可和忙碌状态，不走设备和任务入口。"""
+    from PySide6.QtCore import QCoreApplication
+    from src.omni import bailian_voice
+    instance, events = host
+    settings = bailian_config.BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "dummy-private")
+    settings.save()
+    monkeypatch.setattr(bailian_voice, "_post", lambda *_: pytest.fail("不应发送请求"))
+    msg = dict(cmd="voiceSelection", action="create", host=settings.api_host, consent=False)
+    instance.command(msg)
+    with pytest.raises(ValueError, match="等待音色"):
+        instance.command(msg)
+    instance.worker.submit(lambda: None).result(timeout=3)
+    QCoreApplication.processEvents()
+    assert not instance.voice_busy and events[-1][0] == "voiceSelection"
+    assert "单独同意" in events[-1][1]["message"]
+    instance.command(dict(msg, host="other", consent=True))
+    instance.worker.submit(lambda: None).result(timeout=3)
+    QCoreApplication.processEvents()
+    assert not instance.voice_busy and not events[-1][1]["action"]
+    assert settings.api_key not in str(events) and instance.runtime.omni_client is None

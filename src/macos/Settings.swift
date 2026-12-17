@@ -59,7 +59,8 @@ struct Preferences: View {
             }
             Section("语音服务") {
                 if model.cloudVoice {
-                    LabeledContent("百炼语音", value: "Qwen3.8 Omni Flash Realtime · Tina")
+                    LabeledContent("百炼语音", value: "Qwen3.8 Omni Flash Realtime")
+                    Button("管理百炼音色…") { model.send("credentials") }
                     Text("仅用于感知与对话，不发送本地记忆或调用电脑工具。").foregroundStyle(.secondary)
                 } else {
                     Toggle(model.phone ? "本地转写与视觉问答" : "本地转写与电脑任务",
@@ -111,6 +112,19 @@ struct Credentials: View {
     @Environment(\.dismiss) private var dismiss
     @ViewState private var host = ""
     @ViewState private var key = ""
+    private var voice: Fields { model.credentials.object("voice") }
+    private var edited: Bool { host != model.credentials.text("host") || !key.isEmpty }
+
+    /// 创建时单独确认上传，恢复只查列表，选择已存音色仅写本机索引。
+    private func chooseVoice() {
+        let action = voice.text("action")
+        guard !model.voiceBusy, !edited, !action.isEmpty else { return }
+        let upload = action == "create"
+        if upload && !confirm("创建并使用银狼音色？", model.credentials.text("voiceConsent"), "同意上传并创建") { return }
+        model.voiceBusy = true
+        model.send("voiceSelection", ["action":action, "host":host, "consent":upload])
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Label("百炼配置", systemImage: "key.fill").font(.title2.bold())
@@ -125,15 +139,28 @@ struct Credentials: View {
             }.textFieldStyle(.roundedBorder).controlSize(.large)
             Text("仅填域名，无需协议和路径。密钥在本机 secrets/bailian.json 中明文保存，已排除在 Git 之外。")
                 .fixedSize(horizontal: false, vertical: true).font(.callout).foregroundStyle(.secondary)
+            Divider()
+            HStack {
+                Label("实时音色", systemImage: "waveform")
+                Text(voice.text("label", "Tina")).foregroundStyle(.secondary)
+                Spacer()
+                if model.voiceBusy { ProgressView().controlSize(.small) }
+                Button(voice.text("button", "请先保存百炼配置")) { chooseVoice() }
+                    .disabled(edited || voice.text("action").isEmpty)
+            }
+            Text(edited ? "请先保存并重新打开配置，再管理此空间的音色。" :
+                    voice.text("message", "音色选择即时保存，下次启动百炼语音时生效。切回 Tina 会保留云端音色。"))
+                .fixedSize(horizontal: false, vertical: true).font(.callout).foregroundStyle(.secondary)
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction)
                 Button("保存到本机") {
                     model.send("saveKey", ["host":host, "key":key])
                     key = ""
                 }.buttonStyle(.glassProminent).keyboardShortcut(.defaultAction)
             }
         }.padding(26).frame(width: 525).onAppear { host = model.credentials.text("host") }
+            .disabled(model.voiceBusy).interactiveDismissDisabled(model.voiceBusy)
     }
 }
 

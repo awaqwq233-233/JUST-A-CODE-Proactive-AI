@@ -13,6 +13,7 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidSta
 from . import bailian_protocol as protocol
 from .bailian_config import MODEL, BailianConfig
 from .bailian_protocol import BailianError
+from .bailian_voice import selected_voice
 from .voice_client import VoiceClient
 
 
@@ -200,7 +201,7 @@ class BailianClient(VoiceClient):
     async def _session(self):
         """先完成鉴权与会话协商，再开设备，连接异常时也先停采集再退避。"""
         async with open_socket(self.settings) as ws:
-            await protocol.initialize(ws)
+            await protocol.initialize(ws, self.voice)
             if self._stop.is_set():
                 return
             devices = self.device_factory(**self.device_kwargs)
@@ -220,6 +221,8 @@ class BailianClient(VoiceClient):
         if not self.consent_devices or not self.consent_cloud:
             raise ValueError("启动百炼需要明确同意设备采集和云端传输")
         self.settings.validate()
+        # 读取本次启动前的选择，轮换或重连不会触发复刻、变更音色或重新读取配置。
+        self.voice = await asyncio.to_thread(selected_voice, self.settings)
         completed = failures = 0
         while not self._stop.is_set() and (max_sessions is None or completed < max_sessions):
             if not failures:

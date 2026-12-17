@@ -11,6 +11,7 @@ import threading
 from PySide6.QtCore import QCoreApplication, QObject, QProcess, QTimer, Qt, Signal
 
 from src.brain.model_config import BRAIN_LABELS, CLOUD_MODELS, MODEL
+from . import bailian_voice
 from .backend_control import BackendController, load_profile, save_profile
 from .bailian_config import BailianConfig
 from .desktop_runtime import DesktopRuntime
@@ -120,6 +121,7 @@ class MacHost(QObject):
         self.timer.timeout.connect(self.update)
         self.page = 'home'
         self.phase = 'idle'
+        self.voice_busy = False
         self.start_thread = None
         self.closing = self.closed = self.stop_backend = self.encoding = False
         self.tick = 0
@@ -184,6 +186,9 @@ class MacHost(QObject):
             elif self.stop_backend:
                 self.stop_backend = False
                 self.backend.stop()
+        elif kind == '_voice':
+            self.voice_busy = False
+            self.send('voiceSelection', data)
         elif kind == '_frame':
             self.encoding = False
             client, image = data
@@ -244,9 +249,11 @@ class MacHost(QObject):
         elif cmd == 'forgetWebsites':
             if not self.runtime.forget_websites():
                 raise ValueError('请在本地语音启动且任务空闲时清除网站缓存')
-        elif cmd in {'brain', 'start', 'credentials', 'saveKey', 'profile', 'localURL'}:
+        elif cmd in {'brain', 'start', 'credentials', 'saveKey', 'voiceSelection', 'profile', 'localURL'}:
             if self.phase != 'idle':
                 raise ValueError('停止语音后可修改模型和设置')
+            if self.voice_busy:
+                raise ValueError('请等待音色操作完成')
             self.configure(cmd, msg)
         elif cmd in {'submit', 'control', 'docs', 'memory', 'devices'}:
             if cmd == 'submit':
@@ -265,7 +272,11 @@ class MacHost(QObject):
             self.send('brain', model)
         elif cmd == 'credentials':
             saved = BailianConfig.load()
-            self.send('credentials', {'host': saved.api_host, 'exists': bool(saved.api_key)})
+            self.send('credentials', {'host': saved.api_host, 'exists': bool(saved.api_key),
+                                      'voice': bailian_voice.controls(saved), 'voiceConsent': bailian_voice.CONSENT})
+        elif cmd == 'voiceSelection':
+            self.voice_busy = True
+            self.worker.submit(self.manage_voice, msg)
         elif cmd == 'saveKey':
             key = msg['key'].strip() or BailianConfig.load().api_key
             BailianConfig(msg['host'].strip().lower(), key).save()
@@ -291,6 +302,17 @@ class MacHost(QObject):
             self.phase = 'starting'
             self.start_thread = threading.Thread(target=self.start, daemon=True, name='mac-voice-start')
             self.start_thread.start()
+
+    def manage_voice(self, msg):
+        """校验用户看到的业务空间，后台执行独立音色操作，失败也释放界面锁。"""
+        try:
+            settings = BailianConfig.load()
+            if settings.api_host != msg.get('host'):
+                raise ValueError('百炼业务空间已变化，请重新打开配置窗口')
+            data = bailian_voice.manage(settings, msg.get('action'), msg.get('consent') is True)
+        except Exception:
+            data = dict(label='待核对', button='请重新打开配置', action='', message='无法完成音色操作，请重新打开百炼配置核对')
+        self.event.emit('_voice', data)
 
     def background(self, msg):
         """不从采集线程或 UI 线程等待磁盘、模型、设备枚举与任务管理器。"""

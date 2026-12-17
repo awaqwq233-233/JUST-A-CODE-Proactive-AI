@@ -9,8 +9,8 @@ from uuid import uuid4
 import numpy as np
 
 from .bailian_config import MODEL
+from .bailian_voice import DEFAULT_VOICE as VOICE
 
-VOICE = "Tina"
 INSTRUCTIONS = (
     "你是 J.A.C. 随身语音助手，用自然简短的中文回答，答完就停。"
     "问候只接话，背景对话与噪声不抢答。仅在被问到画面时描述所见。"
@@ -24,13 +24,13 @@ class BailianError(RuntimeError):
     """只向界面和终端传递本地定义的提示，不携带服务端报文。"""
 
 
-def session_options():
+def session_options(voice=VOICE):
     """指定单声道输入输出、语音转写和自动轮次，不注入本地记忆或工具。"""
     return {
         "modalities": ["text", "audio"],
         "audio": {
             "input": {"format": {"type": "pcm", "sample_rate": 16000}},
-            "output": {"format": {"type": "pcm", "sample_rate": 24000}, "voice": VOICE},
+            "output": {"format": {"type": "pcm", "sample_rate": 24000}, "voice": voice},
         },
         "input_audio_transcription": {"model": "qwen3-asr-flash-realtime"},
         "turn_detection": {"type": "server_vad", "silence_duration_ms": 600},
@@ -65,27 +65,33 @@ async def receive(ws):
     return event
 
 
-async def initialize(ws):
+async def initialize(ws, voice=VOICE):
     """等待两次服务端确认，音频格式或 VAD 不兼容时在打开采集流前退出。"""
     async with asyncio.timeout(15):
         created = await receive(ws)
         session = created.get("session")
         if created["type"] != "session.created" or not isinstance(session, dict) or not session.get("id"):
             raise BailianError("未收到有效的百炼会话")
-        await send(ws, "session.update", session=session_options())
+        await send(ws, "session.update", session=session_options(voice))
         updated = await receive(ws)
         options = updated.get("session")
         if updated["type"] != "session.updated" or not isinstance(options, dict):
             raise BailianError("百炼未确认会话配置")
         if options.get("model", session.get("model")) != MODEL or "audio" not in options.get("modalities", []):
             raise BailianError("百炼未确认指定实时语音模型")
+        audio = options.get("audio", {})
+        if not isinstance(audio, dict) or any(not isinstance(audio.get(k, {}), dict) for k in ("input", "output")):
+            raise BailianError("百炼未确认音频配置")
+        actual = audio.get("output", {}).get("voice", options.get("voice"))
+        if actual != voice and (actual is not None or voice != VOICE):
+            raise BailianError("百炼未确认所选音色，请在百炼配置中核对音色或切回 Tina")
         detection = options.get("turn_detection") or {}
         if (detection.get("type") != "server_vad" or detection.get("create_response") is False
                 or detection.get("interrupt_response") is False):
             raise BailianError("百炼未启用自动对话或语音打断")
         for channel, rate in (("input", 16000), ("output", 24000)):
-            fmt = options.get("audio", {}).get(channel, {}).get("format", {})
-            if (fmt.get("type", options.get(channel + "_audio_format", "pcm")) != "pcm"
+            fmt = audio.get(channel, {}).get("format", {})
+            if (not isinstance(fmt, dict) or fmt.get("type", options.get(channel + "_audio_format", "pcm")) != "pcm"
                     or fmt.get("sample_rate", rate) != rate or fmt.get("channels", 1) != 1
                     or fmt.get("sample_format", "s16le") != "s16le"):
                 raise BailianError("百炼返回的音频格式与设备不兼容")

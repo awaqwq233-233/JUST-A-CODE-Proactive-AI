@@ -56,10 +56,21 @@ import ScreenCaptureKit
                 }
                 model.page = page
                 if index == 6 { model.panel = .task }
-                if index == 7 { model.panel = .credentials }
+                if index == 7 {
+                    if bridged {
+                        model.send("credentials")
+                        try? await Task.sleep(for: .seconds(0.3))
+                        guard model.credentials.object("voice").text("action") == "enable" else { exit(10) }
+                        model.voiceBusy = true
+                        model.send("voiceSelection", ["action":"enable", "host":model.credentials.text("host")])
+                    } else { model.panel = .credentials }
+                }
                 if index == 8 { model.panel = .backend }
                 try? await Task.sleep(for: .seconds(0.52))
                 if index == 1 && (model.brain != 2 || !model.cloudVoice) { exit(8) }
+                if index == 7 && bridged && (model.voiceBusy || model.credentials.object("voice").text("action") != "default") {
+                    exit(11)
+                }
                 do {
                     let content = try await SCShareableContent.currentProcess
                     guard let own = content.windows.first(where: { $0.windowID == window.windowNumber }) else { exit(3) }

@@ -21,7 +21,7 @@ from src.brain.model_config import MODEL as LOCAL_BRAIN, BRAIN_LABELS, CLOUD_MOD
 from src.omni.desktop_runtime import DesktopRuntime
 from src.omni.backend_control import BackendController, load_profile, save_profile
 from src.omni.bailian_config import BailianConfig, MODEL
-from src.omni.bailian_protocol import VOICE
+from src.omni import bailian_voice
 from src.utils.context import SharedContext
 
 from src.omni.dialogue import voice_event
@@ -192,6 +192,83 @@ class AssistantDialog(QDialog):
         if self.action_scope:
             value['actions'] = self.action_scope
         return value
+
+
+class BailianDialog(QDialog):
+    """音色管理与凭据编辑共用一个窗口，只有单独确认的创建操作允许传参考音。"""
+    _voice_done = Signal(object)
+
+    def add_voice(self, layout, settings, host, key):
+        """只读当前已保存空间的状态，凭据有未保存的编辑时不执行音色操作。"""
+        self.saved, self.host, self.key = settings, host, key
+        self.busy = False
+        self.voice = bailian_voice.controls(settings)
+        self.voice_label, self.voice_button = QLabel(), QPushButton()
+        self.voice_button.setObjectName("manageVoice")
+        self.voice_button.clicked.connect(self._choose_voice)
+        self.voice_message = QLabel()
+        self.voice_message.setWordWrap(True)
+        row = QHBoxLayout()
+        row.addWidget(self.voice_label)
+        row.addStretch()
+        row.addWidget(self.voice_button)
+        layout.addLayout(row)
+        layout.addWidget(self.voice_message)
+        self._voice_done.connect(self._finish_voice, Qt.QueuedConnection)
+        host.textChanged.connect(self._refresh_voice)
+        key.textChanged.connect(self._refresh_voice)
+        self._refresh_voice()
+
+    def _refresh_voice(self):
+        """呈现脱敏音色状态，关闭对话框不会撤销已明确执行的更改。"""
+        edited = self.host.text() != self.saved.api_host or bool(self.key.text())
+        self.voice_label.setText("实时音色 · " + self.voice["label"])
+        self.voice_button.setText(self.voice["button"])
+        self.voice_button.setEnabled(not edited and bool(self.voice["action"]))
+        self.voice_message.setText("请先保存并重新打开配置，再管理此空间的音色。" if edited else
+                                   self.voice.get("message", "选择即时保存，下次启动语音时生效。切回 Tina 会保留复刻音色。"))
+
+    def _choose_voice(self):
+        """复刻前默认取消，HTTPS 和文件校验都在后台执行。"""
+        if self.busy or not self.voice_button.isEnabled():
+            return
+        action = self.voice["action"]
+        upload = action == "create"
+        if upload:
+            box = QMessageBox(self)
+            box.setWindowTitle("创建并使用银狼音色？")
+            box.setText(bailian_voice.CONSENT)
+            accept = box.addButton("同意上传并创建", QMessageBox.AcceptRole)
+            box.setDefaultButton(box.addButton("取消", QMessageBox.RejectRole))
+            box.exec()
+            approved = box.clickedButton() is accept
+            box.deleteLater()
+            if not approved:
+                return
+        self.busy = True
+        self.voice_message.setText("正在处理音色，请稍候…")
+        self.setEnabled(False)
+        threading.Thread(target=self._manage_voice, args=(action, upload), name="bailian-voice").start()
+
+    def _manage_voice(self, action, upload):
+        """只向主线程返回提示和可用操作，保护服务端响应和凭据。"""
+        try:
+            result = bailian_voice.manage(self.saved, action, upload)
+        except Exception:
+            result = dict(label="待核对", button="请重新打开配置", action="", message="无法完成音色操作，请重新核对")
+        self._voice_done.emit(result)
+
+    @Slot(object)
+    def _finish_voice(self, result):
+        """回到 GUI 线程恢复控件。"""
+        self.voice, self.busy = result, False
+        self.setEnabled(True)
+        self._refresh_voice()
+
+    def done(self, result):
+        """创建中的音色需先收回结果，避免退出后重复上传。"""
+        if not self.busy:
+            super().done(result)
 
 
 class MainWindow(QMainWindow):
@@ -602,8 +679,8 @@ class MainWindow(QMainWindow):
         self.mic_gain_spin.setSuffix(" ×")
         self._field(device, "麦克风增益", self.mic_gain_spin, "声音太小时逐步提高，过高会失真。")
         self.cloud_voice_note = self._label(
-            f"百炼实时语音 · {VOICE}\n{MODEL}\n\n云端负责转写、视觉问答和语音回复。"
-            "本地参考音、长期记忆和电脑任务不参与本次语音。\n\n停止语音后可在顶部修改百炼配置。", "hint", True)
+            f"百炼实时语音\n{MODEL}\n\n云端负责转写、视觉问答和语音回复。"
+            "不会自动上传本地参考音，不使用长期记忆或电脑任务。\n\n停止语音后可在「百炼配置」管理音色。", "hint", True)
         voice_page.addWidget(self.cloud_voice_note)
         self.local_voice_panel = QWidget()
         speech = QVBoxLayout(self.local_voice_panel)
@@ -709,12 +786,12 @@ class MainWindow(QMainWindow):
         except ValueError as error:
             self.console.appendPlainText(str(error))
             return
-        dialog = QDialog(self)
+        dialog = BailianDialog(self)
         dialog.setWindowTitle("百炼配置")
         dialog.setMinimumWidth(470)
         layout = self._panel_layout(dialog, 24)
         layout.addWidget(self._label("语音和大脑共用百炼配置", "sectionTitle"))
-        layout.addWidget(self._label(f"语音　{MODEL}  ·  {VOICE}\n大脑　" + "  ·  ".join(CLOUD_MODELS), "hint"))
+        layout.addWidget(self._label(f"语音　{MODEL}\n大脑　" + "  ·  ".join(CLOUD_MODELS), "hint"))
         host = QLineEdit(saved.api_host)
         host.setPlaceholderText("业务空间 ID.cn-beijing.maas.aliyuncs.com")
         key = QLineEdit()
@@ -727,9 +804,10 @@ class MainWindow(QMainWindow):
         hint = self._label("从百炼控制台复制业务空间专属域名，不含协议和路径。"
                            "密钥以明文保存在本机 secrets/bailian.json。保存时不联网。", "hint", True)
         layout.addWidget(hint)
+        dialog.add_voice(layout, saved, host, key)
         buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Save).setText("保存到本机")
-        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.button(QDialogButtonBox.Cancel).setText("关闭")
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)

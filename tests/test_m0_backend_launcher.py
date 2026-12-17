@@ -214,6 +214,7 @@ def test_installer_mirror_failure_falls_back_without_disabling_tls(tmp_path, mon
         skip_transcription_model=True, whisper_model_dir=str(tmp_path / "external-whisper"))) is True
     assert calls[-3][-1] == installer.OFFICIAL_PIP_INDEX
     assert "PySide6" in calls[-2][-1] and "GatewayClient" in calls[-2][-1]
+    assert "reference_wav()" in calls[-2][-1] and "BailianConfig.load" not in calls[-2][-1]
     assert calls[-1][-1].endswith("prepare_macos.py")
     assert all("--trusted-host" not in call for call in calls)
     assert all(str(tmp_path / ".venv") not in argument for call in calls for argument in call)

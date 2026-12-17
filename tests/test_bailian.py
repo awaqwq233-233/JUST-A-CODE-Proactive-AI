@@ -10,7 +10,7 @@ import pytest
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
-from src.omni import bailian_client as cloud, bailian_config, bailian_protocol as protocol
+from src.omni import bailian_client as cloud, bailian_config, bailian_protocol as protocol, bailian_voice
 from src.omni import desktop_runtime, gateway_cli
 from src.omni.bailian_config import BailianConfig, MODEL
 from src.omni.media import LiveDevices
@@ -121,8 +121,16 @@ class SyntheticDevices(LiveDevices):
             self.speaker_callback(self.rendered, 4, None, False)
 
 
-def test_duplex_on_loopback_uses_onset_and_cancels_stale_audio(monkeypatch):
+@pytest.mark.parametrize("cloned", [False, True])
+def test_duplex_on_loopback_uses_onset_and_cancels_stale_audio(monkeypatch, private_path, cloned):
     """用回环 WS 传输两个连续话轮，核对图片时刻、打断、用量、字幕和退出。"""
+    voice = "Tina"
+    if cloned:
+        CONFIG.save()
+        voice = f"qwen-omni-vc-{bailian_voice._name(CONFIG)}-voice-20261217-abcd"
+        bailian_voice._save(CONFIG, bailian_voice.Selection(voice, True))
+    monkeypatch.setattr(bailian_voice, "reference_wav", lambda: pytest.fail("实时语音读取了复刻模板"))
+    monkeypatch.setattr(bailian_voice, "_post", lambda *_: pytest.fail("实时语音触发了音色操作"))
     captured, inits, packets, transcripts, states = [], [], [], [], []
     callbacks = GatewayCallbacks()
     callbacks.on_state = lambda state, info=None: states.append(state)
@@ -182,7 +190,8 @@ def test_duplex_on_loopback_uses_onset_and_cancels_stale_audio(monkeypatch):
     asyncio.run(scenario())
     assert states == ["connecting", "ready", "closed"]
     assert inits[0]["type"] == "session.update"
-    assert inits[0]["session"]["audio"]["output"]["voice"] == "Tina"
+    assert inits[0]["session"]["audio"]["output"]["voice"] == voice
+    assert "base64," not in str(inits)
     assert not {"tools", "ref_audio_base64", "system_prompt"} & inits[0]["session"].keys()
     assert packets[0]["type"] == "input_audio_buffer.append"
     assert len(base64.b64decode(packets[0]["audio"])) == 3200
@@ -194,7 +203,7 @@ def test_duplex_on_loopback_uses_onset_and_cancels_stale_audio(monkeypatch):
     stats = client.stats()
     assert stats["total_tokens"] == 14 and stats["played_audio_samples"] == 4 and stats["cloud_audio_samples"] == 8
     assert stats["cleanup_failures"] == 0 and stats["images_sent"] == 2
-    assert all(value not in str(stats) for value in ("private", "这是什么", "杯子", CONFIG.api_key))
+    assert all(value not in str(stats) for value in ("private", "这是什么", "杯子", CONFIG.api_key, voice))
 
 
 @pytest.mark.parametrize("consent_devices,consent_cloud", [(False, False), (True, False), (False, True)])
@@ -352,3 +361,24 @@ def test_cli_and_desktop_choose_only_cloud(private_path, monkeypatch, tmp_path):
         assert selected["settings"] == CONFIG and selected["consent_cloud"]
         assert selected["phone_usb"] and selected["output_device"] == 7
         assert not {"memory_provider", "ref_audio_path", "context_provider", "task_submitter", "brain_url"} & selected.keys()
+
+
+@pytest.mark.parametrize("echo", [None, "Tina", "different"])
+def test_clone_confirmation_before_devices(private_path, monkeypatch, echo):
+    """专属声音必须由服务端原样确认，否则拒绝开启采集及回落其他音色。"""
+    CONFIG.save()
+    ident = f"qwen-omni-vc-{bailian_voice._name(CONFIG)}-voice-20261217-abcd"
+    bailian_voice._save(CONFIG, bailian_voice.Selection(ident, True))
+    options = protocol.session_options()
+    if echo is None:
+        del options["audio"]["output"]["voice"]
+    else:
+        options["audio"]["output"]["voice"] = echo
+    socket = ScriptedSocket({"type":"session.updated", "session":options})
+    monkeypatch.setattr(cloud, "open_socket", lambda *_: socket)
+    client = cloud.BailianClient(settings=CONFIG, consent_devices=True, consent_cloud=True,
+                                 device_factory=lambda **kw: pytest.fail("音色未确认即启动设备"))
+    with pytest.raises(protocol.BailianError, match="音色") as error:
+        asyncio.run(client.run(max_sessions=1))
+    assert ident not in str(error.value)
+    assert socket.closed and socket.sent[0]["session"]["audio"]["output"]["voice"] == ident
