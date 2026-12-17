@@ -240,17 +240,18 @@ class HarnessBrain:
         server, process, thread = None, None, None
         try:
             cloud = self.model in CLOUD_MODELS
+            persona = system + ("只登记一次工具提议；返回已登记后结束，不重复调用。" if execute is None else "")
             if cloud:
                 from .bailian import BailianServer
                 from src.omni.bailian_config import BailianConfig
                 if domain not in {"voice", "assistant"}:
                     raise BrainError("私有记忆仅使用本地大脑")
-                server = BailianServer(boundary, BailianConfig.load(), self.model, steps)
+                server = BailianServer(boundary, BailianConfig.load(), self.model, steps,
+                                       system=persona, prompt=prompt)
                 endpoint = f"http://127.0.0.1:{server.server_port}/v1"
             else:
                 server = ToolServer(boundary)
                 endpoint = self.base_url + "/v1"
-            persona = system + ("只登记一次工具提议；返回已登记后结束，不重复调用。" if execute is None else "")
             patch = self.run_dir / "jac.patch.json"
             atomic_json(patch, build_patch(context, endpoint, persona=persona, plugin="production_plugin.mjs", model=self.model))
             plugin_config = self.run_dir / "voice-tools.json"

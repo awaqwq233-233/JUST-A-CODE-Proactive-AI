@@ -104,9 +104,27 @@ def installed():
         pytest.skip("独立 Harness 环境未安装")
 
 
+def test_bailian_task_messages_bind_the_explicit_prompt():
+    """保留用户主动输入的同名文字与工具链，拒绝改写任务或插入额外系统指令。"""
+    from src.brain.agent.bailian import task_messages
+    system = "使用本次工具"
+    prompt = "解释 Current working directory: 这句话的含义"
+    first = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+    history = [{"role": "assistant", "content": None, "tool_calls": [{"id": "one"}]},
+               {"role": "tool", "tool_call_id": "one", "content": "工作目录"}]
+    snapshot = {"role": "user", "content": "SDK 附加的本机路径"}
+    assert task_messages(first + [snapshot] + history + [snapshot], system, prompt) == first + history
+    with pytest.raises(BrainError, match="任务输入"):
+        task_messages(first, system, "另一任务")
+    with pytest.raises(BrainError, match="任务输入"):
+        task_messages(first, "另一系统指令", prompt)
+    with pytest.raises(BrainError, match="消息角色"):
+        task_messages(first + [first[0]], system, prompt)
+
+
 @pytest.mark.parametrize("model", ["qwen4-35b-a3b", "qwen4-max"])
 def test_bailian_sdk_uses_only_authorized_endpoint(installed, tmp_path, monkeypatch, model):
-    """真实 SDK 两回合只访问模拟百炼，任务文件和 SDK 子进程均不接触真实业务凭据。"""
+    """核对真实 SDK 两回合不外发工作目录，并保留用户问题和工具返回。"""
     from http.client import HTTPConnection
     from src.brain.agent import bailian
     from src.omni.bailian_config import BailianConfig
@@ -137,6 +155,12 @@ def test_bailian_sdk_uses_only_authorized_endpoint(installed, tmp_path, monkeypa
         result = job.run("查一下电池电量", info_types=("battery",))
     assert len(requests) == 2 and "80%" in speech_summary(result, ("battery",))
     assert all(item["model"] == model and item["stream_options"]["include_usage"] for item in requests)
+    for request in requests:
+        payload = json.dumps(request, ensure_ascii=False)
+        assert str(tmp_path) not in payload
+        assert "Current working directory:" not in payload
+        assert "查一下电池电量" in payload
+    assert "电池电量：80%" in json.dumps(requests[1]["messages"], ensure_ascii=False)
     assert job.manifest["model"] == model
     for file in job.run_dir.rglob("*"):
         if file.is_file():

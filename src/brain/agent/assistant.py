@@ -30,6 +30,8 @@ PERSONA = (
     "解释/规划/创作和现有工具能够处理的比较在本地完成；缺少资料先追问，明确云端或手机发送以deferred结束。"
     "不能用知识猜实时事实；不声称发送、安装、执行代码或其他未提供操作已完成。"
     "依次调用工具，最后必须调用finish；该工具只暂存结果，由程序核验交付。"
+    "若只需改写指令中给出的短文本，直接调用finish，在answer里按字数和格式只交付所需正文，"
+    "不额外加称呼、说明、字数或备选，不另写文件。"
     "内容较长可分多次write_text追加；表格用write_table生成XLSX。预算12次工具、180秒。"
 )
 
@@ -67,7 +69,7 @@ class AssistantTools:
             "answer": text_spec(), "citations": text_spec()})]
         specs += [schema("read_source", "按资料ID分页读取原文。", {"source": text_spec(), "offset": {"type": "integer"}}),
                   schema("compare_sources", "对两份已读取资料生成程序逐行差异。", {"left": text_spec(), "right": text_spec()}),
-                  schema("calculate", "纯数字算术，支持括号、加减乘除和百分比计算。", {"expression": text_spec()})]
+                  schema("calculate", "仅限数字算式，支持括号和加减乘除。不能统计字数或调用函数。", {"expression": text_spec()})]
         if "微信" in self.task:
             from src.tools.wechat import explicit_chat_names
             names = explicit_chat_names(self.task)

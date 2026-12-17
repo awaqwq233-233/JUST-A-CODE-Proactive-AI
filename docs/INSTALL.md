@@ -750,6 +750,8 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 | 云端 35B | `qwen4-35b-a3b` | 百炼按量计费，任务推理无需启动 LM Studio |
 | 云端 Max | `qwen4-max` | 同一空间独立授权，按所选型号计费 |
 
+已安装三档大脑的机器更新源码后，重启工作台即可启用百炼请求检查，自动排除 Harness 附加的工作目录。无需重新安装 Agent、下载模型或重编译语音后端。首次验证可在关闭语音的情况下提交一条虚构的短通知改写任务，检查任务中心的完成状态和正文。
+
 两个云端档位使用[百炼 Chat Completions](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope)。[官方模型能力](https://help.aliyun.com/zh/model-studio/text-generation-model)包含工具调用。保留安装器的独立 Harness 环境。选择云端大脑并确认后，通过「任务与资料」直接发布文字任务，或使用 Mac 本地语音的任务通道。多步任务可能产生多次调用。新任务只传任务原文、主动粘贴或补充的文字和必要工具结果，包括允许的系统状态或公开搜索结果。本地文件、目录、微信、持续记忆和电脑操作范围请用本地档。切换会清除待用资料，已提交的任务绑定原型号；重启后需选回同一个云端档，在「任务中心」手动继续。模型故障时不会自动换档。
 
 云端语音及手机输入只承担对话和感知，另选大脑仍可从工作台独立提交任务。以下步骤适用于实时语音。

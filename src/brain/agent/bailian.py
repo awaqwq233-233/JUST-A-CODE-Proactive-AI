@@ -11,6 +11,21 @@ from ..model_config import CLOUD_MODELS, CONTEXT_LIMIT, REASONING_EFFORTS, harne
 from .runner import ToolHandler, ToolServer
 
 
+def task_messages(messages, system, prompt):
+    """每阶段只授权一次任务输入。排除 SDK 另行插入的用户消息，包括本机工作目录快照。"""
+    initial = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+    if not isinstance(messages, list) or messages[:2] != initial:
+        raise BrainError("百炼请求与本次任务输入不符")
+    for message in messages[2:]:
+        role = message.get("role")
+        if role == "user":
+            continue
+        if role not in {"assistant", "tool"}:
+            raise BrainError("百炼任务包含未授权的消息角色")
+        initial.append(message)
+    return initial
+
+
 def completion(settings, model, request, boundary):
     """只转发受限文本回合，不继承请求头、目标地址或额外参数，不跟随重定向。"""
     settings.validate()
@@ -70,7 +85,9 @@ class BailianHandler(ToolHandler):
                 if server.remaining <= 0:
                     raise BrainError("百炼大脑超出本次回合预算")
                 server.remaining -= 1
-                data = completion(server.settings, server.model, json.loads(self.rfile.read(size)), server.boundary)
+                request = json.loads(self.rfile.read(size))
+                request["messages"] = task_messages(request["messages"], server.system, server.prompt)
+                data = completion(server.settings, server.model, request, server.boundary)
         except (OSError, HTTPException, ValueError, TypeError, AttributeError, KeyError, BrainError) as error:
             server.boundary.failure = str(error) if isinstance(error, BrainError) else "百炼大脑连接或协议异常"
             self.send_error(502)
@@ -88,9 +105,10 @@ class BailianHandler(ToolHandler):
 class BailianServer(ToolServer):
     """仅为已授权的本次任务在本机分配端口和两个互不通用的令牌。"""
 
-    def __init__(self, boundary, settings, model, steps):
+    def __init__(self, boundary, settings, model, steps, *, system, prompt):
         """API Key 不进入 SDK 的环境、命令行、配置、会话或工具参数。"""
         settings.validate()
+        self.system, self.prompt = system, prompt
         self.settings, self.model, self.remaining = settings, model, steps
         self.model_token, self.model_lock = secrets.token_urlsafe(32), threading.Lock()
         super().__init__(boundary, handler=BailianHandler)
