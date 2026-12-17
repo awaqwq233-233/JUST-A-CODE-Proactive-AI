@@ -157,6 +157,22 @@ class Rejected(ValueError):
     """服务端明确拒绝的请求不保留待核对标记。"""
 
 
+def _forbidden_message(response):
+    """仅识别已知的 403 错误码，不向界面转发服务端正文或账户信息。"""
+    try:
+        body = json.loads(response.read(16384))
+    except (HTTPException, OSError, ValueError, RecursionError):
+        body = None
+    code = body.get("code") if isinstance(body, dict) else None
+    if code == "AllocationQuota.FreeTierOnly":
+        return ("百炼「免费额度用完即停」已拦截音色请求（HTTP 403）。请在电脑端百炼控制台"
+                "「免费额度」查看 qwen-voice-enrollment。关闭该保护后，后续调用可能按量计费。")
+    if code == "Model.AccessDenied":
+        return ("百炼拒绝音色请求（HTTP 403）。请在该业务空间的「模型列表」核对 "
+                "qwen-voice-enrollment 的模型调用权限及 API Key 授权范围。")
+    return "百炼拒绝音色请求（HTTP 403）。请核对 qwen-voice-enrollment 的权限和额度。"
+
+
 def _post(settings, fields):
     """只访问校验过的业务空间，禁重定向、自动重发和原始错误回显。"""
     settings.validate()
@@ -169,8 +185,7 @@ def _post(settings, fields):
                            headers={"Authorization": "Bearer " + settings.api_key, "Content-Type": "application/json"})
             with client.getresponse() as response:
                 if response.status == 403:
-                    raise Rejected("百炼拒绝音色请求（HTTP 403）。请在该业务空间的「模型列表」核对 "
-                                   "qwen-voice-enrollment 的模型调用权限及 API Key 授权范围。")
+                    raise Rejected(_forbidden_message(response))
                 if response.status in (400, 401, 413, 422, 429):
                     raise Rejected(f"百炼拒绝音色请求（HTTP {response.status}），请检查权限、配额和音频要求")
                 if response.status != 200:

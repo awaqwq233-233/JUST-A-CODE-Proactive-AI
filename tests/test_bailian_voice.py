@@ -168,11 +168,18 @@ def test_simultaneous_registration_refused(fake):
     assert not fake[0]
 
 
-def test_missing_enrollment_permission_blocks_before_upload(fake):
-    """实时语音可用不代表复刻获批，列表返回 403 时不发送参考音或改变默认音色。"""
+@pytest.mark.parametrize("code, hint", [
+    ("Model.AccessDenied", "模型列表"),
+    ("AllocationQuota.FreeTierOnly", "免费额度用完即停"),
+    ("Unknown.Rejection", "权限和额度"),
+])
+def test_enrollment_rejection_blocks_before_upload(fake, code, hint):
+    """区分模型权限、免费额度保护与未知拒绝，列表拒绝时不上传模板或切换音色。"""
     requests, replies = fake
-    replies.append((403, {"code": "Model.AccessDenied", "message": CONFIG.api_key}))
+    replies.append((403, {"code": code, "message": CONFIG.api_key}))
     result = voice.manage(CONFIG, "create", True)
+    assert hint in result["message"] and result["action"] == "create"
+    assert ("按量计费" in result["message"]) == (code == "AllocationQuota.FreeTierOnly")
     assert "qwen-voice-enrollment" in result["message"] and CONFIG.api_key not in str(result)
     assert [r["input"]["action"] for r in requests] == ["list"]
     assert "audio" not in requests[0]["input"] and voice.selected_voice(CONFIG) == "Tina"

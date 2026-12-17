@@ -797,3 +797,5 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 3. 程序只接受随仓库提供的 `voices/silverwalf_voice.wav`，不会取用设备录音或用户在本地语音页另选的 WAV。先查同一空间、模板和目标模型的匹配音色，能复用时不上传。新建时通过 HTTPS 提交一次模板，创建完成后自动选中。创建过程不启动麦克风。
 4. 若结果未知，点击「核对创建结果」只查询，不重传。未查到时先到控制台确认，确需重建再单独同意。音色选择存入 Git 忽略的 `secrets/bailian-voice-*.json`，不含 API Key 或音频。切换业务空间时分开存储。切回 Tina 不会删除云端音色。
 5. 启动百炼实时语音并单独同意传输，客户端在打开设备前检查专属音色回执。若不匹配，会话终止。可在「百炼配置」切回 Tina 排查。工作台与终端共用本机选择。测试时用同一句短问和一段数字对照发音、响应时间与打断，真人反馈和原始材料只留在本机。
+
+**已开通模型仍返回 HTTP 403** 时，注意区分错误码。`AllocationQuota.FreeTierOnly` 表示当前请求受免费额度限制。用电脑打开百炼控制台的[免费额度](https://bailian.console.aliyun.com/cn-beijing/costing-balance/free-quota)，搜索 `qwen-voice-enrollment`，核对剩余额度、有效期和「免费额度用完即停」。关闭该模型的保护后，后续调用可按量计费。额度耗尽后可能无法重新开启。请按需决定是否保留保护，J.A.C. 不会代为调整。若列表查询就被拒绝，程序不会上传模板。[百炼免费额度规则](https://help.aliyun.com/zh/model-studio/new-free-quota)
