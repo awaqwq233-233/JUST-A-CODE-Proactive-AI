@@ -15,6 +15,7 @@ import numpy as np
 from .gateway_client import GatewayClient, GatewayCallbacks, ROOT
 from .bailian_client import BailianClient
 from .bailian_config import BailianConfig
+from .bailian_protocol import DEFAULT_VAD, VAD_MODES
 from .dialogue import voice_event
 from .media import request_camera_permission
 from . import realtime_protocol as protocol
@@ -109,6 +110,8 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--backend", choices=("gateway", "bailian"), default="gateway",
                         help="语音服务，默认本地 Gateway，百炼配置在 secrets/bailian.json")
+    parser.add_argument("--bailian-vad", choices=VAD_MODES,
+                        help=f"仅供百炼终端会话对照开口检测方式，默认 {DEFAULT_VAD}")
     parser.add_argument("--consent-devices", action="store_true", help="同意使用设备且已戴耳机")
     parser.add_argument("--consent-cloud", action="store_true", help="同意百炼接收持续音频和开启视频时的开口帧，可能产生费用")
     parser.add_argument("--gui", action="store_true", help="打开工作台，点击启动语音才开启设备")
@@ -143,6 +146,8 @@ def main(argv=None) -> int:
         parser.error("百炼使用实时设备与云端转写，不支持文件回放、本地转写开关或记忆目录")
     if args.consent_cloud and not cloud:
         parser.error("--consent-cloud 仅用于 --backend bailian")
+    if args.bailian_vad and (not cloud or args.gui):
+        parser.error("--bailian-vad 仅用于 --backend bailian 的终端会话")
     args.report = args.report or ROOT / f"output/m1/{args.backend}.json"
     if sys.version_info[:2] != (3, 11):
         parser.error("方案 B Gateway 入口必须使用 Python 3.11")
@@ -215,7 +220,7 @@ def main(argv=None) -> int:
                   video_enabled=video_enabled, session_seconds=args.session_seconds, video_fps=args.fps,
                   mic_gain=args.mic_gain, retry_limit=args.retry_limit)
     if cloud:
-        client = BailianClient(settings=settings, consent_cloud=True, **kwargs)
+        client = BailianClient(settings=settings, consent_cloud=True, vad_mode=args.bailian_vad or DEFAULT_VAD, **kwargs)
     else:
         client = GatewayClient(url=args.url, ref_audio_path=args.voice,
                                transcription_enabled=args.transcription if args.transcription is not None else (
@@ -246,7 +251,9 @@ def main(argv=None) -> int:
     report = {"backend": args.backend, "outcome": outcome, "error_type": error_type, "stats": client.stats(),
               "input_source": "phone_usb" if args.phone_usb else "file" if args.input_file else "desktop",
               "live_devices": args.input_file is None, "media_recorded": False}
-    if not cloud:
+    if cloud:
+        report["vad_mode"] = args.bailian_vad or DEFAULT_VAD
+    else:
         report["m0_acceptance"] = "user_approved_30min_waived"
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

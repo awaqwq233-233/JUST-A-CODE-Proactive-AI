@@ -12,7 +12,7 @@ from uuid import uuid4
 import numpy as np
 
 from .dialogue import (focused_question, greeting_answer, noise_transcript,
-                       normalize_transcript, visual_key, visual_question_key)
+                       normalize_transcript, playback_stop, visual_key, visual_question_key)
 from .transcription_worker import WhisperProcess, DEFAULT_MODEL_DIR
 from src.tools.search_query import web_instruction
 from src.tools.local_intents import local_instruction, is_local_request, SCOPE_PROMPT
@@ -226,11 +226,6 @@ def perception_request(text):
     return bool(conversation_retry_key(text) or re.fullmatch(
         r"(?:请你|请|帮我)?(?:实时|时时|持续)?(?:汇报|描述|告诉我)(?:一下)?(?:他|她|它|这个人|画面中的人)(?:现在)?(?:在干什么|在做什么)",
         normalize_transcript(text)))
-
-
-def playback_stop(text):
-    """完整匹配面向播放的停止词，保留转写原文，不把同音词解释成工具授权。"""
-    return bool(text and re.fullmatch(r"停{1,4}|停一下|先停一下|停止播报|别说了", normalize_transcript(text)))
 
 
 class TaskPipeline:

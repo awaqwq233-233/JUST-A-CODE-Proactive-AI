@@ -68,6 +68,7 @@ class LiveDevices:
         self._playback_running = self._playback_gap_pending = False
         self._playback_ready_at = self._playback_last_sample_at = 0.0
         self._playback_last_guard = None
+        self._prebuffered_guard = None
         self.playback_prebuffer_waits = self.playback_resume_gap_events = 0
         self.playback_resume_gap_max_ms = 0.0
 
@@ -88,6 +89,7 @@ class LiveDevices:
         output.fill(0)
         offset = 0
         while offset < frames:
+            beginning = False
             if self.pending_output_cancel is not None and self.pending_output_cancel.is_set():
                 self.pending_output = np.zeros(0, dtype="float32")
                 self.pending_output_cancel = None
@@ -103,15 +105,18 @@ class LiveDevices:
                     self._playback_running = False
                     continue
                 if not self._playback_running:
+                    beginning = True
                     self._playback_running = True
                     self._playback_gap_pending = (self.pending_output_cancel is not None
                         and self.pending_output_cancel is self._playback_last_guard)
                     # 同一句缺块恢复时不重复等待整段预缓冲。
                     self._playback_ready_at = 0 if self._playback_gap_pending else ready_at
-                    self.playback_prebuffer_waits += self._clock() < self._playback_ready_at
             now = self._clock()
             if now < self._playback_ready_at:
-                return
+                if self.pending_output_cancel is None or self.pending_output_cancel is not self._prebuffered_guard:
+                    self.playback_prebuffer_waits += beginning
+                    return
+                self._playback_ready_at = 0
             if self._playback_gap_pending:
                 self._playback_gap_pending = False
                 self.playback_resume_gap_events += 1
@@ -254,6 +259,10 @@ class LiveDevices:
     def enqueue_task_output(self, samples, cancellation) -> None:
         """沿用同一播放流，取消标志使停止或重连后的排队任务块也不会发声。"""
         self.enqueue_output((samples, cancellation))
+
+    def release_prebuffer(self, cancellation) -> None:
+        """允许已备足音频的当前回复提前起播，旧回复的标记不会放行下一轮。"""
+        self._prebuffered_guard = cancellation
 
     def enqueue_complete_reply(self, samples, cancellation) -> None:
         """整句已核验完成，下一次设备回调即可连续输出，仍可随时打断。"""

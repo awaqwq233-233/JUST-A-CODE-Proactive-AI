@@ -19,6 +19,15 @@ def normalize_transcript(text):
     return re.sub(r"[\s，。！？、,.!?：:；;]", "", text.translate(table)).replace("记忆体", "内存")
 
 
+def playback_stop(text, *, interrupting=False):
+    """仅匹配整句停止词，百炼播报中被打断时才容忍孤立的同音转写。"""
+    if not text:
+        return False
+    key = normalize_transcript(text)
+    return bool(re.fullmatch(r"停{1,4}|(?:停一下){1,4}|先停一下|停止播报|别说了", key)
+                or (interrupting and key == "听一下"))
+
+
 def greeting_answer(text):
     """只对完整招呼本地接话，带具体问题时保留用户原意。"""
     key = normalize_transcript(text).replace("嗎", "吗").replace("聽", "听")

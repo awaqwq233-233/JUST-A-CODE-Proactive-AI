@@ -14,7 +14,11 @@ from . import bailian_protocol as protocol
 from .bailian_config import MODEL, BailianConfig
 from .bailian_protocol import BailianError
 from .bailian_voice import selected_voice
+from .dialogue import playback_stop
 from .voice_client import VoiceClient
+
+# 长回复已收到 1.28 秒可播内容时可以提前起播，实际等待仍以首包后 150 ms 为限。
+PREBUFFER_SAMPLES = 24_000 * 1280 // 1000
 
 
 def open_socket(settings):
@@ -42,6 +46,9 @@ class _Conversation:
         self.speaking = self.awaiting_reply = False
         self.guard = threading.Event()
         self.text_source = None
+        self.pending_text = None
+        self.silent_turn = self.interrupting = False
+        self.response_samples = 0
 
     async def _speech_started(self, event):
         """收到 VAD 开口事件立即撤销旧音频，按已发送采样数映射到设备采集时钟。"""
@@ -52,20 +59,54 @@ class _Conversation:
         self.speaking = self.awaiting_reply = True
         self.guard.set()
         self.response_id = None
+        self.response_samples = 0
+        self.silent_turn = False
+        self.pending_text = ""
+        start = event.get("audio_start_ms")
+        stamp = None
+        if self.sent_ms and type(start) is int and 0 <= start <= self.sent_ms:
+            stamp = self.last_stamp - (self.sent_ms - start) / 1000
+        self.interrupting = stamp is not None and self.devices.playing_at(stamp, 0)
         self.callbacks.on_listen()
         self.client.count(speech_starts=1)
         if not self.client.device_kwargs["video_enabled"] or not self.sent_ms:
             return
-        start = event.get("audio_start_ms")
-        image = None
-        if type(start) is int and 0 <= start <= self.sent_ms:
-            stamp = self.last_stamp - (self.sent_ms - start) / 1000
-            image = protocol.encode_image(self.devices.frame_at(stamp))
+        image = protocol.encode_image(self.devices.frame_at(stamp)) if stamp is not None else None
         if image is None:
             self.client.count(images_skipped=1)
             return
         await protocol.send(self.ws, "input_image_buffer.append", image=image)
         self.client.count(images_sent=1)
+
+    def _flush_text(self):
+        """仅暂存抢在用户转写前到达的字幕，避免先显示停播确认，不阻塞音频。"""
+        text, self.pending_text = self.pending_text, None
+        if text and not self.guard.is_set() and not self.client._stop.is_set():
+            self.client.deliver_text(text)
+
+    def _transcription(self, event):
+        """整句命中时撤销本轮已排队的采样，并拦住稍后自动生成的确认回复。"""
+        if event.get("item_id", self.item_id) != self.item_id or self.silent_turn:
+            return
+        text = event.get("transcript")
+        if event["type"].endswith(".failed"):
+            self.client.count(transcription_failures=1)
+            self.callbacks.on_task_event("transcription_rejected", {"reason": "no_transcription"})
+        elif isinstance(text, str) and text.strip():
+            text = text.strip()
+            if playback_stop(text, interrupting=self.interrupting):
+                self.guard.set()
+                self.silent_turn = True
+                self.awaiting_reply = False
+                self.client.count(playback_stops=1)
+            self.callbacks.on_user_transcript(text)
+            self.client.count(transcriptions=1)
+            if self.silent_turn:
+                self.callbacks.on_listen()
+                self.callbacks.on_task_event("playback_stopped", {})
+        self._flush_text()
+        if self.response_samples >= PREBUFFER_SAMPLES and not self.guard.is_set():
+            self.devices.release_prebuffer(self.guard)
 
     def _response_done(self, response):
         """记录服务端用量，过期响应的结束事件不得终止新回复。"""
@@ -82,8 +123,12 @@ class _Conversation:
             self.guard.set()
             if status not in ("cancelled", "canceled"):
                 raise BailianError("百炼未能完成语音回复，请检查模型权限与额度")
+        elif self.response_samples and not self.guard.is_set() and self.pending_text is None:
+            self.devices.release_prebuffer(self.guard)
+        self._flush_text()
         self.client.count(responses_done=1)
-        self.callbacks.on_listen()
+        if not self.silent_turn:
+            self.callbacks.on_listen()
 
     def _output(self, event):
         """只接收当前响应 ID 的流式字幕与音频，取消后的迟到片段不出声。"""
@@ -94,6 +139,10 @@ class _Conversation:
         if kind == "response.audio.delta":
             samples = protocol.decode_audio(event.get("delta"))
             self.devices.enqueue_task_output(samples, self.guard)
+            previous = self.response_samples
+            self.response_samples += len(samples)
+            if self.pending_text is None and previous < PREBUFFER_SAMPLES <= self.response_samples:
+                self.devices.release_prebuffer(self.guard)
             self.client.count(cloud_audio_samples=len(samples))
             self.callbacks.on_audio_chunk(samples.tobytes())
         elif kind in ("response.audio_transcript.delta", "response.text.delta", "response.audio_transcript.done"):
@@ -103,7 +152,10 @@ class _Conversation:
             text = event.get("transcript" if kind.endswith(".done") else "delta")
             if isinstance(text, str) and text:
                 self.text_source = kind
-                self.client.deliver_text(text)
+                if self.pending_text is None:
+                    self.client.deliver_text(text)
+                else:
+                    self.pending_text = (self.pending_text + text)[-8192:]
 
     async def receive(self):
         """由服务端 VAD 自动提交并生成回复，客户端不额外发起第二次生成。"""
@@ -115,23 +167,21 @@ class _Conversation:
             elif kind in ("input_audio_buffer.speech_stopped", "input_audio_buffer.committed"):
                 if event.get("item_id", self.item_id) == self.item_id:
                     self.speaking = False
-            elif kind == "conversation.item.input_audio_transcription.completed":
-                text = event.get("transcript")
-                if event.get("item_id", self.item_id) == self.item_id and isinstance(text, str) and text.strip():
-                    self.callbacks.on_user_transcript(text.strip())
-                    self.client.count(transcriptions=1)
-            elif kind == "conversation.item.input_audio_transcription.failed":
-                self.client.count(transcription_failures=1)
-                self.callbacks.on_task_event("transcription_rejected", {"reason": "no_transcription"})
+            elif kind in ("conversation.item.input_audio_transcription.completed",
+                          "conversation.item.input_audio_transcription.failed"):
+                self._transcription(event)
             elif kind == "response.created":
                 if self.speaking:
                     continue
                 self.response_id = event["response"].get("id")
                 if not self.response_id:
                     raise BailianError("百炼回复缺少响应 ID")
-                self.guard = threading.Event()
+                # 转写与 response.created 的顺序不固定，静默话轮不可重置已撤销的标记。
+                if not self.silent_turn:
+                    self.guard = threading.Event()
+                self.response_samples = 0
                 self.text_source = None
-                self.awaiting_reply = True
+                self.awaiting_reply = not self.silent_turn
             elif kind == "response.done":
                 self._response_done(event["response"])
             elif kind.startswith("response."):
@@ -180,9 +230,12 @@ class _Conversation:
 class BailianClient(VoiceClient):
     """复用本机音画设备与 Qt 生命周期，完全独立于本地推理、转写和工具。"""
 
-    def __init__(self, *, settings: BailianConfig, consent_cloud=False, **options):
+    def __init__(self, *, settings: BailianConfig, consent_cloud=False, vad_mode=protocol.DEFAULT_VAD, **options):
         """保留本次显式选择的凭据和授权，不读取本地参考音或创建任务管线。"""
         super().__init__(**options)
+        if vad_mode not in protocol.VAD_MODES:
+            raise ValueError("不支持的百炼语音检测模式")
+        self.vad_mode = vad_mode
         self.settings = settings
         self.consent_cloud = consent_cloud
         self.device_kwargs.update(streaming=True, playback_prebuffer_seconds=.15)
@@ -201,7 +254,7 @@ class BailianClient(VoiceClient):
     async def _session(self):
         """先完成鉴权与会话协商，再开设备，连接异常时也先停采集再退避。"""
         async with open_socket(self.settings) as ws:
-            await protocol.initialize(ws, self.voice)
+            await protocol.initialize(ws, self.voice, vad_mode=self.vad_mode)
             if self._stop.is_set():
                 return
             devices = self.device_factory(**self.device_kwargs)

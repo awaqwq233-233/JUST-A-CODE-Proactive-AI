@@ -13,6 +13,7 @@ from websockets.asyncio.server import serve
 from src.omni import bailian_client as cloud, bailian_config, bailian_protocol as protocol, bailian_voice
 from src.omni import desktop_runtime, gateway_cli
 from src.omni.bailian_config import BailianConfig, MODEL
+from src.omni.dialogue import playback_stop
 from src.omni.media import LiveDevices
 from src.omni.phone_media import PhoneDevices
 from src.omni.voice_client import GatewayCallbacks
@@ -246,6 +247,186 @@ class ScriptedSocket:
         self.sent.append(json.loads(message))
 
 
+@pytest.mark.parametrize("mode", protocol.VAD_MODES)
+def test_vad_handshake_requires_selected_mode(mode):
+    """三种 VAD 只改变检测方式，保留句末时间，拒绝静默切换或关闭打断。"""
+    options = protocol.session_options(vad_mode=mode)
+    socket = ScriptedSocket({"type": "session.updated", "session": options})
+    asyncio.run(protocol.initialize(socket, vad_mode=mode))
+    assert socket.sent[0]["session"]["turn_detection"] == {"type": mode, "silence_duration_ms": 600}
+    assert protocol.session_options()["turn_detection"]["type"] == "server_vad"
+    for wrong in ({"type": "other"}, {"type": mode, "interrupt_response": False}, ["unexpected"]):
+        socket = ScriptedSocket({"type": "session.updated", "session": {**options, "turn_detection": wrong}})
+        with pytest.raises(protocol.BailianError):
+            asyncio.run(protocol.initialize(socket, vad_mode=mode))
+    with pytest.raises(ValueError):
+        cloud.BailianClient(settings=CONFIG, vad_mode="unrecognized")
+
+
+class AudioReplay:
+    """同一百炼话轮状态机和真实输出回调，事件、时钟、波形均由测试提供。"""
+
+    def __init__(self):
+        """不连接网络和音频设备，仅准备有界缓冲与回调记录。"""
+        self.now = 1.
+        self.tasks, self.transcripts = [], []
+        callbacks = GatewayCallbacks()
+        callbacks.on_task_event = lambda state, detail: self.tasks.append(state)
+        callbacks.on_user_transcript = self.transcripts.append
+        self.client = cloud.BailianClient(settings=CONFIG, callbacks=callbacks, video_enabled=False)
+        self.devices = LiveDevices(**self.client.device_kwargs, clock=lambda: self.now)
+        self.session = cloud._Conversation(self.client, None, self.devices)
+
+    def feed(self, *events):
+        """逐批通过协议接收器处理事件，批间允许模拟声卡回调和网络迟到。"""
+        self.session.ws = ScriptedSocket(*events, EOFError())
+        with pytest.raises(EOFError):
+            asyncio.run(self.session.receive())
+        assert not self.session.ws.sent
+
+    def turn(self, item, start=0):
+        """提供映射到虚拟单调时钟的开口时刻。"""
+        self.session.sent_ms = 1200
+        self.session.last_stamp = 1.2
+        self.feed({"type": "input_audio_buffer.speech_started", "item_id": item, "audio_start_ms": start},
+                  {"type": "input_audio_buffer.committed", "item_id": item})
+
+    def render(self, time):
+        """取 50 ms 声卡输出，不经过操作系统或耳机。"""
+        self.now = time
+        block = np.empty((1200, 1), dtype="<f4")
+        self.devices.speaker_callback(block, 1200, None, False)
+        return block[:, 0]
+
+
+def transcript(item, text):
+    """生成带用户话轮标识的最终转写。"""
+    return {"type": "conversation.item.input_audio_transcription.completed", "item_id": item, "transcript": text}
+
+
+def audio_chunk(rid, value=8192, count=7680):
+    """生成带响应标识和确定音量的 24 kHz 单声道合成块。"""
+    data = base64.b64encode(np.full(count, value, "<i2").tobytes()).decode()
+    return {"type": "response.audio.delta", "response_id": rid, "delta": data}
+
+
+@pytest.mark.parametrize("order", ["before", "after_text", "after_audio", "after_done"])
+def test_silent_stop_is_scoped_to_current_turn(order):
+    """用户最终转写可先到或迟到，停词撤销排队音频，重复回执和旧响应不影响下一问。"""
+    replay = AudioReplay()
+    replay.turn("a")
+    stop = transcript("a", "停一下。")
+    created = {"type": "response.created", "response": {"id": "one"}}
+    caption = {"type": "response.audio_transcript.delta", "response_id": "one", "delta": "确认"}
+    done = {"type": "response.done", "response": {"id": "one", "status": "completed", "usage": {"total_tokens": 7}}}
+    if order == "before":
+        replay.feed(stop)
+    replay.feed(created)
+    if order != "after_done":
+        replay.feed(caption)
+    if order == "after_text":
+        replay.feed(stop)
+    replay.feed(*[audio_chunk("one") for _ in range(4)])
+    if order == "after_done":
+        replay.feed(done)
+    assert not replay.render(1.05).any()
+    replay.feed(stop, stop, caption, audio_chunk("one"))
+    if order != "after_done":
+        replay.feed(done)
+    assert not replay.session.awaiting_reply
+    assert not replay.render(1.25).any()
+    assert replay.client.get_reply_text() == ""
+    assert replay.tasks == ["playback_stopped"] and replay.transcripts == ["停一下。"]
+    assert replay.client.stats()["playback_stops"] == 1
+    assert replay.client.stats()["total_tokens"] == 7
+    replay.turn("b")
+    replay.feed(transcript("b", "三加五"), {"type": "response.created", "response": {"id": "two"}},
+                stop, caption, audio_chunk("one", -8192),
+                {"type": "response.text.delta", "response_id": "two", "delta": "八"},
+                audio_chunk("two", count=1200),
+                {"type": "response.done", "response": {"id": "two", "status": "completed"}})
+    np.testing.assert_array_equal(replay.render(1.3), .25)
+    assert replay.client.get_reply_text() == "八" and replay.tasks == ["playback_stopped"]
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_early_caption_resumes_without_blocking_audio(failed):
+    """转写晚于回复或转写失败时，普通话轮的字幕只补发一次，音频不延长等待。"""
+    replay = AudioReplay()
+    replay.turn("a")
+    replay.feed({"type": "response.created", "response": {"id": "one"}},
+                {"type": "response.text.delta", "response_id": "one", "delta": "早"},
+                audio_chunk("one"))
+    assert not replay.client.get_reply_text()
+    np.testing.assert_array_equal(replay.render(1.15), .25)
+    if failed:
+        replay.feed({"type": "conversation.item.input_audio_transcription.failed", "item_id": "a"})
+        assert replay.tasks == ["transcription_rejected"]
+    else:
+        replay.feed(transcript("a", "你好"))
+    replay.feed({"type": "response.text.delta", "response_id": "one", "delta": "上好"})
+    assert replay.client.get_reply_text() == "早上好"
+
+
+def test_stop_homophone_requires_playback_overlap():
+    """合成停词误转成「听一下」仅在播报重叠时静默，其他话语不改写。"""
+    for phrase in ["停", "停一下，停一下！", "先停一下", "别说了", "停止播报"]:
+        assert playback_stop(phrase)
+    for phrase in ["听一下音乐", "停一下是什么意思", "不要停一下", "先停一下然后继续", "嗯", ""]:
+        assert not playback_stop(phrase, interrupting=True)
+    assert not playback_stop("听一下。")
+    replay = AudioReplay()
+    replay.turn("a")
+    replay.feed(transcript("a", "听一下。"), {"type": "response.created", "response": {"id": "one"}},
+                audio_chunk("one"), *[audio_chunk("one", -8192) for _ in range(3)])
+    np.testing.assert_array_equal(replay.render(1.), .25)
+    replay.turn("b", 1020)
+    replay.feed(transcript("b", "听一下。"), {"type": "response.created", "response": {"id": "two"}},
+                audio_chunk("two"))
+    assert not replay.render(1.25).any() and replay.tasks == ["playback_stopped"]
+    assert replay.transcripts == ["听一下。", "听一下。"]
+
+
+def test_prebuffer_release_does_not_carry_to_next_turn():
+    """前一轮提前起播不会放行下一轮单块，排队但未出声时的「听一下」仍保留。"""
+    replay = AudioReplay()
+    replay.turn("a")
+    replay.feed(transcript("a", "请回答"), {"type": "response.created", "response": {"id": "one"}},
+                *[audio_chunk("one", -8192) for _ in range(4)])
+    replay.turn("b", 1020)
+    replay.feed(transcript("b", "听一下"), {"type": "response.created", "response": {"id": "two"}},
+                audio_chunk("two"))
+    assert not replay.render(1.05).any() and not replay.tasks
+    np.testing.assert_array_equal(replay.render(1.15), .25)
+
+
+@pytest.mark.parametrize("arrivals,first_ms", [
+    ((0, 0, 0, 0), 0), ((0, 10, 20, 40), 50), ((0, 420, 420, 420), 150),
+    ((0, 0, 700, 700), 150), ((0, 0, 0, 1050), 150),
+])
+def test_cloud_playback_starts_by_original_deadline(arrivals, first_ms):
+    """快包达到阈值就放行，慢包只等原有上限，验证音量、顺序和句中连续性。"""
+    replay = AudioReplay()
+    replay.turn("a")
+    replay.feed(transcript("a", "请回答"), {"type": "response.created", "response": {"id": "one"}})
+    levels = [.25, -.25, .5, -.5]
+    blocks = []
+    for ms in range(0, 1500, 10):
+        replay.now = 1 + ms / 1000
+        for arrival, level in zip(arrivals, levels):
+            if ms == arrival:
+                replay.feed(audio_chunk("one", int(level * 32768)))
+        if ms % 50 == 0:
+            blocks.append(replay.render(replay.now))
+    pcm = np.concatenate(blocks)
+    start = first_ms * 24
+    expected = np.repeat(levels, 7680)
+    assert not pcm[:start].any() and not pcm[start + len(expected):].any()
+    np.testing.assert_array_equal(pcm[start:start + len(expected)], expected)
+    assert replay.devices.playback_resume_gap_events == 0
+    assert replay.devices.played_samples == len(expected)
+
+
 @pytest.mark.parametrize("event", [
     {"type": "error", "error": {"code": "InvalidApiKey", "message": CONFIG.api_key}},
     {"type": "session.updated", "session": {**protocol.session_options(), "model": "other"}},
@@ -267,7 +448,7 @@ def test_rejected_handshake_never_opens_devices(event, monkeypatch):
 
 def test_reconnect_no_video_and_no_replay(monkeypatch):
     """断开后先释放设备再建会话，纯语音不发图片或跨轮注入历史对话。"""
-    ready = {"type": "session.updated", "session": protocol.session_options()}
+    ready = {"type": "session.updated", "session": protocol.session_options(vad_mode="semantic_vad_ec")}
     first = ScriptedSocket(ready, ConnectionError("中断"))
     second = ScriptedSocket(ready, {"type": "input_audio_buffer.speech_started", "audio_start_ms": 0},
                             {"type": "input_audio_buffer.speech_stopped"},
@@ -289,9 +470,10 @@ def test_reconnect_no_video_and_no_replay(monkeypatch):
 
     monkeypatch.setattr(cloud, "open_socket", open_session)
     client = cloud.BailianClient(settings=CONFIG, consent_cloud=True, consent_devices=True, retry_limit=1,
-                                 device_factory=factory, session_seconds=5, video_enabled=False)
+                                 device_factory=factory, session_seconds=5, video_enabled=False, vad_mode="semantic_vad_ec")
     asyncio.run(client.run(max_sessions=1))
     assert first.sent[0]["session"] == second.sent[0]["session"]
+    assert first.sent[0]["session"]["turn_detection"]["type"] == "semantic_vad_ec"
     assert len(second.sent) == 51 and all("image" not in message for message in second.sent)
     assert second.closed and client.stats()["sessions_started"] == 2
     assert all(d.stop_event.is_set() for d in devices)
@@ -303,6 +485,8 @@ def test_reconnect_no_video_and_no_replay(monkeypatch):
     ["--backend", "bailian", "--consent-cloud", "--consent-devices"],
     ["--backend", "bailian", "--consent-cloud", "--input-file", "never-read.wav"],
     ["--consent-cloud", "--consent-devices"],
+    ["--bailian-vad", "semantic_vad", "--consent-devices"],
+    ["--backend", "bailian", "--gui", "--bailian-vad", "semantic_vad"],
 ])
 def test_cli_rejects_unsafe_options_before_camera(private_path, monkeypatch, args):
     """终端未授权、缺少配置、冲突参数均不能触发摄像头探测或网络。"""
@@ -343,10 +527,11 @@ def test_cli_and_desktop_choose_only_cloud(private_path, monkeypatch, tmp_path):
         monkeypatch.setattr(module, "GatewayClient", lambda **kw: pytest.fail("同时启动了本地服务"))
     report = tmp_path / "usage.json"
     assert gateway_cli.main(["--backend", "bailian", "--consent-cloud", "--consent-devices",
-        "--phone-usb", "--output-device", "7", "--report", str(report)]) == 0
+        "--phone-usb", "--output-device", "7", "--bailian-vad", "semantic_vad", "--report", str(report)]) == 0
     data = report.read_text(encoding="utf-8")
     assert CONFIG.api_key not in data and CONFIG.api_host not in data
     assert json.loads(data)["backend"] == "bailian" and "m0_acceptance" not in data
+    assert json.loads(data)["vad_mode"] == options[0]["vad_mode"] == "semantic_vad"
     runtime = desktop_runtime.DesktopRuntime()
     cfg = Config(omni_backend="bailian", gateway_phone_usb=True, gateway_consent_devices=True,
                  gateway_output_device=7, omni_ref_audio="missing.wav")
