@@ -11,9 +11,11 @@ import threading
 import time
 
 import av
+import cv2
 import numpy as np
 
 from .media import LiveDevices
+from .phone_vision import OpeningFrames
 
 ROOT = Path(__file__).resolve().parents[2]
 BRIDGE = ROOT / ".cache/phone" / json.loads((ROOT / "phone.lock.json").read_text(encoding="utf-8"))["bundle"]
@@ -30,10 +32,28 @@ class PhoneDevices(LiveDevices):
         self.origin = None
         self.next_video_time = None
         self.disconnected = False
+        limit = None
+        if self.streaming:
+            from .bailian_protocol import MAX_IMAGE_BYTES
+            limit = MAX_IMAGE_BYTES
+        self.openings = OpeningFrames(limit)
+        self.onset_frames = self.onset_sharper_frames = 0
+        self.onset_max_age_ms = 0.
+
+    def frame_at(self, timestamp):
+        """本地视觉问句和云端开口事件共享原始帧率，迟到事件仍可查预览历史。"""
+        result = self.openings.at(timestamp)
+        if result is None:
+            return super().frame_at(timestamp)
+        jpeg, age, sharper = result
+        self.onset_frames += 1
+        self.onset_sharper_frames += sharper
+        self.onset_max_age_ms = max(self.onset_max_age_ms, age * 1000)
+        return jpeg
 
     def _gateway_packet(self, block, end):
         """本地一秒上行仍按手机媒体时间匹配中点之前最近的后摄画面。"""
-        return block, self.frame_at(end - .5)
+        return block, super().frame_at(end - .5)
 
     def start(self):
         """确认 USB 已获授权，创建私有命名管道，只启动手机输入及 Mac 输出。"""
@@ -96,7 +116,7 @@ class PhoneDevices(LiveDevices):
                                 self._receive_audio(pcm)
                     if not self.stop_event.is_set():
                         raise EOFError("手机媒体流结束")
-        except (EOFError, av.FFmpegError, OSError, RuntimeError, ValueError, queue.Full) as error:
+        except (EOFError, av.FFmpegError, cv2.error, OSError, RuntimeError, ValueError, queue.Full) as error:
             if not self.stop_event.is_set():
                 self.disconnected = isinstance(error, (EOFError, av.FFmpegError, OSError))
                 self.error = ("手机 USB 音视频流中断，请检查连接与授权" if self.disconnected
@@ -105,8 +125,12 @@ class PhoneDevices(LiveDevices):
             self.camera_ready.set()
 
     def _receive_video(self, frame):
-        """从 15fps 后摄按所选预览帧率抽样，并保留每帧的采集时间。"""
+        """在解码线程预选开口画面，预览和本地常规配帧仍按 5–10 fps 发布。"""
         stamp = self.origin + frame.time
+        image = frame.to_ndarray(format="bgr24")
+        if image.shape[:2] != (480, 640):
+            image = cv2.resize(image, (640, 480))
+        jpeg = self.openings.add(image, stamp)
         if self.next_video_time is not None and stamp < self.next_video_time - .004:
             return
         period = 1 / self.fps
@@ -114,9 +138,7 @@ class PhoneDevices(LiveDevices):
         if schedule is None or stamp - schedule >= period:
             schedule = stamp
         self.next_video_time = schedule + period
-        jpeg = self.publish_frame(frame.to_ndarray(format="bgr24"), stamp=stamp)
-        if jpeg is None:
-            raise RuntimeError(self.error)
+        self._publish_jpeg(image, jpeg, stamp)
 
     def _receive_audio(self, pcm):
         """将手机 PCM 分给 VAD，并让每秒上行音频携带同时段的画面。"""

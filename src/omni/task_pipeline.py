@@ -48,6 +48,8 @@ class VadSegmenter:
         self.pending = np.zeros(0, dtype="float32")
         self.pending_overlap = False
         self.noise_floor = .004
+        self.mobile_levels = deque(maxlen=60)
+        self.mobile_lows = deque(maxlen=60)
         self.pre = deque(maxlen=10)
         self.frames, self.voiced, self.quiet = [], 0, 0
         self.overlap, self.discarding = False, False
@@ -56,6 +58,21 @@ class VadSegmenter:
         self.response_started = False
         self.speech_started_at = None
         self.completed_sequences = []
+
+    def _mobile_floor(self, frame, level):
+        """从前 1.8 秒的电平估计持续背景，用最安静的 5ms 限制句中门槛。"""
+        floor = min(.015, max(.005, self.noise_floor * (1.35 if self.frames else 2.2)))
+        # 背景说话常被 WebRTC 判成语音，不能只在静音时更新。短窗口先沿用原门槛。
+        if len(self.mobile_levels) >= 8:
+            levels = sorted(self.mobile_levels)
+            # 第 60 百分位对单次碰撞不敏感。保留音节间的短暂低谷，避免把整句近讲学成底噪。
+            ambient = levels[len(levels) * 3 // 5]
+            threshold = min(.08, 3 * ambient, 15 * min(self.mobile_lows))
+            floor = max(floor, threshold * (.9 if self.frames else 1.))
+        self.mobile_levels.append(level)
+        subframes = frame.reshape(6, 80)
+        self.mobile_lows.append(float(np.sqrt(np.mean(subframes * subframes, axis=1).min())))
+        return floor
 
     def feed(self, samples, overlap=False, ended_at=None):
         """在 VAD 线程切片；返回完整句子，长句拒绝而不拆成多个任务。"""
@@ -72,10 +89,7 @@ class VadSegmenter:
             frame_overlap, blocked = blocked, overlap
             pcm16 = (np.clip(frame, -1, 1) * 32767).astype("<i2").tobytes()
             level = float(np.sqrt(np.mean(frame * frame)))
-            # 手机近讲和室内底噪电平不同。只从非语音段更新底噪，句中保留轻音。
-            floor = .005
-            if self.mobile:
-                floor = min(.015, max(floor, self.noise_floor * (1.35 if self.frames else 2.2)))
+            floor = self._mobile_floor(frame, level) if self.mobile else .005
             speech = level >= floor and self.detector.is_speech(pcm16, 16000)
             if self.mobile and not self.frames and not speech:
                 self.noise_floor += .04 * (min(.012, level) - self.noise_floor)

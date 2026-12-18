@@ -530,6 +530,7 @@ def step_m0(args):
         log(f"[dry-run] Python 3.11 创建独立环境: {m0_root}")
         log(f"[dry-run] 安装依赖: {requirements}; index={index}")
         log("[dry-run] 自检百炼实时语音、复刻音色模板和 Qwen4 三档模型，不读取密钥或发起连接。")
+        log("[dry-run] 使用合成画面自检手机开口选帧与 JPEG 编码，不打开设备。")
         log("[dry-run] macOS 26+ 使用系统 swiftc 构建并自检 SwiftUI Liquid Glass 工作台。")
         log("[dry-run] 保留现有 .venv，不启动服务。")
         if not args.skip_transcription_model:
@@ -554,7 +555,10 @@ def step_m0(args):
     verification = run_cmd(
         [m0_python, "-c", "import sys; from src.omni import GatewayClient; "
          "from src.omni.bailian_client import BailianClient; "
-         "from src.omni.bailian_protocol import session_options; "
+         "from src.omni.bailian_protocol import session_options, MAX_IMAGE_BYTES, encode_image; "
+         "import numpy as np; from src.omni.phone_vision import OpeningFrames; "
+         "frames = OpeningFrames(MAX_IMAGE_BYTES); frames.add(np.zeros((480, 640, 3), np.uint8), 1.0); "
+         "assert frames.at(0.9) is None and encode_image(frames.at(1.1)[0]); "
          "assert session_options()['audio']['output']['format']['sample_rate'] == 24000; "
          "from src.omni.bailian_voice import reference_wav; "
          "assert session_options()['audio']['output']['voice'] == 'Tina'; "

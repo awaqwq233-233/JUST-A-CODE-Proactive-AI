@@ -4,7 +4,9 @@ import asyncio
 import base64
 import json
 import sys
+from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
 from websockets.asyncio.client import connect
@@ -245,6 +247,40 @@ class ScriptedSocket:
     async def send(self, message):
         """仅暂存合成的事件，不读写开发者数据。"""
         self.sent.append(json.loads(message))
+
+
+def test_phone_cloud_onset_sends_one_frame_with_evidence_instructions():
+    """以真实语音时钟取回开口前的清晰帧，既不多发候选也不发送转身后的新物品。"""
+    client = cloud.BailianClient(settings=CONFIG, phone_usb=True)
+    devices = PhoneDevices(**client.device_kwargs)
+    devices.origin = 0.
+    clear = np.full((480, 640, 3), 180, dtype=np.uint8)
+    cv2.putText(clear, "TEST LABEL", (165, 240), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 0), 3, cv2.LINE_AA)
+    blurred = cv2.GaussianBlur(clear, (0, 0), 2.)
+    devices._receive_video(SimpleNamespace(time=1., to_ndarray=lambda format: clear))
+    first = devices.latest_video()
+    for stamp, image in ((1.067, blurred), (1.133, blurred), (1.20, np.zeros_like(clear))):
+        devices._receive_video(SimpleNamespace(time=stamp, to_ndarray=lambda format: image))
+    assert first != devices.latest_video()
+    socket = ScriptedSocket({"type": "session.updated", "session": protocol.session_options()})
+    session = cloud._Conversation(client, socket, devices)
+    session.sent_ms, session.last_stamp = 1500, 1.5
+
+    async def conversation():
+        """确认真实会话配置，重复开口事件不可重复发送图片。"""
+        await protocol.initialize(socket)
+        for _ in range(2):
+            await session._speech_started({"item_id": "one", "audio_start_ms": 1150})
+        await client._stop_devices(devices)
+
+    asyncio.run(conversation())
+    assert [ev["type"] for ev in socket.sent] == ["session.update", "input_image_buffer.append"]
+    instructions = socket.sent[0]["session"]["instructions"]
+    assert all(key in instructions for key in ("型号", "官方配色", "本轮可读", "无法确定", "不用旧图"))
+    assert base64.b64decode(socket.sent[1]["image"]) == first
+    stats = client.stats()
+    assert stats["onset_sharper_frames"] == stats["onset_frames"] == stats["images_sent"] == 1
+    assert stats["onset_max_age_ms"] == pytest.approx(150.)
 
 
 @pytest.mark.parametrize("mode", protocol.VAD_MODES)

@@ -212,9 +212,12 @@ class LiveDevices:
         if not success:
             self.error = "JPEG 编码失败"
             return None
+        return self._publish_jpeg(frame, encoded.tobytes(), stamp)
+
+    def _publish_jpeg(self, frame, jpeg, stamp):
+        """复用采集线程已编码的当前帧，预览始终跟随当前视场。"""
         if self.video.full():
             self.video.get_nowait()
-        jpeg = encoded.tobytes()
         if stamp is not None:
             with self.history_lock:
                 self.history.append((stamp, jpeg))

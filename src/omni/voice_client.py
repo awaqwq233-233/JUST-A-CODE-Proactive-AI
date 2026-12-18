@@ -92,6 +92,11 @@ class VoiceClient:
             self._stats["playback_resume_gap_max_ms"] = max(
                 self._stats["playback_resume_gap_max_ms"], getattr(devices, "playback_resume_gap_max_ms", 0))
             self._stats["camera_frames"] += devices.captured_frames
+            if self.phone_usb:
+                for name in ("onset_frames", "onset_sharper_frames"):
+                    self._stats[name] += getattr(devices, name, 0)
+                self._stats["onset_max_age_ms"] = max(
+                    self._stats["onset_max_age_ms"], getattr(devices, "onset_max_age_ms", 0.))
             self._stats["audio_queue_max"] = max(self._stats["audio_queue_max"], devices.audio_queue_max)
             self._stats["playback_queue_max"] = max(self._stats["playback_queue_max"], devices.playback_queue_max)
             self._stats["cleanup_failures"] += not cleaned
