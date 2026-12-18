@@ -32,6 +32,12 @@ class VisualReply:
         self.can_request = True
         self.request_jpeg = None
         self.retry_empty = self.retried = False
+        self._observe = getattr(pipeline, "note_phone_visual", None)
+
+    def _stage(self, name):
+        """只向提供诊断接口的管线报告当前问题的阶段，不传画面、字幕或标识。"""
+        if self._observe is not None:
+            self._observe(self.sequence, name)
 
     async def next_input(self, jpeg, gate, busy, remaining):
         """明确视觉问句绑定当前帧；简短追问给自然回复三秒，持续汇报最多一分钟。"""
@@ -60,9 +66,19 @@ class VisualReply:
             jpeg = turn_jpeg
         if self.pending and now - self.last_request > 12:
             self.pending, self.owns = None, False
-        if not jpeg or busy or remaining < 8 or now - self.at >= 60 or self.requests >= 10:
+        if not jpeg or busy or remaining < 8:
+            if not self.requests:
+                self._stage("closing" if remaining < 8 else "busy" if busy else "no_frame")
             return None
-        if self.pending or gate.sequence != sequence or gate.blocked or not self.pipeline.user_quiet():
+        if now - self.at >= 60 or self.requests >= 10:
+            return None
+        if self.pending or gate.sequence != sequence or gate.blocked:
+            if not self.requests:
+                self._stage("gate")
+            return None
+        if not self.pipeline.user_quiet():
+            if not self.requests:
+                self._stage("speech")
             return None
         if (kind == 'detail' and now - self.at < 3) or now - self.last_request < (1 if self.retry_empty else 5) or now - self.last_check < 1:
             return None
@@ -81,6 +97,7 @@ class VisualReply:
         self.requests += 1
         self.retried, self.retry_empty = self.retry_empty, False
         self.pending = f'visual:{sequence}:{self.requests}'
+        self._stage("requested")
         self.owns, self.last_request = True, now
         self.request_jpeg = jpeg
         kind = self.kind
@@ -110,6 +127,7 @@ class VisualReply:
         if not self.pending or event.get('id') != self.pending or event.get('state') == 'accepted':
             return None
         self.pending = None
+        self._stage("no_caption")
         if self.guard.is_set() or self.clock() - self.last_request > 12:
             self.owns = False
             return None
@@ -135,4 +153,5 @@ class VisualReply:
         if not normal or normal == self.last_caption:
             return None
         self.last_caption = normal
+        self._stage("caption")
         return sentence

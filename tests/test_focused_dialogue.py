@@ -107,6 +107,7 @@ def test_phone_routes_without_tools_or_spurious_rejections(text, overlap, kind):
             assert greeting_answer("你在吗，查一下时间") is None
         elif kind:
             visual = VisualReply(pipe)
+            assert pipe.stats()["phone_visual_questions"] == 1
             assert gate.poll(suppress=visual.suppress_ordinary()) == []
             pipe.user_quiet = lambda: True
             query = asyncio.run(visual.next_input(b"late", gate, False, 90))
@@ -114,6 +115,8 @@ def test_phone_routes_without_tools_or_spurious_rejections(text, overlap, kind):
             assert visual.request_jpeg == b"first"
             visual.caption(dict(id=query["id"], state="empty"))
             assert visual.suppress_ordinary()
+            pipe._response_started()
+            assert pipe.stats()["phone_visual_superseded_no_caption"] == 1
         else:
             assert gate.poll() == [] and not pipe.take_greeting()
     finally:

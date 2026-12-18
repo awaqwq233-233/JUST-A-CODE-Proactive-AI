@@ -195,3 +195,32 @@ def test_phone_late_onset_uses_preview_history_without_crossing_time():
     assert phone.openings.at(.1) is None
     assert phone.frame_at(.1) == first and phone.frame_at(1.1) is None
     assert phone.frame_at(2.1) == phone.latest_video() != first
+
+
+@pytest.mark.parametrize("stage", ["unpolled", "closing", "busy", "speech", "gate", "requested", "caption"])
+def test_phone_visual_tracks_last_stage_once(stage):
+    """模拟等待空闲、会话尾部和新话轮，确保同一问题只结算一次且不串到下一题。"""
+    pipe = TaskPipeline(GatewayCallbacks())
+    pipe.perception_only = True
+    pipe.begin_session()
+    seq = pipe._response_started()
+    pipe.response_policy = "allow"
+    pipe.visual_intent = (seq, "object", False)
+    pipe._phone_visual_stage = "unpolled"
+    pipe.user_quiet = lambda: stage != "speech"
+    gate = SimpleNamespace(sequence=seq, blocked=stage == "gate")
+    visual = VisualReply(pipe)
+    if stage != "unpolled":
+        req = asyncio.run(visual.next_input(b"frame", gate, stage == "busy", 6 if stage == "closing" else 45))
+        assert bool(req) == (stage in ("caption", "requested"))
+        if stage == "caption":
+            assert visual.caption(dict(id=req["id"], state="caption", text="杯子。")) == "杯子。"
+    if stage == "closing":
+        pipe.invalidate()
+    else:
+        pipe._response_started()
+    pipe.note_phone_visual(seq, "caption")
+    pipe.invalidate()
+    pipe.begin_session()
+    key = "phone_visual_closed_closing" if stage == "closing" else f"phone_visual_superseded_{stage}"
+    assert pipe.stats() == {"phone_visual_answered" if stage == "caption" else key: 1}

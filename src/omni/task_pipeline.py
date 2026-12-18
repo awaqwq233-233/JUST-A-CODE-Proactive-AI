@@ -271,6 +271,7 @@ class TaskPipeline:
         self.response_guard = threading.Event()
         self.visual_intent = self.greeting = None
         self.visual_subject = ""
+        self._phone_visual_stage = None
         self._last_recognition_notice = float("-inf")
         self.website_pending = None
         self.task_inputs = {}
@@ -335,6 +336,7 @@ class TaskPipeline:
     def begin_session(self):
         """分配新代次；重新连接不能继承待执行指令或半句话。"""
         with self.lock:
+            self._finish_phone_visual("closed")
             self.memory_invalidated = False
             self.visual_intent = self.greeting = None
             self.visual_subject = ""
@@ -354,6 +356,7 @@ class TaskPipeline:
     def invalidate(self):
         """立即让在途转写/工具/文件失效，停止时不等待主协议尾窗。"""
         with self.lock:
+            self._finish_phone_visual("closed")
             cancelled = self.active and self.busy
             self.generation += 1
             self.active = False
@@ -380,9 +383,27 @@ class TaskPipeline:
                     and not self.segmenter.discarding
                     and time.monotonic() - self.segmenter.last_speech_at >= .8)
 
+    def _finish_phone_visual(self, reason):
+        """持锁结算未取得字幕的手机问题，每题只记一次最后观察到的等待阶段。"""
+        if self._phone_visual_stage is not None:
+            self.counters[f"phone_visual_{reason}_{self._phone_visual_stage}"] += 1
+            self._phone_visual_stage = None
+
+    def note_phone_visual(self, sequence, stage):
+        """按代次记录固定阶段名，迟到的字幕和旧回执不会修改新问题的统计。"""
+        with self.lock:
+            if sequence != self.response_sequence or self._phone_visual_stage is None:
+                return
+            if stage == "caption":
+                self.counters["phone_visual_answered"] += 1
+                self._phone_visual_stage = None
+            else:
+                self._phone_visual_stage = stage
+
     def _response_started(self):
         """累计 300ms 有声后撤销旧普通播放；短噪声不取消正在排队的回复。"""
         with self.lock:
+            self._finish_phone_visual("superseded")
             self.response_sequence += 1
             self.response_guard.set()
             self.response_guard = threading.Event()
@@ -635,6 +656,9 @@ class TaskPipeline:
                         else:
                             kind = None
                         self.visual_intent = (utterance.response_sequence, kind, watch) if kind else None
+                        if self.perception_only and kind in {"object", "brand", "scene"}:
+                            self.counters["phone_visual_questions"] += 1
+                            self._phone_visual_stage = "unpolled" if self.turn_jpeg else "no_frame"
                 if self.perception_only or utterance.overlap:
                     with self.lock:
                         missing = bool(self.perception_only and self.visual_intent and self.visual_intent[0] == utterance.response_sequence

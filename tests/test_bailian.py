@@ -603,3 +603,60 @@ def test_clone_confirmation_before_devices(private_path, monkeypatch, echo):
         asyncio.run(client.run(max_sessions=1))
     assert ident not in str(error.value)
     assert socket.closed and socket.sent[0]["session"]["audio"]["output"]["voice"] == ident
+
+
+@pytest.mark.parametrize("region,expected", [("cn-beijing", .003225), ("ap-southeast-1", .0036348)])
+def test_omni_price_uses_region_and_token_modalities(region, expected):
+    """分别对图片文字、输入音频、输出文字和语音定价，拒绝回执中的额外隐私字段。"""
+    cfg = BailianConfig(f"llm-test.{region}.maas.aliyuncs.com", "offline")
+    client = cloud.BailianClient(settings=cfg)
+    session = cloud._Conversation(client, None, None)
+    session._response_done({"id": "late", "status": "cancelled", "usage": {
+        "input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100,
+        "input_tokens_details": {"audio_tokens": 200, "text_tokens": 400, "image_tokens": 400, "secret": "skip"},
+        "output_tokens_details": {"text_tokens": 50, "audio_tokens": 50},
+    }})
+    stats = client.stats()
+    assert stats["usage_priced"] == 1 and stats["input_audio_tokens"] == 200
+    assert stats["input_non_audio_tokens"] == 800 and stats["output_text_tokens"] == 50
+    assert stats["omni_cny_min"] == stats["omni_cny_max"] == pytest.approx(expected)
+    assert all(value not in str(stats) for value in ("secret", "late", "skip", cfg.api_host, cfg.api_key))
+
+
+def test_omni_price_combines_partial_split_and_cancelled_usage():
+    """逐轮处理混合明细，旧话轮迟到的已计费用量不应丢失，也不影响当前回应。"""
+    from src.omni.bailian_usage import cost_note
+    replay = AudioReplay()
+    replay.turn("x")
+    replay.feed({"type": "response.created", "response": {"id": "active"}},
+                {"type": "response.done", "response": {"id": "past", "status": "cancelled", "usage": {
+                    "input_tokens": 100, "output_tokens": 25,
+                    "input_tokens_details": {"audio_tokens": 40},
+                    "output_tokens_details": {"text_tokens": 25}}}})
+    assert replay.session.response_id == "active"
+    replay.feed({"type": "response.done", "response": {"id": "past", "status": "cancelled",
+                 "usage": {"input_tokens": 100, "output_tokens": 25}}})
+    replay.feed({"type": "response.done", "response": {"id": "active", "status": "completed",
+                 "usage": {"input_tokens": 200, "output_tokens": 50, "total_tokens": 250}}})
+    stats = replay.client.stats()
+    assert stats["usage_priced"] == 2
+    assert stats["input_unsplit_tokens"] == 200 and stats["output_unsplit_tokens"] == 50
+    assert stats["omni_cny_min"] == pytest.approx((60 * 1.5 + 40 * 6 + 25 * 4.5 + 200 * 1.5 + 50 * 4.5) / 1e6)
+    assert stats["omni_cny_max"] == pytest.approx((60 * 1.5 + 40 * 6 + 25 * 4.5 + 200 * 6 + 50 * 12) / 1e6)
+    assert "估算" in cost_note(stats) and "–" in cost_note(stats)
+
+
+@pytest.mark.parametrize("usage", [None, [], {"total_tokens": 7}, {"input_tokens": True, "output_tokens": 2},
+                                  {"input_tokens": 10, "output_tokens": 2, "total_tokens": 15}])
+def test_unpriceable_receipt_does_not_claim_free_usage(usage):
+    """只有总数、损坏或缺失的回执不能当成零元，也不能覆盖已有估算。"""
+    from src.omni.bailian_usage import cost_note
+    replay = AudioReplay()
+    replay.session._response_done({"id": "stale", "usage": usage})
+    stats = replay.client.stats()
+    assert stats["usage_missing"] == 1 and "omni_cny_max" not in stats
+    assert "未知" in cost_note(stats)
+    replay.session._response_done({"id": "new", "usage": {"input_tokens": 100, "output_tokens": 10,
+                                  "input_tokens_details": {"audio_tokens": 101}}})
+    assert replay.client.stats()["input_unsplit_tokens"] == 100
+    assert "1 个响应未计价" in cost_note(replay.client.stats())

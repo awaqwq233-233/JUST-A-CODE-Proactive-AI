@@ -1,6 +1,7 @@
 """百炼实时语音客户端。单连接、单接收器，重连不重放音画或上一轮对话。"""
 
 import asyncio
+from collections import deque
 import logging
 import queue
 import ssl
@@ -13,6 +14,7 @@ from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidSta
 from . import bailian_protocol as protocol
 from .bailian_config import MODEL, BailianConfig
 from .bailian_protocol import BailianError
+from .bailian_usage import price_bounds, usage_counts
 from .bailian_voice import selected_voice
 from .dialogue import playback_stop
 from .voice_client import VoiceClient
@@ -48,6 +50,7 @@ class _Conversation:
         self.text_source = None
         self.pending_text = None
         self.silent_turn = self.interrupting = False
+        self._reported_ids = deque(maxlen=256)
         self.response_samples = 0
 
     async def _speech_started(self, event):
@@ -110,10 +113,12 @@ class _Conversation:
 
     def _response_done(self, response):
         """记录服务端用量，过期响应的结束事件不得终止新回复。"""
-        usage = response.get("usage") or {}
-        if isinstance(usage, dict):
-            self.client.count(**{key: usage[key] for key in ("input_tokens", "output_tokens", "total_tokens")
-                                 if type(usage.get(key)) is int and usage[key] >= 0})
+        rid = response.get("id")
+        if isinstance(rid, str) and 0 < len(rid) <= 256:
+            if rid in self._reported_ids:
+                return
+            self._reported_ids.append(rid)
+        self.client.count(**usage_counts(response.get("usage")))
         if not self.response_id or response.get("id") != self.response_id:
             return
         self.response_id = None
@@ -171,6 +176,7 @@ class _Conversation:
                           "conversation.item.input_audio_transcription.failed"):
                 self._transcription(event)
             elif kind == "response.created":
+                self.client.count(responses_created=1)
                 if self.speaking:
                     continue
                 self.response_id = event["response"].get("id")
@@ -244,6 +250,12 @@ class BailianClient(VoiceClient):
         """只记录本地定义的计数与服务端的数值用量。"""
         with self._lock:
             self._stats.update(counts)
+
+    def stats(self):
+        """对本次启动内所有会话的回执合并估价，保留原始总量字段。"""
+        stats = super().stats()
+        stats.update(price_bounds(stats, self.settings.api_host))
+        return stats
 
     def deliver_text(self, text):
         """将云端字幕转给界面，保留与本地一致的有界内存副本。"""

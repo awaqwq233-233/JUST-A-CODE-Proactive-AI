@@ -64,7 +64,7 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 工作台的**语音**滑块可选本地 MiniCPM 或云端百炼。**大脑 · Qwen4** 滑块可选本地 35B A3B、云端 35B A3B 或云端 Max。两项独立，常规启动默认本地。停止语音后可以点按或拖动切换。无需打开麦克风，直接在对话区输入文字或从「任务与资料」发布任务。
 
-在「百炼配置」填写同一业务空间的 API Host 与 API Key，三种云端模型共用已忽略的 `secrets/bailian.json`。云端任务经确认后会发送任务文字、粘贴资料和必要工具结果。J.A.C. 在转发前核对任务输入并排除 Harness 自动附加的本机工作目录。云端语音另行确认，启动后持续发送麦克风音频，启用视频时会尝试发送开口帧。百炼按实际用量计费。[配置、传输范围及排查](docs/INSTALL.md#bailian)
+在「百炼配置」填写同一业务空间的 API Host 与 API Key，三种云端模型共用已忽略的 `secrets/bailian.json`。云端任务经确认后会发送任务文字、粘贴资料和必要工具结果。J.A.C. 在转发前核对任务输入并排除 Harness 自动附加的本机工作目录。云端语音另行确认，启动后持续发送麦克风音频，启用视频时会尝试发送开口帧。百炼按实际用量计费。语音停止后可在日志核对[模型费估算与限制](docs/INSTALL.md#omni-budget)。[配置、传输范围及排查](docs/INSTALL.md#bailian)
 
 百炼实时语音默认用 Tina。可选的[银狼音色复刻](docs/INSTALL.md#bailian-voice)需要单独开通 `qwen-voice-enrollment`。安装只在本机校验随仓库提供的模板。停止语音后，在「百炼配置」单独确认创建才会上传模板。切回 Tina 会保留已创建音色。银狼音色已通过真实服务创建、会话回执和 Mac 耳机听辨。
 

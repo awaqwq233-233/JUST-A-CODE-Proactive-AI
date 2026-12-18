@@ -15,6 +15,7 @@ import numpy as np
 from .gateway_client import GatewayClient, GatewayCallbacks, ROOT
 from .bailian_client import BailianClient
 from .bailian_config import BailianConfig
+from .bailian_usage import cost_note
 from .bailian_protocol import DEFAULT_VAD, VAD_MODES
 from .dialogue import voice_event
 from .media import request_camera_permission
@@ -253,6 +254,8 @@ def main(argv=None) -> int:
               "live_devices": args.input_file is None, "media_recorded": False}
     if cloud:
         report["vad_mode"] = args.bailian_vad or DEFAULT_VAD
+        if note := cost_note(report["stats"]):
+            print(f"\n[{name}] {note}")
     else:
         report["m0_acceptance"] = "user_approved_30min_waived"
     args.report.parent.mkdir(parents=True, exist_ok=True)

@@ -531,6 +531,7 @@ def step_m0(args):
         log(f"[dry-run] 安装依赖: {requirements}; index={index}")
         log("[dry-run] 自检百炼实时语音、复刻音色模板和 Qwen4 三档模型，不读取密钥或发起连接。")
         log("[dry-run] 使用合成画面自检手机开口选帧与 JPEG 编码，不打开设备。")
+        log("[dry-run] 用模拟回执核对百炼分项估算，导入本地说话人对照工具，不读取音频。")
         log("[dry-run] macOS 26+ 使用系统 swiftc 构建并自检 SwiftUI Liquid Glass 工作台。")
         log("[dry-run] 保留现有 .venv，不启动服务。")
         if not args.skip_transcription_model:
@@ -555,6 +556,9 @@ def step_m0(args):
     verification = run_cmd(
         [m0_python, "-c", "import sys; from src.omni import GatewayClient; "
          "from src.omni.bailian_client import BailianClient; "
+         "from src.omni.bailian_usage import usage_counts, price_bounds; import verify_phone_speaker; "
+         "usage = usage_counts(dict(input_tokens=100, output_tokens=0, input_tokens_details=dict(audio_tokens=100))); "
+         "assert price_bounds(usage, 'test.cn-beijing.maas.aliyuncs.com')['omni_cny_max'] == .0006; "
          "from src.omni.bailian_protocol import session_options, MAX_IMAGE_BYTES, encode_image; "
          "import numpy as np; from src.omni.phone_vision import OpeningFrames; "
          "frames = OpeningFrames(MAX_IMAGE_BYTES); frames.add(np.zeros((480, 640, 3), np.uint8), 1.0); "

@@ -7,6 +7,7 @@ import threading
 from .gateway_client import GatewayClient, GatewayCallbacks, ROOT
 from .bailian_client import BailianClient
 from .bailian_config import BailianConfig
+from .bailian_usage import cost_note
 from .dialogue import voice_event
 from src.utils.context import SharedContext
 from src.brain.model_config import MODEL, CLOUD_MODELS
@@ -198,6 +199,8 @@ class GatewayRuntime:
             client.stop()
             if self.omni_client is client:
                 self.omni_client = None
+                if self.voice_name == "百炼" and (note := cost_note(client.stats())):
+                    print(f"[百炼] {note}")
         self.state = "stopped"
         self.context.is_listening = self.context.is_speaking = self.context.is_thinking = False
         self.notify(False)

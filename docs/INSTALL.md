@@ -742,6 +742,16 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 更新源码后重启工作台即可使用新的手机选帧和本地分句，无需重新下载模型或桥接程序。新机的 Gateway 安装自检会用合成图检查 JPEG 编码和取帧。两条路径都在手机解码线程比较开口前的相邻帧，预览仍显示当前画面。终端报告的 `stats.onset_frames` 统计命中 15 fps 短时缓存的次数，`onset_sharper_frames` 统计其中改选较清晰画面的次数，`onset_max_age_ms` 是这些缓存命中里画面与开口的最大时间差。百炼实际发图数另看 `stats.images_sent`。
 
+**分析本地漏答**。终端统计中的 `task_phone_visual_questions` 记录已确认的物品、品牌和全景问句数。`task_phone_visual_answered` 只表示取得可用字幕，是否合成完成另看 `task_speech_visual_completed`。没有得到字幕时，`task_phone_visual_superseded_*` 记录被新话轮覆盖的数量，`task_phone_visual_closed_*` 记录会话结束时的数量。后缀表示最后观察到的阶段，可能与实际根因不同。阶段含义见[技术契约](ARCHITECTURE.md)。
+
+**可选的说话人离线对照**。使用已有的本地 `voice-frontend/campplus.onnx` 和 Gateway 环境。仅用百炼的安装可跳过此项。程序只读指定文件，既不连接百炼也不打开设备。为每一组准备一段至少 3 秒的独立参考音、同一音色的其他短句和不同音色的短句，每个文件最长 30 秒，短句去除首尾静音后至少 300 ms。使用合成素材或明确授权的样本，样本放在 Git 忽略目录或仓库外。下面的路径需要换成实际路径。
+
+```bash
+.cache/m0/venv/bin/python verify_phone_speaker.py --model-dir /absolute/models/voice-frontend --reference /absolute/audio/reference.wav --target /absolute/audio/question.wav --other /absolute/audio/other.wav
+```
+
+默认用开头最多 700 ms、余弦阈值 0.4 对照整段参考与分段平均。可用 `--window-ms` 和 `--threshold` 做单次对照。比较 `target_pass` 与 `target_total` 判断漏问，比较 `other_pass` 与 `other_total` 判断误接。短句、相似音色和同时讲话都可能误判。工具不保存向量，不用于授权或身份认证，也不改变线上打断规则。
+
 <a id="bailian"></a>
 
 ## 百炼实时语音和 Qwen4 大脑（可选）
@@ -772,6 +782,12 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 **停播与音量**。更新代码后重启工作台即可，无新增依赖。合盖使用外接屏时，Mac 模式下将输入和输出都选为耳机。本地检测到麦克风活动时保持播报音量，百炼确认有新话轮时中断旧回复。完整说“停一下”“先停一下”或“别说了”，命中后不会再播报确认。若云端将插话单独转为“听一下”，只在开口与播报重叠时按停播处理。已送入声卡的音频无法撤回，云端生成仍可能计费。新问题可直接接续。
 
 **播放与检测模式**。百炼首包到达后最多预缓冲 150 毫秒，音频备足可提前播放。默认 `server_vad`。仅在终端的百炼命令末尾可追加 `--bailian-vad semantic_vad` 或 `--bailian-vad semantic_vad_ec` 做单次对照，重连时保留选择。两种语义模式在[合成测试](PLAN.md#bailian-stop)里都过滤了背景人声，也漏过短停词。终端报告中的 `vad_mode` 记录本次选择，`stats.playback_stops` 记录命中次数，未命中时该项可缺省。核对静默效果时应同时观察是否只喊一次就停、下一问能否正常出声。
+
+<a id="omni-budget"></a>
+
+**核对百炼实时语音模型费**。更新源码后重启即可。停止语音时查看工作台运行日志或终端输出。终端报告的 `stats.omni_cny_min` 和 `stats.omni_cny_max` 按[官方区域价格](https://help.aliyun.com/zh/model-studio/qwen3-8-omni-flash-realtime)估算已有分项或输入输出总量的响应。分项齐全时两值相等。缺少分项时按对应方向的最低和最高价计算范围。缺少完整输入输出计数的响应单列为未计价，不能按免费理解。现场被打断的回复也可能计费。仅统计本次启动的 Omni 模型调用，不含其他服务、优惠或免费额度，最终以账单为准。
+
+默认每个会话最长 240 秒。按[实时计费规则](https://help.aliyun.com/zh/model-studio/realtime)，每次生成都会重新计算上下文中的历史音画与文本。仅保持连接和被服务端 VAD 过滤的静音不收费。旁人开口可能触发回复和发图。频繁问答时可在终端用 `--session-seconds 75` 对照较短会话，会话切换会打断上下文并暂停采集。建议比较相同任务的总费用、有效回答数和接续体验。已有的[复刻音色](https://help.aliyun.com/zh/model-studio/qwen-omni-voice-cloning-user-guide)按所用模型计费，无需每次重新创建。
 
 直接打开百炼工作台也可以使用下列命令。
 
