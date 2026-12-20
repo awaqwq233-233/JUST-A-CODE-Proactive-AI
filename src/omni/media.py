@@ -12,6 +12,8 @@ import numpy as np
 import sounddevice as sd
 import soxr
 
+from .phone_dialogue import PhoneGuard
+
 
 def request_camera_permission(camera: int = 0) -> None:
     """macOS 首次权限在启动主线程申请，此处不读取或编码视频。"""
@@ -111,6 +113,9 @@ class LiveDevices:
                         and self.pending_output_cancel is self._playback_last_guard)
                     # 同一句缺块恢复时不重复等待整段预缓冲。
                     self._playback_ready_at = 0 if self._playback_gap_pending else ready_at
+            if isinstance(self.pending_output_cancel, PhoneGuard) and self.pending_output_cancel.paused:
+                # 保持采样游标。下一次回调仍先处理取消，不等待转写线程。
+                return
             now = self._clock()
             if now < self._playback_ready_at:
                 if self.pending_output_cancel is None or self.pending_output_cancel is not self._prebuffered_guard:
@@ -125,6 +130,8 @@ class LiveDevices:
             count = min(frames - offset, len(self.pending_output))
             output[offset:offset + count, 0] = self.pending_output[:count]
             self.pending_output = self.pending_output[count:]
+            if isinstance(self.pending_output_cancel, PhoneGuard):
+                self.pending_output_cancel.consumed += count
             offset += count
             self.played_samples += count
             self._playback_last_sample_at = now + offset / 24000
@@ -254,6 +261,8 @@ class LiveDevices:
         try:
             pcm, cancellation = samples if isinstance(samples, tuple) else (samples, None)
             ready_at = self._clock() + (0 if complete else self.playback_prebuffer_seconds)
+            if isinstance(cancellation, PhoneGuard):
+                cancellation.submitted += len(pcm)
             self.playback.put_nowait((pcm, cancellation, ready_at))
         except queue.Full as error:
             raise RuntimeError("原生音频播放队列溢出") from error

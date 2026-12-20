@@ -17,6 +17,7 @@ from .bailian_protocol import BailianError
 from .bailian_usage import price_bounds, usage_counts
 from .bailian_voice import selected_voice
 from .dialogue import playback_stop
+from .phone_cloud import CloudPhoneReply
 from .voice_client import VoiceClient
 
 # 长回复已收到 1.28 秒可播内容时可以提前起播，实际等待仍以首包后 150 ms 为限。
@@ -52,15 +53,23 @@ class _Conversation:
         self.silent_turn = self.interrupting = False
         self._reported_ids = deque(maxlen=256)
         self.response_samples = 0
+        self.phone = self.transcript_deadline = None
 
     async def _speech_started(self, event):
-        """收到 VAD 开口事件立即撤销旧音频，按已发送采样数映射到设备采集时钟。"""
+        """开口即停声。手机暂留已完成的视觉回答，以已发采样数映射设备时钟。"""
         item = event.get("item_id")
         if self.speaking or (item and item == self.item_id):
             return
         self.item_id = item
         self.speaking = self.awaiting_reply = True
-        self.guard.set()
+        if self.transcript_deadline:
+            self.transcript_deadline.cancel()
+            self.transcript_deadline = None
+        if self.client.phone_usb:
+            self.phone = CloudPhoneReply(self.client, self.devices, self.phone)
+            self.guard = self.phone.guard
+        else:
+            self.guard.set()
         self.response_id = None
         self.response_samples = 0
         self.silent_turn = False
@@ -74,30 +83,59 @@ class _Conversation:
         self.client.count(speech_starts=1)
         if not self.client.device_kwargs["video_enabled"] or not self.sent_ms:
             return
-        image = protocol.encode_image(self.devices.frame_at(stamp)) if stamp is not None else None
+        jpeg = self.devices.frame_at(stamp) if stamp is not None else None
+        image = protocol.encode_image(jpeg)
         if image is None:
             self.client.count(images_skipped=1)
             return
         await protocol.send(self.ws, "input_image_buffer.append", image=image)
+        if self.phone:
+            self.phone.frame = jpeg
         self.client.count(images_sent=1)
 
     def _flush_text(self):
         """仅暂存抢在用户转写前到达的字幕，避免先显示停播确认，不阻塞音频。"""
         text, self.pending_text = self.pending_text, None
-        if text and not self.guard.is_set() and not self.client._stop.is_set():
+        if (text and not self.guard.is_set() and not self.client._stop.is_set()
+                and not (self.phone and self.phone.fields)):
             self.client.deliver_text(text)
+
+    def _finish_phone(self):
+        """本轮已结束且转写已处理，短答核对完成前保持连接的收尾窗口。"""
+        self.phone.finish()
+        self.awaiting_reply = False
+        if self.response_samples and not self.guard.is_set() and not self.phone.fields:
+            self.devices.release_prebuffer(self.guard)
+
+    def _missing_transcript(self, turn):
+        """完成后仍等不到转写时按识别失败处理，不会让后续问题长期阻塞。"""
+        if turn is self.phone and turn.waiting and not self.client._stop.is_set():
+            self._transcription({"item_id": self.item_id, "type": "conversation.item.input_audio_transcription.failed"})
 
     def _transcription(self, event):
         """整句命中时撤销本轮已排队的采样，并拦住稍后自动生成的确认回复。"""
         if event.get("item_id", self.item_id) != self.item_id or self.silent_turn:
             return
+        if self.phone and not self.phone.waiting:
+            return
         text = event.get("transcript")
-        if event["type"].endswith(".failed"):
+        failed = event["type"].endswith(".failed")
+        text = text.strip() if not failed and isinstance(text, str) else ""
+        stopped = playback_stop(text, interrupting=self.interrupting)
+        if self.transcript_deadline:
+            self.transcript_deadline.cancel()
+            self.transcript_deadline = None
+        if self.phone and not self.phone.classify(text, stopped):
+            self.silent_turn = True
+            self.awaiting_reply = False
+            self.pending_text = None
+            self.callbacks.on_listen()
+            return
+        if failed:
             self.client.count(transcription_failures=1)
             self.callbacks.on_task_event("transcription_rejected", {"reason": "no_transcription"})
-        elif isinstance(text, str) and text.strip():
-            text = text.strip()
-            if playback_stop(text, interrupting=self.interrupting):
+        elif text:
+            if stopped:
                 self.guard.set()
                 self.silent_turn = True
                 self.awaiting_reply = False
@@ -108,6 +146,10 @@ class _Conversation:
                 self.callbacks.on_listen()
                 self.callbacks.on_task_event("playback_stopped", {})
         self._flush_text()
+        if self.phone and not self.phone.fields:
+            self.phone.release_audio()
+        if self.phone and self.phone.complete and not self.silent_turn:
+            self._finish_phone()
         if self.response_samples >= PREBUFFER_SAMPLES and not self.guard.is_set():
             self.devices.release_prebuffer(self.guard)
 
@@ -128,9 +170,18 @@ class _Conversation:
             self.guard.set()
             if status not in ("cancelled", "canceled"):
                 raise BailianError("百炼未能完成语音回复，请检查模型权限与额度")
+        elif self.phone and not self.silent_turn:
+            if self.phone.waiting:
+                self.phone.complete = self.awaiting_reply = True
+                if self.transcript_deadline:
+                    self.transcript_deadline.cancel()
+                self.transcript_deadline = asyncio.get_running_loop().call_later(.4, self._missing_transcript, self.phone)
+            else:
+                self._finish_phone()
         elif self.response_samples and not self.guard.is_set() and self.pending_text is None:
             self.devices.release_prebuffer(self.guard)
-        self._flush_text()
+        if not self.transcript_deadline:
+            self._flush_text()
         self.client.count(responses_done=1)
         if not self.silent_turn:
             self.callbacks.on_listen()
@@ -143,6 +194,9 @@ class _Conversation:
         kind = event["type"]
         if kind == "response.audio.delta":
             samples = protocol.decode_audio(event.get("delta"))
+            if self.phone and self.phone.hold_audio(samples):
+                self.response_samples += len(samples)
+                return
             self.devices.enqueue_task_output(samples, self.guard)
             previous = self.response_samples
             self.response_samples += len(samples)
@@ -151,10 +205,14 @@ class _Conversation:
             self.client.count(cloud_audio_samples=len(samples))
             self.callbacks.on_audio_chunk(samples.tobytes())
         elif kind in ("response.audio_transcript.delta", "response.text.delta", "response.audio_transcript.done"):
+            text = event.get("transcript" if kind.endswith(".done") else "delta")
+            if self.phone and isinstance(text, str) and text:
+                self.phone.note_spoken(kind, text)
+                if self.phone.fields:
+                    return
             # 两个字幕通道可能描述同一句，首次收到的增量决定本轮来源。
             if self.text_source and self.text_source != kind:
                 return
-            text = event.get("transcript" if kind.endswith(".done") else "delta")
             if isinstance(text, str) and text:
                 self.text_source = kind
                 if self.pending_text is None:
@@ -172,6 +230,9 @@ class _Conversation:
             elif kind in ("input_audio_buffer.speech_stopped", "input_audio_buffer.committed"):
                 if event.get("item_id", self.item_id) == self.item_id:
                     self.speaking = False
+                    if self.phone and self.phone.waiting and self.phone.saved and not self.transcript_deadline:
+                        self.transcript_deadline = asyncio.get_running_loop().call_later(
+                            3, self._missing_transcript, self.phone)
             elif kind in ("conversation.item.input_audio_transcription.completed",
                           "conversation.item.input_audio_transcription.failed"):
                 self._transcription(event)
@@ -183,7 +244,7 @@ class _Conversation:
                 if not self.response_id:
                     raise BailianError("百炼回复缺少响应 ID")
                 # 转写与 response.created 的顺序不固定，静默话轮不可重置已撤销的标记。
-                if not self.silent_turn:
+                if not self.silent_turn and not self.phone:
                     self.guard = threading.Event()
                 self.response_samples = 0
                 self.text_source = None
@@ -223,11 +284,16 @@ class _Conversation:
             while time.monotonic() < deadline:
                 if receiver.done():
                     await receiver
-                if (not self.awaiting_reply and self.devices.playback.empty()
+                checking = self.phone and self.phone.check and not self.phone.check.done()
+                if (not checking and not self.awaiting_reply and self.devices.playback.empty()
                         and not len(self.devices.pending_output) and time.monotonic() - last_input >= .5):
                     break
                 await asyncio.sleep(.05)
         finally:
+            if self.transcript_deadline:
+                self.transcript_deadline.cancel()
+            if self.phone:
+                self.phone.close()
             self.guard.set()
             receiver.cancel()
             await asyncio.gather(receiver, return_exceptions=True)

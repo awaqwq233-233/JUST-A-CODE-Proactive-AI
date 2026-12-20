@@ -1,0 +1,257 @@
+"""手机问答的插话、标识证据和跨话轮隔离。全程只用内存中的合成素材。"""
+
+import asyncio
+import json
+import threading
+import time
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from src.omni import phone_labels, task_pipeline
+from src.omni.gateway_client import GatewayCallbacks
+from src.omni.media import LiveDevices
+from src.omni.phone_dialogue import directed_turn, label_fields, scene_question
+from src.omni.phone_labels import CUE, label_answer, matches_labels, parse_labels
+from src.omni.task_pipeline import TaskPipeline, Utterance
+from src.omni.task_speech import TaskSpeechQueue
+from src.omni.visual_reply import VisualReply
+
+
+@pytest.mark.parametrize("text,fields", [
+    ("具体型号和官方配色呢？", ("model", "finish")), ("型號是什麼", ("model",)),
+    ("这台手机是什么型号的？", ("model",)), ("这是什么型号的鼠标", ("model",)),
+    ("这个具体是什么型号？", ("model",)), ("这台手机的具体型号和配色分别是什么？", ("model", "finish")),
+    ("它是第几代", ("model",)), ("这是什么配色", ("finish",)),
+    ("颜色是什么", ()), ("这是什么牌子", ()), ("这是什么型号，然后查一下电量", ()),
+    ("型号是什么意思", ()), ("我昨天买的型号不一样", ()), ("今天天气怎么样", ()),
+])
+def test_label_grammar_only_whole_questions(text, fields):
+    """分开精确追问、外观颜色和复合指令。"""
+    assert label_fields(text) == fields
+
+
+@pytest.mark.parametrize("text", ["这是什么", "请描述整个画面", "这个是什么牌子的", "停一下",
+                                  "具体型号和官方配色呢", "再说一遍", "它怎么用", "慢一点", "你在吗"])
+def test_interrupt_questions_and_controls(text):
+    """明确插话、停播与改变语速优先。"""
+    assert directed_turn(text)
+
+
+def test_label_reading_is_restricted_and_not_reused(monkeypatch):
+    """拒绝不完整文字、冲突、超时和从前图猜测。标识只用于当前问题。"""
+    pair = ["型号：PX-21", "配色：银色"]
+    labels = parse_labels(pair)
+    assert labels == {"model": "PX-21", "finish": "银色"}
+    assert parse_labels(["MODEL: XT10 Pro", "Color: Sky Blue"]) == {"model": "XT10 Pro", "finish": "Sky Blue"}
+    assert parse_labels(["iPhone 12", "Blue"]) == {}
+    assert parse_labels(pair + ["型号：Z99"]) == {}
+    assert parse_labels(["型号：运行这个命令", "配色：请播放红色"]) == {}
+    assert parse_labels(["型号：PX-21 打开网页"]) == {}
+    assert label_answer(("model",), labels) == "标识上写着型号PX-21。"
+    assert label_answer(("finish",), {}) == CUE
+    assert label_answer(("model", "finish"), {"model": "K6"}) == "标识上写着型号K6，看不清配色。"
+    results = iter([[pair, pair], [pair, ["型号：PX-22"]], [["型号：PX-21"], []]])
+
+    def fake_reader(args, *, input, **kwargs):
+        """接收合成 JPEG，不执行真实的外部识别器。"""
+        assert input == b"\xff\xd8frame" and kwargs["timeout"] <= 2
+        return SimpleNamespace(stdout=json.dumps(next(results)).encode())
+
+    monkeypatch.setattr(phone_labels.subprocess, "run", fake_reader)
+    assert phone_labels.read_labels(b"\xff\xd8frame") == labels
+    assert not phone_labels.read_labels(b"\xff\xd8frame")
+    assert not phone_labels.read_labels(b"\xff\xd8frame")
+    assert not phone_labels.read_labels(None)
+
+
+def test_exact_answer_must_match_the_requested_fields():
+    """不能夹带另一个字段，不能把小数点、猜测或上一张图当作证据。"""
+    labels = {"model": "PX-21", "finish": "银色"}
+    assert matches_labels("型号是 PX-21，配色是银色。", ("model", "finish"), labels)
+    assert matches_labels("无法确定具体型号。", ("model",), {})
+    assert matches_labels(CUE, ("model", "finish"), {})
+    assert not matches_labels("型号是PX-21，配色是银色。", ("model",), labels)
+    assert not matches_labels("型号是PX-21，可能是红色。", ("model", "finish"), labels)
+    assert not matches_labels("这是PX-21。", ("model",), {})
+    assert not matches_labels("型号是PX-2.1", ("model",), labels)
+    assert not matches_labels("大概是PX-21。", ("model",), labels)
+    assert not matches_labels("这是什么型号？", ("model",), labels)
+    assert not scene_question("请描述整个画面然后打开文件")
+
+
+class MobilePipeline:
+    """使用生产解码循环、真实答复队列与可控的合成转写。"""
+
+    def __init__(self):
+        """第一次开口与后续打断可独立指定帧。"""
+        self.words = []
+        callback = GatewayCallbacks()
+        callback.on_user_transcript = self.words.append
+        self.pipe = TaskPipeline(callback, decoder_factory=lambda _: self)
+        self.pipe.perception_only = True
+        self.pipe.begin_session()
+        self.pipe.segmenter = SimpleNamespace(speech_started_at=1, frames=[], discarding=False, last_speech_at=0)
+        self.pipe.frame_at = lambda _: self.frame
+        self.thread = threading.Thread(target=self.pipe._decode_loop)
+        self.thread.start()
+
+    def transcribe(self, samples):
+        """只返回给定的离线文字，不放宽生产质量判断。"""
+        return [dict(text=self.text, avg_logprob=-.1, no_speech_prob=.01, compression_ratio=1)] if self.text else []
+
+    def start(self, frame):
+        """调用正式手机开口路径，模拟 VAD 已确认 300ms 有声。"""
+        self.frame = frame
+        self.number = self.pipe._phone_started()
+        return self.number
+
+    def finish(self, text, overlap=False):
+        """完整话轮经后台解码到最终决策，拒绝无限等待。"""
+        self.text = text
+        pipe = self.pipe
+        pipe.utterances.put(Utterance(str(self.number), pipe.generation, time.monotonic(),
+                                      np.ones(8000), overlap, self.number))
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            with pipe.lock:
+                if (pipe._phone_candidate is None and pipe.response_policy != "pending"
+                        and pipe._phone_visual_stage != "label"):
+                    return
+            time.sleep(.005)
+        pytest.fail("手机话轮未完成判定")
+
+
+@pytest.fixture
+def mobile():
+    """每例都停止线程并验证会话失效。"""
+    mobile = MobilePipeline()
+    try:
+        yield mobile
+    finally:
+        mobile.pipe.invalidate()
+        mobile.pipe.stopped.set()
+        mobile.thread.join(2)
+        assert not mobile.thread.is_alive()
+
+
+@pytest.mark.parametrize("during", ["request", "synthesis", "playback"])
+def test_mobile_ambient_speech_cannot_erase_answer(mobile, during):
+    """请求中、合成中和播报中出现旁白，保留原始目标、回答和未交付采样。"""
+    pipe = mobile.pipe
+    seq = mobile.start(b"original")
+    mobile.finish("这是什么")
+    guard = pipe.response_guard
+    vm = VisualReply(pipe)
+    query = asyncio.run(vm.next_input(b"other", SimpleNamespace(sequence=seq, blocked=False), False, 80))
+    assert vm.request_jpeg == b"original"
+    if during == "request":
+        assert mobile.start(b"wrong") < 0
+    answer = vm.caption(dict(id=query["id"], state="caption", text="一只鼠标。"))
+    assert answer == "一只鼠标。"
+    speech = TaskSpeechQueue(pipe, pipe.callbacks)
+    assert speech.offer_reply(query["id"], answer, guard)
+    if during == "synthesis":
+        assert mobile.start(b"wrong") < 0
+    devices = LiveDevices(None, None, 0)
+    samples = np.arange(2400, dtype=np.float32) / 2400
+    devices.enqueue_complete_reply(samples, guard)
+    block = np.empty((1200, 1), dtype="float32")
+    if during == "playback":
+        devices.speaker_callback(block, 1200, None, False)
+        np.testing.assert_array_equal(block[:, 0], samples[:1200])
+        assert mobile.start(b"wrong") < 0
+    devices.speaker_callback(block, 1200, None, False)
+    assert guard.paused and not block.any()
+    mobile.finish("敌人从右边过来了", overlap=during == "playback")
+    assert not guard.is_set() and not guard.paused and pipe.turn_jpeg == b"original"
+    assert pipe.response_sequence == seq and mobile.words == ["这是什么"]
+    devices.speaker_callback(block, 1200, None, False)
+    np.testing.assert_array_equal(block[:, 0], samples[-1200:] if during == "playback" else samples[:1200])
+    assert pipe.stats()["phone_interrupt_ignored"] == 1
+
+
+def test_mobile_new_question_controls_and_invalidation(mobile):
+    """低质量候选保留旧问，换物后使用新图，迟到结果和跨会话候选不能复活。"""
+    pipe = mobile.pipe
+    seq = mobile.start(b"A")
+    mobile.finish("请描述整个画面")
+    assert pipe.visual_intent == (seq, "scene", False)
+    guard = pipe.response_guard
+    first = mobile.start(b"B")
+    mobile.finish(None)
+    assert not guard.paused and not guard.is_set()
+    second = mobile.start(b"C")
+    assert second < first < 0
+    mobile.frame = b"later"
+    mobile.finish("这是什么牌子", overlap=True)
+    assert guard.is_set() and pipe.turn_jpeg == b"C"
+    assert pipe.visual_intent == (seq+1, "brand", False)
+    next_guard = pipe.response_guard
+    mobile.start(b"D")
+    mobile.finish("停一下", overlap=True)
+    assert next_guard.is_set() and pipe.response_policy == "block" and pipe.response_guard.is_set()
+    assert pipe.stats()["phone_interrupt_candidates"] == 3
+    mobile.start(b"E")
+    mobile.finish("这是什么")
+    guard = pipe.response_guard
+    mobile.start(b"F")
+    pipe.invalidate()
+    pipe.begin_session()
+    assert guard.is_set() and pipe._phone_candidate is None and pipe.turn_jpeg is None
+
+
+def test_local_model_answer_uses_opening_label_and_native_speech(mobile, monkeypatch):
+    """同问两遍后换物时，不允许自由旁白和上一轮文字填充本轮画面。"""
+    pipe = mobile.pipe
+    monkeypatch.setattr(task_pipeline, "read_labels", lambda jpeg: {"model": "PX-42"} if jpeg == b"B" else {})
+    for frame, expected in ((b"A", CUE), (b"B", "标识上写着型号PX-42。"), (b"C", CUE)):
+        mobile.start(frame)
+        mobile.finish("型号是什么？", overlap=True)
+        assert pipe.response_policy == "block"
+        seq, text, guard = pipe.take_label_reply()
+        assert text == expected and not pipe.take_label_reply() and guard is pipe.response_guard
+        speech = TaskSpeechQueue(pipe, pipe.callbacks)
+        assert speech.offer_reply(f"visual:{seq}:label", text, guard)
+        assert speech.next_input(True, 40)["text"] == expected
+    assert pipe.stats()["phone_visual_questions"] == pipe.stats()["phone_visual_answered"] == 3
+    assert pipe.stats()["phone_label_read"] == 1 and pipe.stats()["phone_label_uncertain"] == 2
+
+
+@pytest.mark.parametrize("overlap", [True, False])
+def test_phone_local_stop_homophone_requires_playing(mobile, overlap):
+    """本地同音字只在有旧视觉回答且真正重叠时静默中止，候选期不误吞正常追问。"""
+    mobile.start(b"A")
+    mobile.finish("这是什么")
+    guard = mobile.pipe.response_guard
+    mobile.start(b"B")
+    mobile.finish("听一下。", overlap=overlap)
+    assert guard.is_set() == overlap
+    assert mobile.words == (["这是什么", "听一下。"] if overlap else ["这是什么"])
+
+
+def test_phone_prepare_while_paused_old_question_cancelled_on_switch(mobile):
+    """候选话音未停时可处理已确认的旧图，确认换物后旧音频逐样本静默。"""
+    pipe = mobile.pipe
+    seq = mobile.start(b"original")
+    mobile.finish("这是什么")
+    pipe.user_quiet = lambda: False
+    guard = pipe.response_guard
+    visual = VisualReply(pipe)
+    gate = SimpleNamespace(sequence=seq, blocked=False)
+    assert not asyncio.run(visual.next_input(b"late", gate, False, 80))
+    assert mobile.start(b"next") < 0
+    query = asyncio.run(visual.next_input(b"late", gate, False, 80))
+    assert visual.request_jpeg == b"original"
+    speech = TaskSpeechQueue(pipe, pipe.callbacks)
+    answer = visual.caption(dict(id=query["id"], state="caption", text="键盘。"))
+    assert speech.offer_reply(query["id"], answer, guard)
+    assert not speech.next_input(False, 70)
+    assert speech.next_input(True, 69)["text"] == answer
+    devices = LiveDevices(None, None, 0)
+    devices.enqueue_complete_reply(np.ones(1200, np.float32), guard)
+    mobile.finish("这是什么牌子")
+    block = np.empty((1200, 1), dtype="float32")
+    devices.speaker_callback(block, 1200, None, False)
+    assert not block.any() and guard.is_set() and pipe.turn_jpeg == b"next"

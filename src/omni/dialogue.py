@@ -20,7 +20,7 @@ def normalize_transcript(text):
 
 
 def playback_stop(text, *, interrupting=False):
-    """仅匹配整句停止词，百炼播报中被打断时才容忍孤立的同音转写。"""
+    """仅匹配整句停止词，调用方确认播报重叠后才容忍孤立的同音转写。"""
     if not text:
         return False
     key = normalize_transcript(text)

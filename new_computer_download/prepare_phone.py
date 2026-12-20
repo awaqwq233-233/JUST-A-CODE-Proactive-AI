@@ -7,6 +7,7 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 from urllib.request import urlopen
@@ -18,6 +19,35 @@ URL = LOCK["url"]
 ARCHIVE_SHA = LOCK["sha256"]
 FILES = LOCK["files"]
 DEST = ROOT / ".cache/phone" / BUNDLE
+
+
+def prepare_labels():
+    """从仓库的固定源码构建 Vision 小工具和一条系统提示，不下载资源、不打开设备。"""
+    sys.path.insert(0, str(ROOT))
+    try:
+        from src.omni.phone_labels import SOURCE, CUE, asset_dir
+    finally:
+        sys.path.pop(0)
+    if hashlib.sha256(SOURCE.read_bytes()).hexdigest() != LOCK["label_reader_sha256"]:
+        raise ValueError("手机标识识别器源码哈希不符")
+    target = asset_dir()
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent) as work:
+        binary, cue = Path(work) / "read-labels", Path(work) / "cue.caf"
+        subprocess.run(["/usr/bin/xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "5",
+                        "-module-cache-path", target.parent / "modules", SOURCE, "-o", binary],
+                       check=True, timeout=120)
+        probe = subprocess.run([binary], input=b"", capture_output=True, timeout=8)
+        if probe.returncode != 2 or probe.stdout:
+            raise ValueError("手机标识识别器自检失败")
+        subprocess.run(["/usr/bin/say", "-v", "Tingting", "-o", cue, "--data-format=LEI16@24000", CUE],
+                       check=True, timeout=15)
+        if not 9600 < cue.stat().st_size < 256000 or cue.read_bytes()[:4] != b"caff":
+            raise ValueError("手机标识提示音自检失败")
+        target.mkdir(exist_ok=True, mode=0o700)
+        binary.replace(target / binary.name)
+        cue.replace(target / cue.name)
+    print("手机标识识别器与本机提示音已准备")
 
 
 def verify(folder):
@@ -33,11 +63,13 @@ def install(dry_run=False):
     """校验官方或离线归档，在同一文件系统内一次性发布完整安装。"""
     if dry_run:
         print(f"手机桥接 5.0.1（macOS arm64）→ {DEST}；SHA256 {ARCHIVE_SHA}")
+        print("本机 swiftc 构建 Vision 标识识别器，say 生成固定中文提示音，不录音或播放。")
         return
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise SystemExit("手机桥接当前支持 macOS Apple Silicon")
     if DEST.exists():
         verify(DEST)
+        prepare_labels()
         return
     DEST.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=DEST.parent) as work:
@@ -65,3 +97,4 @@ def install(dry_run=False):
             if not DEST.is_dir():
                 raise
             verify(DEST)
+    prepare_labels()

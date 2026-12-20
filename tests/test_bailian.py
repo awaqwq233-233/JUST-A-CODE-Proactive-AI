@@ -302,14 +302,14 @@ def test_vad_handshake_requires_selected_mode(mode):
 class AudioReplay:
     """同一百炼话轮状态机和真实输出回调，事件、时钟、波形均由测试提供。"""
 
-    def __init__(self):
+    def __init__(self, *, phone=False):
         """不连接网络和音频设备，仅准备有界缓冲与回调记录。"""
         self.now = 1.
         self.tasks, self.transcripts = [], []
         callbacks = GatewayCallbacks()
         callbacks.on_task_event = lambda state, detail: self.tasks.append(state)
         callbacks.on_user_transcript = self.transcripts.append
-        self.client = cloud.BailianClient(settings=CONFIG, callbacks=callbacks, video_enabled=False)
+        self.client = cloud.BailianClient(settings=CONFIG, callbacks=callbacks, video_enabled=phone, phone_usb=phone)
         self.devices = LiveDevices(**self.client.device_kwargs, clock=lambda: self.now)
         self.session = cloud._Conversation(self.client, None, self.devices)
 
@@ -660,3 +660,142 @@ def test_unpriceable_receipt_does_not_claim_free_usage(usage):
                                   "input_tokens_details": {"audio_tokens": 101}}})
     assert replay.client.stats()["input_unsplit_tokens"] == 100
     assert "1 个响应未计价" in cost_note(replay.client.stats())
+
+
+def complete_phone_reply(replay, *, status="completed"):
+    """完成一次手机物品问答的生成，消费前半个包，留下 1200 个待交付的标记采样。"""
+    replay.turn("a")
+    replay.feed(transcript("a", "这是什么"), {"type": "response.created", "response": {"id": "old"}},
+                audio_chunk("old", count=2400))
+    np.testing.assert_array_equal(replay.render(1.2), .25)
+    replay.feed({"type": "response.done", "response": {"id": "old", "status": status}})
+
+
+@pytest.mark.parametrize("phrase,expected", [
+    ("对面往前冲了", .25), ("右边还有人", .25), ("停一下", 0), ("这是什么", -.25),
+    ("请描述整个画面", -.25), ("你在吗", -.25),
+])
+@pytest.mark.parametrize("early", [False, True])
+def test_phone_bailian_pause_decide_and_resume(phrase, expected, early):
+    """背景只暂停旧答，插话只放新声，停词双向静默。先到的新声音也不能漏一个采样。"""
+    replay = AudioReplay(phone=True)
+    complete_phone_reply(replay)
+    replay.turn("b", 1190)
+    assert not replay.render(1.3).any()
+    replay.feed({"type": "response.created", "response": {"id": "new"}})
+    new = [audio_chunk("new", -8192, 1200), {"type": "response.audio_transcript.delta",
+                                          "response_id": "new", "delta": "新回答"}]
+    if early:
+        replay.feed(*new)
+        assert not replay.render(1.6).any() and not replay.client.get_reply_text()
+    replay.feed(transcript("b", phrase))
+    if not early:
+        replay.feed(*new)
+    replay.feed({"type": "response.done", "response": {"id": "new", "status": "completed",
+                 "usage": {"input_tokens": 16, "output_tokens": 4}}})
+    np.testing.assert_array_equal(replay.render(2.), expected)
+    assert replay.client.get_reply_text() == ("新回答" if expected < 0 else "")
+    assert replay.client.stats()["usage_priced"] == 1
+    if expected > 0:
+        assert replay.client.stats()["phone_interrupt_resumed"] == 1
+        assert replay.transcripts == ["这是什么"]
+    assert not replay.render(2.1).any()
+
+
+def test_cloud_phone_cancelled_audio_is_never_restarted():
+    """服务端只生成了一部分就取消时，不续播断句，也不播放偶发环境应声。"""
+    replay = AudioReplay(phone=True)
+    complete_phone_reply(replay, status="cancelled")
+    replay.turn("b")
+    replay.feed(transcript("b", "我过去了"), {"type": "response.created", "response": {"id": "other"}},
+                audio_chunk("other", -8192, 1200))
+    assert not replay.render(3.).any()
+    assert "phone_interrupt_resumed" not in replay.client.stats()
+
+
+def test_cloud_phone_missing_transcript_stale_timer_and_cleanup():
+    """迟到的超时回调不影响下一问。断开连接时暂停中的采样不能遗留。"""
+    replay = AudioReplay(phone=True)
+    complete_phone_reply(replay)
+    replay.turn("b")
+    old = replay.session.phone
+    replay.turn("c")
+    replay.session._missing_transcript(old)
+    assert replay.session.phone.waiting and not replay.render(1.6).any()
+    replay.session._missing_transcript(replay.session.phone)
+    assert replay.client.stats()["phone_interrupt_resumed"] == 1
+    replay.turn("d")
+    replay.session.phone.close()
+    assert not replay.render(2.).any()
+
+
+@pytest.mark.parametrize("labels,caption,verified", [
+    ({"model": "PX-42"}, "型号是 PX-42。", True),
+    ({"model": "PX-42"}, "型号是PX-42，配色为蓝色。", False),
+    ({}, "型号是 PX-42。", False), ({"model": "T-18"}, "型号是 PX-42。", False),
+    ({}, "看不清型号。", True), ({}, "", False),
+])
+@pytest.mark.parametrize("late", [False, True])
+def test_cloud_phone_label_voice_waits_for_evidence(monkeypatch, labels, caption, verified, late):
+    """音频先到或转写在完成后才到均核对语音字幕。其他文字通道和旧帧不能证明读数。"""
+    from src.omni import phone_cloud
+    selected = []
+    monkeypatch.setattr(phone_cloud, "read_labels", lambda frame: selected.append(frame) or labels)
+    monkeypatch.setattr(phone_cloud, "cue_samples", lambda: np.full(1200, .5, np.float32))
+    replay = AudioReplay(phone=True)
+    replay.turn("q")
+    session = replay.session
+    session.phone.frame = b"opening"
+    if not late:
+        replay.feed(transcript("q", "型号是什么"))
+    replay.feed({"type": "response.created", "response": {"id": "r"}},
+                {"type": "response.text.delta", "response_id": "r", "delta": "看不清型号。"},
+                audio_chunk("r", count=1200),
+                {"type": "response.audio_transcript.delta", "response_id": "r", "delta": caption})
+    assert not replay.render(1.7).any() and not replay.client.get_reply_text()
+
+    async def finish():
+        """确保核对任务在同一事件循环内完成。"""
+        session._response_done({"id": "r", "status": "completed", "usage": {"input_tokens": 30, "output_tokens": 5}})
+        if late:
+            session._transcription(transcript("q", "型号是什么"))
+        await session.phone.check
+
+    asyncio.run(finish())
+    assert selected == [b"opening"] and session.phone.frame is None
+    assert replay.client.get_reply_text() == (caption if verified else phone_cloud.CUE)
+    np.testing.assert_array_equal(replay.render(2.), .25 if verified else .5)
+    assert replay.client.stats()["phone_label_verified" if verified else "phone_label_blocked"] == 1
+    assert replay.client.stats()["usage_priced"] == 1
+
+
+def test_cloud_phone_late_label_check_cannot_cross_turn(monkeypatch):
+    """核对尚未交付时换物，不能把旧回答或旧提示送给下一问。"""
+    from src.omni import phone_cloud
+    monkeypatch.setattr(phone_cloud, "read_labels", lambda _: {"model": "T3"})
+    replay = AudioReplay(phone=True)
+    replay.turn("first")
+    replay.feed(transcript("first", "这是什么型号"), {"type": "response.created", "response": {"id": "r"}},
+                audio_chunk("r"), {"type": "response.audio_transcript.done", "response_id": "r", "transcript": "T3"})
+
+    async def replace():
+        """紧邻收到的开口事件优先于随后完成的识别。"""
+        session = replay.session
+        session._response_done({"id": "r", "status": "completed"})
+        check = session.phone.check
+        await session._speech_started({"item_id": "second"})
+        await asyncio.gather(check, return_exceptions=True)
+
+    asyncio.run(replace())
+    assert not replay.client.get_reply_text() and not replay.render(2.).any()
+
+
+def test_cloud_phone_staging_is_bounded():
+    """转写之前大量输出时清空暂存，残句不会被放出。"""
+    replay = AudioReplay(phone=True)
+    replay.turn("q")
+    replay.feed({"type": "response.created", "response": {"id": "r"}},
+                *(audio_chunk("r", count=10) for _ in range(129)))
+    assert replay.session.phone.overflow and not replay.session.phone.audio
+    replay.feed(transcript("q", "这是什么"))
+    assert not replay.render(2.).any()

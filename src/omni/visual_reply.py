@@ -6,6 +6,7 @@ import time
 import numpy as np
 
 from .dialogue import short_caption
+from .phone_dialogue import preparing_visual
 
 
 def scene_sample(jpeg):
@@ -76,7 +77,7 @@ class VisualReply:
             if not self.requests:
                 self._stage("gate")
             return None
-        if not self.pipeline.user_quiet():
+        if not self.pipeline.user_quiet() and not preparing_visual(guard):
             if not self.requests:
                 self._stage("speech")
             return None

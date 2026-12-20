@@ -6,6 +6,8 @@ import re
 import threading
 import time
 
+from .phone_dialogue import preparing_visual
+
 
 def speech_summary(result, fields):
     """从已交付的工具证据生成短句，不让感知模型重新推理或编造数字。"""
@@ -182,7 +184,8 @@ class TaskSpeechQueue:
                 job.cancellation.set()
                 self._notify("skipped", job, "session_ending")
                 return None
-            if not ready or not self.pipeline.user_quiet():
+            if not ready or not (self.pipeline.user_quiet() or
+                                 (job.purpose == "visual" and preparing_visual(job.cancellation))):
                 return None
             if not re.fullmatch(r"[a-z0-9:-]{1,80}", job.identifier):
                 raise ValueError("任务播报标识不合法")

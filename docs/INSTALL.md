@@ -718,7 +718,7 @@ GUI现有启动命令保持不变，“长期记忆”窗口提供查看来源�
 
 ## MIX 2S 有线输入与 Mac 耳机输出
 
-在 Apple Silicon Mac 完成 Gateway 安装后，执行可选的桥接安装阶段。版本、官方 macOS arm64 归档及组件 SHA256 见[手机桥接清单](../phone.lock.json)。安装器验证 scrcpy 客户端、手机端服务和配套 ADB，并检查程序版本。程序位于忽略的 `.cache/phone/`。
+在 Apple Silicon Mac 完成 Gateway 安装后，执行可选的桥接安装阶段。版本、官方 macOS arm64 归档及组件 SHA256 见[手机桥接清单](../phone.lock.json)。安装器验证 scrcpy 客户端、手机端服务和配套 ADB，并检查程序版本。自 2026-12-20 起，同一步还会核对 `PhoneLabels.swift` 的源码哈希，用 Xcode Command Line Tools 中的 swiftc 和系统 Vision 编译标识识别器，用系统 Tingting 中文声音预生成一句“请对准型号或配色标识。”。程序与提示音位于 Git 忽略的 `.cache/phone/`。安装不打开摄像头、麦克风或播放设备。已有手机桥接的机器也需运行下列命令更新，执行成功后重启工作台。
 
 ```bash
 python3.11 new_computer_download/setup_new_computer.py --only phone
@@ -742,7 +742,14 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 更新源码后重启工作台即可使用新的手机选帧和本地分句，无需重新下载模型或桥接程序。新机的 Gateway 安装自检会用合成图检查 JPEG 编码和取帧。两条路径都在手机解码线程比较开口前的相邻帧，预览仍显示当前画面。终端报告的 `stats.onset_frames` 统计命中 15 fps 短时缓存的次数，`onset_sharper_frames` 统计其中改选较清晰画面的次数，`onset_max_age_ms` 是这些缓存命中里画面与开口的最大时间差。百炼实际发图数另看 `stats.images_sent`。
 
-**分析本地漏答**。终端统计中的 `task_phone_visual_questions` 记录已确认的物品、品牌和全景问句数。`task_phone_visual_answered` 只表示取得可用字幕，是否合成完成另看 `task_speech_visual_completed`。没有得到字幕时，`task_phone_visual_superseded_*` 记录被新话轮覆盖的数量，`task_phone_visual_closed_*` 记录会话结束时的数量。后缀表示最后观察到的阶段，可能与实际根因不同。阶段含义见[技术契约](ARCHITECTURE.md)。
+**检查两路的插话与标识核对**。两路都先停声。遇到疑似闲谈时，本地保留确认过的视觉回答，百炼可续播已完整生成的剩余部分。真问题、换物和停词仍可中断。若旁人问了一个完整问题或两个人同时讲话，仍可能误判。这个功能不识别声纹。百炼的连续音频与开口发图规则不变，已发出的内容可能计费。
+
+- 对准中央标签问“具体型号是什么”或“型号和官方配色呢”。识别器只处理本轮开口图，要求显式字段和值在同一行，整图和中央区域读数相同。遮挡、换物、同图多个型号和只见外观时再追问。不能凭标签验证真伪或确认标签一定属于眼前的物体。普通颜色问题仍可描述外观。
+- 本地打开转写时，标识短答走 MiniCPM 原生合成。百炼在精确追问时等语音字幕和当前标识核对后再播，可能多等一会儿。原回答与标识冲突、缺少语音字幕或夹带猜测时，听到的是本机固定中文提示。百炼不再生成第二遍，其他合格回复仍使用原选音色。
+- 若缺少识别器或识别超时，按没有可用标识处理。若报告出现 `phone_label_cue_missing`，提示只能显示文字。检查“系统设置 → 辅助功能 → 朗读内容或阅读与朗读 → 系统声音”里的普通话 Tingting，并重新运行本节手机安装。确认看到“手机标识识别器与本机提示音已准备”。不用重编译 MiniCPM。
+- 本地报告用 `task_phone_interrupt_ignored` 和 `task_phone_interrupt_confirmed` 对照保留与换题，用 `task_phone_label_read` 和 `task_phone_label_uncertain` 对照标识。百炼看 `phone_interrupt_resumed`、`phone_background_ignored`、`phone_background_images_sent` 和 `phone_label_blocked`。这些计数反映程序判定，仍需对照耳机听感和说话人意图。
+
+**分析本地漏答**。终端统计中的 `task_phone_visual_questions` 记录已确认的物品、品牌、全景和标识问句数。`task_phone_visual_answered` 只表示取得可用字幕，是否合成完成另看 `task_speech_visual_completed`。没有得到字幕时，`task_phone_visual_superseded_*` 记录被新话轮覆盖的数量，`task_phone_visual_closed_*` 记录会话结束时的数量。后缀表示最后观察到的阶段，可能与实际根因不同。阶段含义见[技术契约](ARCHITECTURE.md)。
 
 **可选的说话人离线对照**。使用已有的本地 `voice-frontend/campplus.onnx` 和 Gateway 环境。仅用百炼的安装可跳过此项。程序只读指定文件，既不连接百炼也不打开设备。为每一组准备一段至少 3 秒的独立参考音、同一音色的其他短句和不同音色的短句，每个文件最长 30 秒，短句去除首尾静音后至少 300 ms。使用合成素材或明确授权的样本，样本放在 Git 忽略目录或仓库外。下面的路径需要换成实际路径。
 
@@ -779,9 +786,9 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 **核对物品细节**。先将目标放在中央问“这是什么”，观察是否只答该物品的类别。再用不含个人信息的标签，分别在遮住和露出型号时追问。遮住时应说明无法确定，露出时逐字核对。询问颜色时区分外观看到的色调与官方配色名。换物后再问一次，检查是否沿用旧结论。手机每个开口仍最多尝试上传一张完整画面，保留小字细节可能增大单张图片。
 
-**停播与音量**。更新代码后重启工作台即可，无新增依赖。合盖使用外接屏时，Mac 模式下将输入和输出都选为耳机。本地检测到麦克风活动时保持播报音量，百炼确认有新话轮时中断旧回复。完整说“停一下”“先停一下”或“别说了”，命中后不会再播报确认。若云端将插话单独转为“听一下”，只在开口与播报重叠时按停播处理。已送入声卡的音频无法撤回，云端生成仍可能计费。新问题可直接接续。
+**停播与音量**。更新代码后重启工作台即可，无新增依赖。合盖使用外接屏时，Mac 模式下将输入和输出都选为耳机。本地检测到麦克风活动时保持播报音量，百炼确认有新话轮时中断旧回复。完整说“停一下”“先停一下”或“别说了”，命中后不会再播报确认。若云端将插话单独转为“听一下”，只在开口与播报重叠时按停播处理。本地手机也仅在视觉回答受到保护且插话与播放重叠时接受这个同音词。已送入声卡的音频无法撤回，云端生成仍可能计费。新问题可直接接续。
 
-**播放与检测模式**。百炼首包到达后最多预缓冲 150 毫秒，音频备足可提前播放。默认 `server_vad`。仅在终端的百炼命令末尾可追加 `--bailian-vad semantic_vad` 或 `--bailian-vad semantic_vad_ec` 做单次对照，重连时保留选择。两种语义模式在[合成测试](PLAN.md#bailian-stop)里都过滤了背景人声，也漏过短停词。终端报告中的 `vad_mode` 记录本次选择，`stats.playback_stops` 记录命中次数，未命中时该项可缺省。核对静默效果时应同时观察是否只喊一次就停、下一问能否正常出声。
+**播放与检测模式**。百炼常规播放队列预缓冲最多 150 毫秒，音频备足可提前播放。手机等待用户转写与精确问题核对的时间另计。默认 `server_vad`。仅在终端的百炼命令末尾可追加 `--bailian-vad semantic_vad` 或 `--bailian-vad semantic_vad_ec` 做单次对照，重连时保留选择。两种语义模式在[合成测试](PLAN.md#bailian-stop)里都过滤了背景人声，也漏过短停词。终端报告中的 `vad_mode` 记录本次选择，`stats.playback_stops` 记录命中次数，未命中时该项可缺省。核对静默效果时应同时观察是否只喊一次就停、下一问能否正常出声。
 
 <a id="omni-budget"></a>
 

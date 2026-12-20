@@ -158,6 +158,12 @@ class GatewayClient(VoiceClient):
         gate = gate or ResponseGate(self._pipeline, self.callbacks, request_listen=self._listen_requested.set)
         gate_counts = Counter()
         while True:
+            if self.phone_usb and self._speech is not None and self._pipeline is not None:
+                label = self._pipeline.take_label_reply()
+                if label:
+                    sequence, text, guard = label
+                    self._deliver_output("text", text, devices, guard)
+                    self._speech.offer_reply(f"visual:{sequence}:label", text, guard)
             if self._speech is not None and hasattr(self._pipeline, "take_greeting"):
                 greeting = self._pipeline.take_greeting()
                 if greeting:
