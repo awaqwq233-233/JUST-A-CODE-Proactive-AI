@@ -759,6 +759,31 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 默认用开头最多 700 ms、余弦阈值 0.4 对照整段参考与分段平均。可用 `--window-ms` 和 `--threshold` 做单次对照。比较 `target_pass` 与 `target_total` 判断漏问，比较 `other_pass` 与 `other_total` 判断误接。短句、相似音色和同时讲话都可能误判。工具不保存向量，不用于授权或身份认证，也不改变线上打断规则。
 
+<a id="phone-separation"></a>
+
+### 双人语音离线对照（开发可选）
+
+本地或百炼正常使用均可跳过。实验在 Apple Silicon Mac 上使用 Gateway 的 Python 3.11、锁定的 CPU Whisper 和本地后端的 `voice-frontend/campplus.onnx`。不需要手机、运行中的 Gateway 或百炼密钥。测试只用 macOS 内置中文合成语音，参考句也由系统生成。工具不打开采集或播放设备，不上传数据。
+
+```bash
+python3.11 new_computer_download/setup_new_computer.py --only separation
+```
+
+这个独立阶段按[依赖与哈希清单](../new_computer_download/requirements-separation.txt)在 `.cache/phone-separation/venv` 安装 Torch 和 TorchAudio 2.9.1。国内 pip 镜像失败回退 PyPI。安装器将 [ConvTasNet 权重](https://download.pytorch.org/torchaudio/models/conv_tasnet_base_libri2mix.pt)保存在 `~/.cache/jac/models/`，按[手机清单](../phone.lock.json)校验长度和 SHA256，并跑 CPU 推理自检。若无法直连，下载后用环境变量 `JAC_SEPARATION_ARCHIVE` 指定该文件的绝对路径。已有权重损坏时先移走错误文件再重装。默认 Gateway、手机和 `--only all` 均不安装本阶段。
+
+将下列路径替换为已准备的本地音色前端目录。先跑 8 条检查，完整对照共 112 条，需要几分钟。若提示缺少普通话音色，检查「系统设置 → 辅助功能 → 阅读与朗读（或朗读内容）→ 系统声音」中的 Grandma、Grandpa、Rocko、Shelley。合成文件只在临时目录中使用。
+
+```bash
+.cache/m0/venv/bin/python verify_phone_separation.py --model-dir /absolute/models/voice-frontend --quick
+```
+
+```bash
+.cache/m0/venv/bin/python verify_phone_separation.py --model-dir /absolute/models/voice-frontend --window-ms 400
+```
+
+- 每个 `ratio_*` 组按实际截段的背景和目标 RMS 比混音。`raw` 直接转写，`loud` 转写分离后较响的一路，`selected` 按独立合成参考音选路并允许保留原声。`gated` 和 `raw_gated` 分别对选路结果和原声应用 0.4 相似度门槛。各策略共用同一语句、同一候选的单次解码。看 `hits`、各意图的 `*_hit` 与 `*_total`，同时检查 `false_stop` 和 `false_interrupt`。
+- `--window-ms` 可选 300、400、500，默认 500，只影响模拟发图。目标停词不进入发图分母 `image_trials`，旁人喊停另列负例。`onset_images` 是按现有开口规则放行的数量，`gated_images` 是增加短窗分离与相似度检查后的数量，`gated_late` 单列来不及核对的次数。计时受本机负载影响。结果仅供比较，不能用于确认身份或推算实际云端费用。见[样本、时序和限制](PLAN.md#phone-separation)。
+
 <a id="bailian"></a>
 
 ## 百炼实时语音和 Qwen4 大脑（可选）

@@ -6,7 +6,7 @@ J.A.C. 的目标是随身主动 AI 管家。你看向一件展品时可以直接
 
 | 开发阶段 | 目标及当前进度 |
 |---|---|
-| 一 · 胸前手机 | MIX 2S 后摄与麦克风、Mac 耳机输出已做[第二轮真人复测](docs/PLAN.md#phone-retest)。本地 MiniCPM 与百炼同等优先开发。两路都已加入[插话判定和型号标识核对](docs/PLAN.md#phone-interruption)。[连续插话和发图前核对](docs/PLAN.md#phone-onsets)已做离线回放。同时讲话仍会漏问、漏停，胸前走动和主动讲解待验证。 |
+| 一 · 胸前手机 | MIX 2S 后摄与麦克风、Mac 耳机输出已做[第二轮真人复测](docs/PLAN.md#phone-retest)。本地 MiniCPM 与百炼同等优先开发。已加入[插话判定和型号核对](docs/PLAN.md#phone-interruption)，离线回放了[连续插话和发图前核对](docs/PLAN.md#phone-onsets)。[双人分离实验](docs/PLAN.md#phone-separation)能找回部分被盖住的问题，仍有漏停和误停，未接入实时语音。胸前走动和主动讲解待验证。 |
 | 二 · DIY 眼镜 | 待第一阶段基本可用后，将镜架摄像头通过镜腿线缆接到 Mac，在景点、博物馆和街道反复实测准确性、速度与开口时机。 |
 | 三 · 长期 DLC | 以后按需扩展看到 Mac 屏幕后定位窗口、读取实际数据和执行任务等能力。前两阶段集中完成视觉与主动交互。 |
 
@@ -55,6 +55,8 @@ python3.11 new_computer_download/setup_new_computer.py --only gateway
 ```bash
 python3.11 new_computer_download/setup_new_computer.py --only phone
 ```
+
+开发者可另行运行[双人语音离线对照](docs/INSTALL.md#phone-separation)。实验使用系统合成音，单独安装分离模型。日常使用本地和百炼语音均可跳过。
 
 **只用百炼实时语音时**，完成上面的环境安装后即可打开工作台，跳过本地模型下载和后端构建。
 

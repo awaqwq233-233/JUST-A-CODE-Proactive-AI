@@ -673,7 +673,7 @@ def parse_args():
         description="J.A.C. 新电脑一键依赖补全工具",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("--only", choices=["all", "pip", "system", "ffmpeg", "external", "embed", "verify", "m0", "gateway", "agent", "actions", "memory", "phone"],
+    p.add_argument("--only", choices=["all", "pip", "system", "ffmpeg", "external", "embed", "verify", "m0", "gateway", "agent", "actions", "memory", "phone", "separation"],
                    default="gateway", help="只运行指定阶段（默认 gateway）")
     p.add_argument("--skip-embed", action="store_true", help="跳过独立记忆向量环境；运行期仅结构化/关键词检索，不自动下载")
     p.add_argument("--torch", choices=["auto", "cpu", "cuda"], default="auto",
@@ -695,6 +695,11 @@ def main():
     if args.only == 'phone':
         from prepare_phone import install
         install(dry_run=args.dry_run)
+        return
+    if args.only == 'separation':
+        from prepare_separation import install
+        install(mirror=OFFICIAL_PIP_INDEX if args.no_mirror else (args.mirror or DEFAULT_PIP_INDEX),
+                dry_run=args.dry_run)
         return
     if args.only == 'memory':
         install_memory(mirror=OFFICIAL_PIP_INDEX if args.no_mirror else (args.mirror or DEFAULT_PIP_INDEX), dry_run=args.dry_run)

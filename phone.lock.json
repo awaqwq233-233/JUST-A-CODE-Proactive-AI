@@ -3,6 +3,11 @@
   "label_reader_sha256": "87373f82b720246b5861c7dbaa4cad620f5be82fa3e095d9814b59a66115953e",
   "url": "https://github.com/Genymobile/scrcpy/releases/download/v5.0.1/scrcpy-macos-aarch64-v5.0.1.tar.gz",
   "sha256": "33611e51977a8289e2e124b220f727895181ef2eb9060e0987a4dc2db9cf0d6b",
+  "offline_separation": {
+    "url": "https://download.pytorch.org/torchaudio/models/conv_tasnet_base_libri2mix.pt",
+    "bytes": 20049107,
+    "sha256": "ddf97d8341f616c6d8d1a4b20dd51042760392c6543e9eaac276c9f96eba0f0e"
+  },
   "files": {
     "adb": "1811e253b21b12cbfda7201ebaf86c10e7ddcb5c606a7a81f7c82b4c429c2d3b",
     "scrcpy": "ca282908e7ffa81e849276eefeced14f2f38ead9c51527e91a17d63a0526aecc",
