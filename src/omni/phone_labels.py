@@ -10,6 +10,7 @@ import unicodedata
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path(__file__).with_name("PhoneLabels.swift")
 CUE = "请对准型号或配色标识。"
+NO_FRAME_CUE = "没收到画面，请再问一次。"
 _NAMES = {"model": "型号", "finish": "配色"}
 _FIELD = re.compile(r"(型号|机型|model(?: name| no\.?)?|官方配色|配色|官方颜色|colou?r)\s*[:：]?\s*(.+)", re.I)
 _MODEL = re.compile(r"(?=.*[0-9])(?:[a-z]{1,12} )?[a-z0-9][a-z0-9.-]{0,14}(?: (?:pro|max|plus|mini|ultra|se|lite|air)){0,2}", re.I)
@@ -19,7 +20,7 @@ _FINISH = re.compile(r"[\u4e00-\u9fff]{0,5}[红橙黄绿青蓝紫白灰黑粉金
 
 def asset_dir():
     """安装和运行使用同一份源码摘要，更新识别器或提示语后旧版本不再复用。"""
-    key = hashlib.sha256(SOURCE.read_bytes() + CUE.encode()).hexdigest()[:20]
+    key = hashlib.sha256(SOURCE.read_bytes() + CUE.encode() + NO_FRAME_CUE.encode()).hexdigest()[:20]
     return ROOT / ".cache" / "phone" / "labels" / key
 
 
@@ -93,12 +94,13 @@ def matches_labels(text, fields, labels):
     return bool(re.fullmatch(r"(?:(?:标识|标签)上(?:显示|写着)|这是|是)?" + "(?:和)?".join(values), clean))
 
 
-def cue_samples():
+def cue_samples(*, missing_frame=False):
     """只读安装器预制的本机固定中文提示，绝不把拍到的文字交给系统语音。"""
     import numpy as np
     import soundfile as sf
     try:
-        with sf.SoundFile(asset_dir() / "cue.caf") as clip:
+        name = "no-frame.caf" if missing_frame else "cue.caf"
+        with sf.SoundFile(asset_dir() / name) as clip:
             if clip.channels == 1 and clip.samplerate == 24000 and 4800 <= len(clip) <= 5 * 24000:
                 pcm = clip.read(dtype="float32")
                 if np.isfinite(pcm).all() and .001 < np.abs(pcm).max() <= 1.:

@@ -116,7 +116,7 @@ class MobilePipeline:
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
             with pipe.lock:
-                if (pipe._phone_candidate is None and pipe.response_policy != "pending"
+                if (not pipe._phone_candidates and pipe.response_policy != "pending"
                         and pipe._phone_visual_stage != "label"):
                     return
             time.sleep(.005)
@@ -199,7 +199,62 @@ def test_mobile_new_question_controls_and_invalidation(mobile):
     mobile.start(b"F")
     pipe.invalidate()
     pipe.begin_session()
-    assert guard.is_set() and pipe._phone_candidate is None and pipe.turn_jpeg is None
+    assert guard.is_set() and not pipe._phone_candidates and pipe.turn_jpeg is None
+
+
+@pytest.mark.parametrize("first,second,expected", [
+    ("停一下", "我在后面", None),
+    ("听一下", "快去左边", None),
+    ("这是什么牌子", "右边有人", b"B"),
+    ("我在后面", "这是什么牌子", b"C"),
+    ("左边有人", "快躲开", b"A"),
+])
+def test_two_pending_phone_turns_keep_own_frames(mobile, first, second, expected):
+    """第一句还在转写时第二人开口，既不能抹掉停词也不能替换第一句的目标。"""
+    pipe = mobile.pipe
+    mobile.start(b"A")
+    mobile.finish("这是什么")
+    original = pipe.response_guard
+    stops = []
+    pipe.on_playback_stop = lambda: stops.append(True)
+    first_id = mobile.start(b"B")
+    second_id = mobile.start(b"C")
+    assert second_id < first_id < 0 and original.paused
+    with pipe.lock:
+        mobile.text = first
+        pipe.utterances.put(Utterance("first", pipe.generation, time.monotonic(),
+                                      np.ones(8000), True, first_id))
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        with pipe.lock:
+            if first_id not in pipe._phone_candidates:
+                assert pipe.response_guard.paused and second_id in pipe._phone_candidates
+                break
+        time.sleep(.005)
+    else:
+        pytest.fail("第一句被后来的插话丢弃")
+    mobile.finish(second, overlap=True)
+    assert pipe.stats()["phone_interrupt_queued"] == 1
+    assert not pipe.response_guard.paused
+    assert original.is_set() == (expected != b"A")
+    if expected is None:
+        assert stops == [True] and pipe.response_guard.is_set()
+    else:
+        assert not stops and pipe.turn_jpeg == expected
+
+
+def test_phone_long_noise_does_not_release_other_candidate(mobile):
+    """VAD 丢弃过长的第二句时，第一句仍暂停播放，切换会话清空两帧。"""
+    pipe = mobile.pipe
+    mobile.start(b"A")
+    mobile.finish("这是什么")
+    first = mobile.start(b"B")
+    second = mobile.start(b"C")
+    pipe._response_discarded(second, "long_speech")
+    assert pipe.response_guard.paused and pipe._phone_candidates == {first: b"B"}
+    pipe.begin_session()
+    assert not pipe._phone_candidates and pipe.turn_jpeg is None
+    assert not pipe._current_utterance(Utterance("first", pipe.generation - 1, 1, np.ones(8000), True, first))
 
 
 def test_local_model_answer_uses_opening_label_and_native_speech(mobile, monkeypatch):

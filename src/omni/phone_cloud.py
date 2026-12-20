@@ -4,7 +4,7 @@ import asyncio
 import time
 
 from .phone_dialogue import PhoneGuard, directed_turn, label_fields, visual_turn
-from .phone_labels import CUE, cue_samples, matches_labels, read_labels
+from .phone_labels import CUE, NO_FRAME_CUE, cue_samples, matches_labels, read_labels
 
 
 class CloudPhoneReply:
@@ -15,11 +15,12 @@ class CloudPhoneReply:
         self.client, self.devices = client, devices
         self.guard = PhoneGuard()
         self.saved = None
-        self.visual = self.complete = False
+        self.visual = self.visual_without_frame = self.complete = False
         self.protected = False
         self.waiting = True
         self.fields = ()
         self.frame = None
+        self.onset_missed = False
         self.audio = []
         self.samples = 0
         self.spoken = ""
@@ -52,9 +53,10 @@ class CloudPhoneReply:
             self.saved.set()
 
     def classify(self, text, stop):
-        """直接提问和停词优先。仅保护视觉答复期间忽略无明确提问意图的片段。"""
+        """直接提问和停词优先。视觉答复受保护或本机未确认开口时，拦住无明确意图的片段。"""
         self.waiting = False
-        if not stop and self.protected and (text or self.saved is not None) and not directed_turn(text):
+        protect = self.protected and (bool(text) or self.saved is not None)
+        if not stop and (self.onset_missed or protect) and not directed_turn(text):
             if self.saved is not None:
                 self.saved.paused = False
                 self.client.count(phone_interrupt_resumed=1)
@@ -70,6 +72,7 @@ class CloudPhoneReply:
             self.saved = None
             self.client.count(phone_interrupt_confirmed=1)
         self.visual = bool(text and visual_turn(text))
+        self.visual_without_frame = self.visual and self.frame is None
         self.last_visual = time.monotonic() if self.visual else 0.
         self.fields = label_fields(text) if text else ()
         if not self.fields:
@@ -122,13 +125,39 @@ class CloudPhoneReply:
         if self.fields:
             self.check = asyncio.create_task(self._verify())
 
+    def missing_frame(self):
+        """本轮视觉问答没有上行图片，清除早到的云端猜测，提示用户重问。"""
+        self.audio.clear()
+        self.spoken = ""
+        self.client.count(phone_visual_no_frame=1)
+        self.check = asyncio.create_task(self._play_cue(missing_frame=True))
+
+    async def _play_cue(self, *, missing_frame=False):
+        """只交付本机预制提示。换题、断开和停止时与本轮其他声音一起撤销。"""
+        try:
+            cue = await asyncio.to_thread(cue_samples, missing_frame=missing_frame)
+            if self.guard.is_set() or self.client._stop.is_set():
+                return
+            self.client.deliver_text(NO_FRAME_CUE if missing_frame else CUE)
+            prefix = "phone_no_frame" if missing_frame else "phone_label"
+            if cue is None:
+                self.client.count(**{prefix + "_cue_missing": 1})
+                self.client.callbacks.on_task_event("visual_unclear", {})
+            else:
+                self.devices.enqueue_complete_reply(cue, self.guard)
+                self.client.callbacks.on_audio_chunk(cue.tobytes())
+                self.client.count(**{prefix + "_cue_samples": len(cue)})
+        except Exception:
+            self.guard.set()
+            self.client.count(phone_cue_errors=1)
+            self.client.callbacks.on_task_event("reply_audio_failed", {"code": "phone_cue_failed"})
+
     async def _verify(self):
         """后台只核对实际发过的开口帧。字幕越界、缺失或矛盾时不播原声，改给固定本机提示。"""
         try:
             labels = await asyncio.to_thread(read_labels, self.frame)
             self.frame = None
             verified = (not self.overflow and self.audio and matches_labels(self.spoken, self.fields, labels))
-            cue = None if verified else await asyncio.to_thread(cue_samples)
             if self.guard.is_set() or self.client._stop.is_set():
                 return
             if verified:
@@ -139,14 +168,7 @@ class CloudPhoneReply:
             else:
                 self.audio.clear()
                 self.client.count(phone_label_blocked=1)
-                self.client.deliver_text(CUE)
-                if cue is None:
-                    self.client.count(phone_label_cue_missing=1)
-                    self.client.callbacks.on_task_event("visual_unclear", {})
-                else:
-                    self.devices.enqueue_complete_reply(cue, self.guard)
-                    self.client.callbacks.on_audio_chunk(cue.tobytes())
-                    self.client.count(phone_label_cue_samples=len(cue))
+                await self._play_cue()
         except Exception:
             self.guard.set()
             self.client.count(phone_label_errors=1)

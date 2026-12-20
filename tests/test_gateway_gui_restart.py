@@ -581,6 +581,23 @@ def test_website_choice_buttons_only_forward_bound_ids(window, monkeypatch, tmp_
     window._stopping = False
 
 
+@pytest.mark.parametrize("phone,video,notice", [
+    (True, True, "旁人讲话也可能触发"), (False, True, "一张开口画面"), (False, False, "只发送声音"),
+])
+def test_cloud_notice_follows_input_and_defaults_to_cancel(window, monkeypatch, phone, video, notice):
+    """离屏检查传输边界，不点击同意或连接设备。"""
+    def inspect(box):
+        """不进入窗口事件循环，只检查当前配置对应的授权文字。"""
+        assert "持续发送" in box.text() and "费用" in box.text()
+        assert notice in box.informativeText()
+        assert ("本机和百炼" in box.informativeText()) == phone
+        assert box.defaultButton().text() == "取消"
+
+    window.source_combo.setCurrentIndex(window.source_combo.findData(phone))
+    monkeypatch.setattr(gui.QMessageBox, "exec", inspect)
+    assert not window._confirm_cloud(video)
+
+
 def test_phone_source_keeps_independent_output_and_restores_desktop_controls(window):
     """选择手机时禁用桌面输入，保留独立输出，切回后恢复原视频设置。"""
     instance = window

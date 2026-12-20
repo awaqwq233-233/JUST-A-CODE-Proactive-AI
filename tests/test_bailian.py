@@ -108,12 +108,16 @@ class SyntheticDevices(LiveDevices):
     """保留真实分块和播放回调，硬件输入换成合成波形与两帧模拟画面。"""
 
     def start(self):
-        """快速生成一个会话的波形，开口 50ms 对应第一帧，最新帧为第二帧。"""
+        """两段可触发 WebRTC 的扫频，中间静音一秒，每段都有独立的开口图。"""
         self.now = 0.
         self._clock = lambda: self.now
         self.first = self.publish_frame(np.full((480, 640, 3), 20, np.uint8), stamp=10.)
-        self.publish_frame(np.full((480, 640, 3), 180, np.uint8), stamp=10.1)
-        self._publish_audio(np.full(80000, .25, dtype="<f4"), 15.)
+        self.second = self.publish_frame(np.full((480, 640, 3), 180, np.uint8), stamp=11.5)
+        self.publish_frame(np.full((480, 640, 3), 240, np.uint8), stamp=11.6)
+        samples = np.zeros(80000, dtype="<f4")
+        t = np.arange(8000) / 16000
+        samples[:8000] = samples[24000:32000] = .15 * np.sin(2 * np.pi * (140 + 310 * t) * t)
+        self._publish_audio(samples, 15.)
 
     def enqueue_task_output(self, samples, cancellation):
         """模拟第一轮预缓冲，第二轮时调用真实输出回调核对打断效果。"""
@@ -151,6 +155,11 @@ def test_duplex_on_loopback_uses_onset_and_cancels_stale_audio(monkeypatch, priv
             """写入一条模拟百炼服务端 JSON 事件。"""
             await ws.send(json.dumps({"type": kind, **details}))
 
+        async def collect_until(kind, count):
+            """按收包序列推进模拟时钟，确认语音持续上行且开口图先于提交到达。"""
+            while sum(p["type"] == kind for p in packets) < count:
+                packets.append(json.loads(await asyncio.wait_for(ws.recv(), 2)))
+
         await send("session.created", session={"id": "one", "model": MODEL})
         init = json.loads(await ws.recv())
         inits.append(init)
@@ -158,12 +167,15 @@ def test_duplex_on_loopback_uses_onset_and_cancels_stale_audio(monkeypatch, priv
         first = json.loads(await ws.recv())
         packets.append(first)
         await send("input_audio_buffer.speech_started", item_id="a", audio_start_ms=50)
+        await collect_until("input_image_buffer.append", 1)
         await send("input_audio_buffer.speech_stopped", item_id="a")
         await send("conversation.item.input_audio_transcription.completed", transcript="这是什么")
         await send("response.created", response={"id": "old"})
         negative = base64.b64encode(np.full(4, -1000, "<i2").tobytes()).decode()
         await send("response.audio.delta", response_id="old", delta=negative)
-        await send("input_audio_buffer.speech_started", item_id="b", audio_start_ms=80)
+        await collect_until("input_audio_buffer.append", 16)
+        await send("input_audio_buffer.speech_started", item_id="b", audio_start_ms=1550)
+        await collect_until("input_image_buffer.append", 2)
         await send("input_audio_buffer.speech_stopped", item_id="b")
         await send("response.created", response={"id": "new"})
         await send("response.audio.delta", response_id="old", delta=negative)
@@ -198,7 +210,7 @@ def test_duplex_on_loopback_uses_onset_and_cancels_stale_audio(monkeypatch, priv
     assert not {"tools", "ref_audio_base64", "system_prompt"} & inits[0]["session"].keys()
     assert packets[0]["type"] == "input_audio_buffer.append"
     assert len(base64.b64decode(packets[0]["audio"])) == 3200
-    assert [base64.b64decode(p["image"]) for p in packets if "image" in p] == [captured[0].first] * 2
+    assert [base64.b64decode(p["image"]) for p in packets if "image" in p] == [captured[0].first, captured[0].second]
     assert len(packets) == 52
     assert transcripts == ["这是什么"] and client.get_reply_text() == "杯子"
     assert captured[0].stop_event.is_set()
@@ -265,6 +277,7 @@ def test_phone_cloud_onset_sends_one_frame_with_evidence_instructions():
     socket = ScriptedSocket({"type": "session.updated", "session": protocol.session_options()})
     session = cloud._Conversation(client, socket, devices)
     session.sent_ms, session.last_stamp = 1500, 1.5
+    session.onsets.record(1150)
 
     async def conversation():
         """确认真实会话配置，重复开口事件不可重复发送图片。"""
@@ -305,6 +318,7 @@ class AudioReplay:
     def __init__(self, *, phone=False):
         """不连接网络和音频设备，仅准备有界缓冲与回调记录。"""
         self.now = 1.
+        self.clock_ms = 0
         self.tasks, self.transcripts = [], []
         callbacks = GatewayCallbacks()
         callbacks.on_task_event = lambda state, detail: self.tasks.append(state)
@@ -313,19 +327,27 @@ class AudioReplay:
         self.devices = LiveDevices(**self.client.device_kwargs, clock=lambda: self.now)
         self.session = cloud._Conversation(self.client, None, self.devices)
 
-    def feed(self, *events):
+    def feed(self, *events, image=False):
         """逐批通过协议接收器处理事件，批间允许模拟声卡回调和网络迟到。"""
         self.session.ws = ScriptedSocket(*events, EOFError())
         with pytest.raises(EOFError):
             asyncio.run(self.session.receive())
-        assert not self.session.ws.sent
+        assert [p["type"] for p in self.session.ws.sent] == (["input_image_buffer.append"] if image else [])
 
     def turn(self, item, start=0):
         """提供映射到虚拟单调时钟的开口时刻。"""
         self.session.sent_ms = 1200
         self.session.last_stamp = 1.2
+        if self.session.onsets:
+            # 每次 turn 独立提供音频时钟偏移，既保持虚拟设备时刻也不倒退累计采样。
+            self.session.last_stamp = start / 1000 + .6
+            self.devices.history.append((start / 1000 - .01, b"\xff\xd8test\xff\xd9"))
+            start += self.clock_ms
+            self.session.sent_ms = start + 600
+            self.clock_ms = self.session.sent_ms + 100
+            self.session.onsets.record(start)
         self.feed({"type": "input_audio_buffer.speech_started", "item_id": item, "audio_start_ms": start},
-                  {"type": "input_audio_buffer.committed", "item_id": item})
+                  {"type": "input_audio_buffer.committed", "item_id": item}, image=bool(self.session.onsets))
 
     def render(self, time):
         """取 50 ms 声卡输出，不经过操作系统或耳机。"""
@@ -344,6 +366,139 @@ def audio_chunk(rid, value=8192, count=7680):
     """生成带响应标识和确定音量的 24 kHz 单声道合成块。"""
     data = base64.b64encode(np.full(count, value, "<i2").tobytes()).decode()
     return {"type": "response.audio.delta", "response_id": rid, "delta": data}
+
+
+def test_phone_onsets_require_sustained_sound_and_match_once():
+    """100 ms 取包与 30 ms 切句跨边界，回填起点并只给同一开口放行一次。"""
+    detector = SimpleNamespace(is_speech=lambda pcm, rate: True)
+    onsets = cloud.PhoneOnsets(detector)
+    samples = np.zeros(16000, np.float32)
+    samples[4800:9600] = .1
+    seen = []
+    for index, block in enumerate(samples.reshape(-1, 1600), start=1):
+        onset = onsets.measure(block, index * 100)
+        onsets.record(onset)
+        if onset is not None:
+            seen.append((index, onset))
+    assert seen == [(6, 300)]
+    assert not onsets.take(801) and onsets.take(800) and not onsets.take(300)
+    onsets.record(1800)
+    onsets.record(2650)
+    assert onsets.take(2300) and not onsets.take(1800)
+
+
+@pytest.mark.parametrize("video", [True, False])
+def test_non_phone_video_unchanged(video):
+    """纯语音不启动发图检测器。桌面摄像头按原协议立即送图。"""
+    client = cloud.BailianClient(settings=CONFIG, video_enabled=video)
+    devices = LiveDevices(**client.device_kwargs)
+    devices.history.append((.5, b"\xff\xd8desk\xff\xd9"))
+    s = cloud._Conversation(client, ScriptedSocket(), devices)
+    s.sent_ms, s.last_stamp = 800, .8
+    asyncio.run(s._speech_started({"item_id": "a", "audio_start_ms": 500}))
+    assert s.onsets is None and len(s.ws.sent) == int(video)
+
+
+def test_late_phone_confirmation_keeps_the_original_image():
+    """云端先开口，等到本机确认时已经转身。只允许最初选中的图片，不得复用同一起点。"""
+    replay = AudioReplay(phone=True)
+    s = replay.session
+    s.ws = ScriptedSocket()
+    s.sent_ms, s.last_stamp = 1200, 1.2
+    first = b"\xff\xd8first\xff\xd9"
+    replay.devices.history.append((.89, first))
+
+    async def deliver():
+        """模拟两个异步任务先后触发发图和相邻的第二次开口。"""
+        await s._speech_started({"item_id": "a", "audio_start_ms": 900})
+        assert s.pending_image and not s.ws.sent and s.phone.frame is None
+        replay.devices.history.clear()
+        replay.devices.history.append((1.1, b"\xff\xd8next\xff\xd9"))
+        s.sent_ms, s.last_stamp = 1500, 1.5
+        s.onsets.record(1190)
+        await asyncio.gather(s._try_image(), s._try_image())
+        assert s.phone.frame == first
+        s.speaking = False
+        await s._speech_started({"item_id": "b", "audio_start_ms": 1400})
+        assert s.phone.frame is None and s.pending_image
+        s.sent_ms = 2500
+        s.onsets.record(1410)
+        await s._try_image()
+
+    asyncio.run(deliver())
+    assert s.pending_image is None and len(s.ws.sent) == 1
+    assert base64.b64decode(s.ws.sent[0]["image"]) == first
+    stats = replay.client.stats()
+    assert stats["phone_images_no_onset"] == stats["phone_images_delayed"] == 1
+    assert stats["phone_image_wait_ms"] == 300
+
+
+@pytest.mark.parametrize("terminal", ["speech_stopped", "committed", "transcript"])
+def test_phone_unconfirmed_image_expires_before_commit(terminal):
+    """已提交、结束和已转写的语音都不允许迟到确认补发。旧轮事件不关闭本轮。"""
+    replay = AudioReplay(phone=True)
+    s = replay.session
+    s.sent_ms, s.last_stamp = 900, .9
+    replay.devices.history.append((.2, b"\xff\xd8unused\xff\xd9"))
+    replay.feed({"type": "input_audio_buffer.speech_started", "item_id": "a", "audio_start_ms": 250},
+                {"type": "input_audio_buffer.speech_stopped", "item_id": "older"})
+    assert s.pending_image and s.speaking
+    event = (transcript("a", "左边还有人") if terminal == "transcript" else
+             {"type": "input_audio_buffer." + terminal, "item_id": "a", "audio_end_ms": 750})
+    replay.feed(event)
+    s.onsets.record(300)
+    asyncio.run(s._try_image())
+    assert not s.ws.sent and s.pending_image is None
+    assert replay.client.stats()["phone_images_no_onset"] == 1
+    if terminal != "transcript":
+        assert not s.onsets.take(760)
+        s.onsets.record(800)
+        assert s.onsets.take(820)
+    assert cloud._Conversation(replay.client, ScriptedSocket(), replay.devices).onsets.take(250) is False
+
+
+@pytest.mark.parametrize("phrase,action", [
+    ("对面有人", "background"), ("你在吗", "chat"), ("停一下", "stop"),
+    ("这是什么", "retry"), ("型号是什么", "retry"), ("请描述整个画面", "retry"),
+])
+def test_cloud_absent_onset_never_plays_a_visual_guess(monkeypatch, phrase, action):
+    """开口未经确认时，闲谈静默、停词有效、语音问题正常、视觉问句仅播放本机重问提示。"""
+    from src.omni import phone_cloud
+    monkeypatch.setattr(phone_cloud, "cue_samples", lambda *, missing_frame:
+                        np.full(1200, .5, np.float32) if missing_frame else None)
+    replay = AudioReplay(phone=True)
+    s = replay.session
+    s.sent_ms, s.last_stamp = 800, .8
+    replay.devices.history.append((.1, b"\xff\xd8old\xff\xd9"))
+    replay.feed({"type": "input_audio_buffer.speech_started", "item_id": "a", "audio_start_ms": 150},
+                {"type": "input_audio_buffer.committed", "item_id": "a"},
+                {"type": "response.created", "response": {"id": "r"}},
+                audio_chunk("r", count=1200),
+                {"type": "response.audio_transcript.delta", "response_id": "r", "delta": "提前回答"})
+    assert not replay.render(1.3).any() and not replay.client.get_reply_text()
+
+    async def finish():
+        """字幕、音频和计费回执即使迟到也接受同一条判定。"""
+        s._transcription(transcript("a", phrase))
+        if s.phone.check:
+            await s.phone.check
+        s._output(audio_chunk("r", count=1200))
+        s._response_done({"id": "r", "status": "completed", "usage": {"input_tokens": 3, "output_tokens": 1}})
+
+    asyncio.run(finish())
+    stats = replay.client.stats()
+    assert stats["phone_images_no_onset"] == stats["usage_priced"] == 1
+    assert "images_sent" not in stats
+    if action == "retry":
+        assert stats["phone_visual_no_frame"] == 1 and replay.client.get_reply_text() == phone_cloud.NO_FRAME_CUE
+        np.testing.assert_array_equal(replay.render(2.), .5)
+        assert not replay.render(2.1).any()
+    elif action == "chat":
+        assert replay.client.get_reply_text() == "提前回答"
+        np.testing.assert_array_equal(replay.render(2.), .25)
+    else:
+        assert stats["playback_stops" if action == "stop" else "phone_background_ignored"] == 1
+        assert not replay.render(2.).any() and not replay.client.get_reply_text()
 
 
 @pytest.mark.parametrize("order", ["before", "after_text", "after_audio", "after_done"])
@@ -741,7 +896,7 @@ def test_cloud_phone_label_voice_waits_for_evidence(monkeypatch, labels, caption
     from src.omni import phone_cloud
     selected = []
     monkeypatch.setattr(phone_cloud, "read_labels", lambda frame: selected.append(frame) or labels)
-    monkeypatch.setattr(phone_cloud, "cue_samples", lambda: np.full(1200, .5, np.float32))
+    monkeypatch.setattr(phone_cloud, "cue_samples", lambda **kw: np.full(1200, .5, np.float32))
     replay = AudioReplay(phone=True)
     replay.turn("q")
     session = replay.session

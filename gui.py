@@ -834,8 +834,10 @@ class MainWindow(QMainWindow):
         box = QMessageBox(self)
         box.setWindowTitle("启动百炼实时语音")
         box.setText("将麦克风音频持续发送到百炼，可能产生费用。")
-        box.setInformativeText(("每次检测到说话时还会发送一张开口时的画面。" if video else "摄像头已关闭，只发送声音。")
-                               + "请戴好耳机。停止语音后结束传输。")
+        picture = "检测到说话时还会尝试发送一张开口画面。" if video else "摄像头已关闭，只发送声音。"
+        if self.source_combo.currentData():
+            picture = "手机画面仅在本机和百炼都检测到这次开口时尝试发送一张。旁人讲话也可能触发。"
+        box.setInformativeText(picture + "请戴好耳机。停止语音后结束传输。")
         start = box.addButton("同意并启动", QMessageBox.AcceptRole)
         cancel = box.addButton("取消", QMessageBox.RejectRole)
         box.setDefaultButton(cancel)

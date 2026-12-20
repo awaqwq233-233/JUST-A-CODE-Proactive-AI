@@ -6,7 +6,7 @@ J.A.C. 的目标是随身主动 AI 管家。你看向一件展品时可以直接
 
 | 开发阶段 | 目标及当前进度 |
 |---|---|
-| 一 · 胸前手机 | MIX 2S 后摄与麦克风、Mac 耳机输出已做[第二轮真人复测](docs/PLAN.md#phone-retest)。本地 MiniCPM 与百炼同等优先开发。两路都已加入[插话判定和型号标识核对](docs/PLAN.md#phone-interruption)，已做离线回放。持续重叠人声、胸前走动和主动讲解仍待真人验证。 |
+| 一 · 胸前手机 | MIX 2S 后摄与麦克风、Mac 耳机输出已做[第二轮真人复测](docs/PLAN.md#phone-retest)。本地 MiniCPM 与百炼同等优先开发。两路都已加入[插话判定和型号标识核对](docs/PLAN.md#phone-interruption)。[连续插话和发图前核对](docs/PLAN.md#phone-onsets)已做离线回放。同时讲话仍会漏问、漏停，胸前走动和主动讲解待验证。 |
 | 二 · DIY 眼镜 | 待第一阶段基本可用后，将镜架摄像头通过镜腿线缆接到 Mac，在景点、博物馆和街道反复实测准确性、速度与开口时机。 |
 | 三 · 长期 DLC | 以后按需扩展看到 Mac 屏幕后定位窗口、读取实际数据和执行任务等能力。前两阶段集中完成视觉与主动交互。 |
 
@@ -50,7 +50,7 @@ python3.11 new_computer_download/setup_new_computer.py --only gateway
 
 **macOS 26 及以上默认使用 SwiftUI 和 AppKit 原生工作台。** 安装器用本机 macOS 26 或更新 SDK 编译并签名，模型滑块和操作按钮使用 Apple Liquid Glass。已有安装沿用原启动命令，首次启动时自动构建。较早系统或本机编译失败时保留 Qt 界面。[原生界面、检查与兼容模式](docs/INSTALL.md#mac-workbench)
 
-使用 MIX 2S 有线输入时，再从仓库根目录执行一次[手机安装](docs/INSTALL.md#phone-usb)。2026-12-20 之前安装过手机组件的机器也需更新。这一步会用本机 Swift 编译 Vision 标识识别器，并用系统中文声音生成一条固定的重新对准提示。
+使用 MIX 2S 有线输入时，再从仓库根目录执行一次[手机安装](docs/INSTALL.md#phone-usb)。此前只生成过一条提示音的机器也需更新。安装器用本机 Swift 编译 Vision 标识识别器，用系统中文声音生成两条固定提示，分别用于标识不清和未发送画面。
 
 ```bash
 python3.11 new_computer_download/setup_new_computer.py --only phone
@@ -64,7 +64,7 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 工作台的**语音**滑块可选本地 MiniCPM 或云端百炼。**大脑 · Qwen4** 滑块可选本地 35B A3B、云端 35B A3B 或云端 Max。两项独立，常规启动默认本地。停止语音后可以点按或拖动切换。无需打开麦克风，直接在对话区输入文字或从「任务与资料」发布任务。
 
-在「百炼配置」填写同一业务空间的 API Host 与 API Key，三种云端模型共用已忽略的 `secrets/bailian.json`。云端任务经确认后会发送任务文字、粘贴资料和必要工具结果。J.A.C. 在转发前核对任务输入并排除 Harness 自动附加的本机工作目录。云端语音另行确认，启动后持续发送麦克风音频，启用视频时会尝试发送开口帧。百炼按实际用量计费。语音停止后可在日志核对[模型费估算与限制](docs/INSTALL.md#omni-budget)。[配置、传输范围及排查](docs/INSTALL.md#bailian)
+在「百炼配置」填写同一业务空间的 API Host 与 API Key，三种云端模型共用已忽略的 `secrets/bailian.json`。云端任务经确认后会发送任务文字、粘贴资料和必要工具结果。J.A.C. 在转发前核对任务输入并排除 Harness 自动附加的本机工作目录。云端语音另行确认，启动后持续发送麦克风音频。启用视频时每次开口最多发送一张画面。手机还会先在 Mac 上核对本次开口，旁人讲话也可能触发。百炼按实际用量计费。语音停止后可在日志核对[模型费估算与限制](docs/INSTALL.md#omni-budget)。[配置、传输范围及排查](docs/INSTALL.md#bailian)
 
 百炼实时语音默认用 Tina。可选的[银狼音色复刻](docs/INSTALL.md#bailian-voice)需要单独开通 `qwen-voice-enrollment`。安装只在本机校验随仓库提供的模板。停止语音后，在「百炼配置」单独确认创建才会上传模板。切回 Tina 会保留已创建音色。银狼音色已通过真实服务创建、会话回执和 Mac 耳机听辨。
 
@@ -160,7 +160,7 @@ cmake --build "$JAC_ENGINE_DIR/build" --target llama-omni-server llama-omni-cli 
 
 首次使用本地语音时，打开「设置 → 语音服务 → 后端路径设置」，选择第 3 步的 Demo、引擎和模型目录。点击顶部「启动后端」，等后端就绪。首页可切换输入来源和耳机。「设置 → 输入与输出」提供设备刷新、摄像头、Mac 麦克风与增益，「语音服务」提供转写和参考音频。点击「启动语音」后按 macOS 提示授权。历史任务和结果在左侧「任务中心」。Qt 兼容界面和可选桌面控制见[安装指南](docs/INSTALL.md#mac-workbench)。
 
-使用手机时，在首页选择「USB 手机后摄与麦克风」。本地模式在设置里保留「本地转写与视觉问答」。提问前先把目标放在中央，手机会从开口前的画面中挑一张，短暂失焦时可选同一视角下更清晰的帧。百炼提示词要求看清标识后再报具体型号或官方配色，实际回答仍须核对。手机语音不派发电脑任务。[USB 调试与手机问答验收](docs/INSTALL.md#phone-usb)
+使用手机时，在首页选择「USB 手机后摄与麦克风」。本地模式在设置里保留「本地转写与视觉问答」。提问前先把目标放在中央，手机会从开口前的画面中挑一张，短暂失焦时可选同一视角下更清晰的帧。明确追问型号或官方配色时，两路都用本次开口画面核对标识。百炼缺图时会提示重问。自由对话仍可能猜错细节。手机语音不派发电脑任务。[USB 调试与手机问答验收](docs/INSTALL.md#phone-usb)
 
 **已有安装升级。** 2026-12-12 的聚焦问答和短句合成需要新版组合补丁。已在 GUI 保存后端目录的旧机器先停止后端并退出 GUI，在项目根目录运行下方命令。按第 3 步用当前补丁新建的后端可跳过。
 

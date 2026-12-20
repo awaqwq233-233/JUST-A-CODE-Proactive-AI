@@ -15,6 +15,7 @@ from .dialogue import (focused_question, greeting_answer, noise_transcript,
                        normalize_transcript, playback_stop, visual_key, visual_question_key)
 from .phone_dialogue import PhoneGuard, directed_turn, label_fields, scene_question
 from .phone_labels import label_answer, read_labels
+from .voice_activity import VadSegmenter
 from .transcription_worker import WhisperProcess, DEFAULT_MODEL_DIR
 from src.tools.search_query import web_instruction
 from src.tools.local_intents import local_instruction, is_local_request, SCOPE_PROMPT
@@ -31,110 +32,6 @@ class Utterance:
     samples: np.ndarray
     overlap: bool
     response_sequence: int = 0
-
-
-class VadSegmenter:
-    """WebRTC 30ms 判定，300ms 预留、600ms 句末、12s 上限。"""
-
-    def __init__(self, detector=None, on_start=None, on_discard=None, *, mobile=False):
-        """创建 VAD；detector 仅供离线测试替换语音判定。"""
-        if detector is None:
-            import webrtcvad
-            detector = webrtcvad.Vad(2)
-        self.detector, self.mobile = detector, mobile
-        self.on_start, self.on_discard = on_start, on_discard
-        self.reset()
-
-    def reset(self):
-        """重连/溢出时丢弃未结束语音，绝不把跨会话音频拼成指令。"""
-        self.pending = np.zeros(0, dtype="float32")
-        self.pending_overlap = False
-        self.noise_floor = .004
-        self.mobile_levels = deque(maxlen=60)
-        self.mobile_lows = deque(maxlen=60)
-        self.pre = deque(maxlen=10)
-        self.frames, self.voiced, self.quiet = [], 0, 0
-        self.overlap, self.discarding = False, False
-        self.last_speech_at = 0.0
-        self.response_sequence = 0
-        self.response_started = False
-        self.speech_started_at = None
-        self.completed_sequences = []
-
-    def _mobile_floor(self, frame, level):
-        """从前 1.8 秒的电平估计持续背景，用最安静的 5ms 限制句中门槛。"""
-        floor = min(.015, max(.005, self.noise_floor * (1.35 if self.frames else 2.2)))
-        # 背景说话常被 WebRTC 判成语音，不能只在静音时更新。短窗口先沿用原门槛。
-        if len(self.mobile_levels) >= 8:
-            levels = sorted(self.mobile_levels)
-            # 第 60 百分位对单次碰撞不敏感。保留音节间的短暂低谷，避免把整句近讲学成底噪。
-            ambient = levels[len(levels) * 3 // 5]
-            threshold = min(.08, 3 * ambient, 15 * min(self.mobile_lows))
-            floor = max(floor, threshold * (.9 if self.frames else 1.))
-        self.mobile_levels.append(level)
-        subframes = frame.reshape(6, 80)
-        self.mobile_lows.append(float(np.sqrt(np.mean(subframes * subframes, axis=1).min())))
-        return floor
-
-    def feed(self, samples, overlap=False, ended_at=None):
-        """在 VAD 线程切片；返回完整句子，长句拒绝而不拆成多个任务。"""
-        ended_at = time.monotonic() if ended_at is None else ended_at
-        samples = np.asarray(samples, dtype="float32")
-        if samples.ndim != 1 or not np.isfinite(samples).all():
-            raise ValueError("VAD 音频格式错误")
-        self.pending = np.concatenate((self.pending, samples))
-        blocked = overlap or self.pending_overlap
-        results = []
-        self.completed_sequences = []
-        while len(self.pending) >= 480:
-            frame, self.pending = self.pending[:480], self.pending[480:]
-            frame_overlap, blocked = blocked, overlap
-            pcm16 = (np.clip(frame, -1, 1) * 32767).astype("<i2").tobytes()
-            level = float(np.sqrt(np.mean(frame * frame)))
-            floor = self._mobile_floor(frame, level) if self.mobile else .005
-            speech = level >= floor and self.detector.is_speech(pcm16, 16000)
-            if self.mobile and not self.frames and not speech:
-                self.noise_floor += .04 * (min(.012, level) - self.noise_floor)
-            if speech:
-                self.last_speech_at = ended_at - len(self.pending) / 16000
-            if self.discarding:
-                self.quiet = 0 if speech else self.quiet + 1
-                if self.quiet >= 20:
-                    self.discarding, self.quiet, self.voiced, self.overlap = False, 0, 0, False
-                continue
-            if not self.frames:
-                if not speech:
-                    self.pre.append((frame.copy(), frame_overlap))
-                    continue
-                self.speech_started_at = ended_at - (len(self.pending) + 480) / 16000
-                self.frames = [f for f, _ in self.pre]
-                self.overlap = False
-                self.pre.clear()
-                self.response_sequence, self.response_started = 0, False
-            self.frames.append(frame.copy())
-            self.overlap |= frame_overlap and speech
-            self.voiced += bool(speech)
-            if self.voiced >= 10 and not self.response_started:
-                self.response_sequence = self.on_start() if self.on_start else 0
-                self.response_started = True
-            self.quiet = 0 if speech else self.quiet + 1
-            if len(self.frames) >= 400:
-                self.frames = []
-                self.pre.clear()
-                self.discarding, self.quiet = True, 0
-                if self.on_discard:
-                    self.on_discard(self.response_sequence, "long_speech")
-                continue
-            if self.quiet >= 20:
-                if self.voiced >= 10:
-                    results.append((np.concatenate(self.frames), self.overlap,
-                                    ended_at - len(self.pending) / 16000))
-                    self.completed_sequences.append(self.response_sequence)
-                elif self.on_discard:
-                    self.on_discard(self.response_sequence, "short_noise")
-                self.frames, self.voiced, self.quiet, self.overlap = [], 0, 0, False
-        self.pending_overlap = blocked if len(self.pending) else False
-        return results
 
 
 def route_web_instruction(text):
@@ -274,7 +171,8 @@ class TaskPipeline:
         self.visual_intent = self.greeting = None
         self.visual_subject = ""
         self._phone_visual_stage = None
-        self._phone_candidate = self._candidate_jpeg = None
+        # 在途解码一条、完整句队列两条、VAD 正在切一条。按各自编号保留开口帧。
+        self._phone_candidates = {}
         self._candidate_serial = 0
         self._label_reply = None
         self._last_recognition_notice = float("-inf")
@@ -312,6 +210,8 @@ class TaskPipeline:
         start = self._phone_started if self.perception_only else self._response_started
         self.segmenter = VadSegmenter(on_start=start, on_discard=self._response_discarded,
                                       mobile=self.perception_only)
+        if isinstance(self.decoder, WhisperProcess):
+            self.decoder.mobile = self.perception_only
         try:
             self.decoder.start()
         except (FileNotFoundError, ValueError) as error:
@@ -343,7 +243,7 @@ class TaskPipeline:
         """分配新代次；重新连接不能继承待执行指令或半句话。"""
         with self.lock:
             self._finish_phone_visual("closed")
-            self._phone_candidate = self._candidate_jpeg = None
+            self._phone_candidates.clear()
             self._label_reply = None
             self.memory_invalidated = False
             self.visual_intent = self.greeting = None
@@ -365,7 +265,7 @@ class TaskPipeline:
         """立即让在途转写/工具/文件失效，停止时不等待主协议尾窗。"""
         with self.lock:
             self._finish_phone_visual("closed")
-            self._phone_candidate = self._candidate_jpeg = None
+            self._phone_candidates.clear()
             self._label_reply = None
             cancelled = self.active and self.busy
             self.generation += 1
@@ -418,19 +318,20 @@ class TaskPipeline:
                 return self._response_started()
             guard.paused = True
             self._candidate_serial -= 1
-            self._phone_candidate = self._candidate_serial
-            self._candidate_jpeg = self.frame_at(self.segmenter.speech_started_at) if self.frame_at else None
+            self._phone_candidates[self._candidate_serial] = (
+                self.frame_at(self.segmenter.speech_started_at) if self.frame_at else None)
             self.counters["phone_interrupt_candidates"] += 1
-            return self._phone_candidate
+            if len(self._phone_candidates) > 1:
+                self.counters["phone_interrupt_queued"] += 1
+            return self._candidate_serial
 
-    def _resolve_candidate(self, accept):
-        """持锁保留旧回答或正式交接，已撤销的播放标志永不清除。"""
-        jpeg = self._candidate_jpeg
-        self._phone_candidate = self._candidate_jpeg = None
+    def _resolve_candidate(self, sequence, accept):
+        """按句结算。还有其他插话待判时，后到的候选继续暂停当前回答。"""
+        jpeg = self._phone_candidates.pop(sequence)
         if accept:
             self.counters["phone_interrupt_confirmed"] += 1
             return self._response_started(candidate_frame=jpeg)
-        self.response_guard.paused = False
+        self.response_guard.paused = bool(self._phone_candidates)
         self.counters["phone_interrupt_ignored"] += 1
         return None
 
@@ -438,7 +339,6 @@ class TaskPipeline:
         """累计 300ms 有声后撤销旧普通播放；短噪声不取消正在排队的回复。"""
         with self.lock:
             self._finish_phone_visual("superseded")
-            self._phone_candidate = self._candidate_jpeg = None
             self._label_reply = None
             self.response_sequence += 1
             self.response_guard.set()
@@ -447,8 +347,11 @@ class TaskPipeline:
             self.greeting = None
             if candidate_frame is not ...:
                 self.turn_jpeg = candidate_frame
-            elif self.frame_at is not None:
-                self.turn_jpeg = self.frame_at(self.segmenter.speech_started_at)
+                self.response_guard.paused = bool(self._phone_candidates)
+            else:
+                self._phone_candidates.clear()
+                if self.frame_at is not None:
+                    self.turn_jpeg = self.frame_at(self.segmenter.speech_started_at)
             return self.response_sequence
 
     def _response_discarded(self, sequence, code):
@@ -457,8 +360,8 @@ class TaskPipeline:
             if code == "short_noise":
                 self.counters["short_noise_ignored"] += 1
                 return
-            if sequence == self._phone_candidate:
-                self._resolve_candidate(False)
+            if sequence in self._phone_candidates:
+                self._resolve_candidate(sequence, False)
                 return
             if sequence == self.response_sequence:
                 self.response_policy = "block"
@@ -483,7 +386,8 @@ class TaskPipeline:
         with self.lock:
             if not self.current(utterance.generation):
                 return False
-            if utterance.response_sequence not in (self.response_sequence, self._phone_candidate):
+            if (utterance.response_sequence != self.response_sequence
+                    and utterance.response_sequence not in self._phone_candidates):
                 if count:
                     self.counters["superseded_transcriptions"] += 1
                 return False
@@ -669,13 +573,13 @@ class TaskPipeline:
                 with self.lock:
                     if not self._current_utterance(utterance):
                         continue
-                    candidate = self._phone_candidate is not None and utterance.response_sequence == self._phone_candidate
+                    candidate = utterance.response_sequence in self._phone_candidates
                     stop = playback_stop(text, interrupting=candidate and utterance.overlap)
                     if candidate:
                         if time.monotonic() - utterance.ended_at > 15 or not (stop or directed_turn(text)):
-                            self._resolve_candidate(False)
+                            self._resolve_candidate(utterance.response_sequence, False)
                             continue
-                        utterance.response_sequence = self._resolve_candidate(True)
+                        utterance.response_sequence = self._resolve_candidate(utterance.response_sequence, True)
                     if time.monotonic() - utterance.ended_at > 15:
                         self.counters["stale_rejected"] += 1
                         self._response_decided(utterance, "block")

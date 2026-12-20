@@ -72,6 +72,23 @@ def test_vocabulary_only_guides_acoustic_decode_and_does_not_rewrite_words():
     assert transcription_quality(result) == (None, "low_confidence")
 
 
+@pytest.mark.parametrize("mobile", [False, True])
+def test_mobile_whisper_profile_is_scoped(mobile):
+    """只为手机使用视觉词表和较窄的搜索，不能降低置信度或夹带整句提示。"""
+    def transcribe(samples, **options):
+        """捕获传入 Whisper 的参数并返回低置信度停词。"""
+        words = options["hotwords"].split()
+        assert ("型号" in words and "配色" in words) == mobile
+        assert ("Python" in words) != mobile
+        assert options["beam_size"] == (2 if mobile else 5)
+        assert "停一下" not in words and "这是什么" not in words
+        assert options["condition_on_previous_text"] is False
+        return [SimpleNamespace(text="停一下", avg_logprob=-.9, no_speech_prob=.01, compression_ratio=1)], None
+
+    result = decode_segments(SimpleNamespace(transcribe=transcribe), np.zeros(16000), mobile=mobile)
+    assert transcription_quality(result) == (None, "low_confidence")
+
+
 @pytest.mark.parametrize("text", ["再详细一点", "再詳細一點", "具体一点", "继续说"])
 def test_neutral_followup_is_eligible_for_acoustic_recheck_only(text):
     """展开追问只允许重新识别音频，不产生大脑任务或补写缺失指令。"""

@@ -239,8 +239,10 @@ final class Workbench: ObservableObject {
     func toggleVoice() {
         if phase != "idle" { send("stop"); return }
         guard unlocked else { return }
+        let picture = phone ? "手机画面仅在本机和百炼都检测到这次开口时尝试发送一张。旁人讲话也可能触发。" :
+            (video ? "检测到说话时还会尝试发送一张开口画面。" : "摄像头已关闭。")
         if cloudVoice && !confirm("启动百炼实时语音？",
-            "麦克风音频将持续发送到百炼，可能产生费用。" + (video ? "检测到说话时还会发送一张开口画面。" : "摄像头已关闭。") + "请戴好耳机。", "同意并启动") { return }
+            "麦克风音频将持续发送到百炼，可能产生费用。" + picture + "请戴好耳机。停止语音后结束传输。", "同意并启动") { return }
         var values = config
         for name in ["gateway_input_device", "gateway_output_device"] where values[name] as? Int == -1 { values[name] = NSNull() }
         send("start", ["config":values, "consent":cloudVoice])

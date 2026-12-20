@@ -530,7 +530,7 @@ def step_m0(args):
         log(f"[dry-run] Python 3.11 创建独立环境: {m0_root}")
         log(f"[dry-run] 安装依赖: {requirements}; index={index}")
         log("[dry-run] 自检百炼实时语音、复刻音色模板和 Qwen4 三档模型，不读取密钥或发起连接。")
-        log("[dry-run] 使用合成画面自检手机开口选帧与 JPEG 编码，不打开设备。")
+        log("[dry-run] 使用合成画面和静音自检手机开口选帧、JPEG 编码、本机有声判断与手机词表，不打开设备。")
         log("[dry-run] 用模拟回执核对百炼分项估算，导入本地说话人对照工具，不读取音频。")
         log("[dry-run] macOS 26+ 使用系统 swiftc 构建并自检 SwiftUI Liquid Glass 工作台。")
         log("[dry-run] 保留现有 .venv，不启动服务。")
@@ -605,7 +605,9 @@ def step_m0(args):
          "from src.omni.task_pipeline import conversation_retry_key; "
          "from src.omni.dialogue import focused_question, greeting_answer; "
          "assert focused_question('这是什么牌子的杯子') == ('brand','杯子') and greeting_answer('你在吗'); "
-         "from src.omni.transcription_worker import TRANSCRIPTION_VOCABULARY, decode_segments; "
+         "from src.omni.transcription_worker import TRANSCRIPTION_VOCABULARY, PHONE_VOCABULARY, decode_segments; "
+         "from src.omni.voice_activity import PhoneOnsets; "
+         "assert '型号' in PHONE_VOCABULARY and PhoneOnsets().measure(np.zeros(1600), 100) is None; "
          "assert conversation_retry_key('再详细一点') and 'Python' in TRANSCRIPTION_VOCABULARY; "
          "from src.omni.realtime_protocol import require_task_speech, load_reference; "
          "import new_computer_download.update_native_backend; "

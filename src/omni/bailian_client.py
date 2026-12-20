@@ -18,6 +18,7 @@ from .bailian_usage import price_bounds, usage_counts
 from .bailian_voice import selected_voice
 from .dialogue import playback_stop
 from .phone_cloud import CloudPhoneReply
+from .voice_activity import PhoneOnsets
 from .voice_client import VoiceClient
 
 # 长回复已收到 1.28 秒可播内容时可以提前起播，实际等待仍以首包后 150 ms 为限。
@@ -54,12 +55,53 @@ class _Conversation:
         self._reported_ids = deque(maxlen=256)
         self.response_samples = 0
         self.phone = self.transcript_deadline = None
+        self.onsets = PhoneOnsets() if client.phone_usb else None
+        self.pending_image = None
+
+    def _read_audio(self, end_ms):
+        """在已有的取包线程中检查手机声音，事件循环只接收判定结果。"""
+        samples, stamp = self.devices.audio.get(True, .2)
+        onset = self.onsets.measure(samples, end_ms) if self.onsets else None
+        return samples, stamp, onset
+
+    def _drop_image(self):
+        """未通过本机核对的画面不能在本轮提交后补发，也不能转给下一问。"""
+        if self.pending_image is not None:
+            self.pending_image = None
+            self.phone.onset_missed = True
+            self.client.count(images_skipped=1, phone_images_no_onset=1)
+
+    async def _try_image(self):
+        """只发送开口时选定的一帧，等待确认期间不暂停上行、收包或停播。"""
+        if self.pending_image is None:
+            return
+        start, jpeg, queued_ms = self.pending_image
+        if self.onsets:
+            if self.client._stop.is_set() or self.sent_ms - start > 1000:
+                self._drop_image()
+                return
+            if not self.onsets.take(start):
+                return
+        # 发包可能让出事件循环。先取走候选，避免接收器和取音循环重复发图。
+        self.pending_image = None
+        image = protocol.encode_image(jpeg)
+        if image is None:
+            self.client.count(images_skipped=1)
+            return
+        waited_ms = self.sent_ms - queued_ms
+        if self.phone:
+            self.phone.frame = jpeg
+        await protocol.send(self.ws, "input_image_buffer.append", image=image)
+        self.client.count(images_sent=1)
+        if waited_ms:
+            self.client.count(phone_images_delayed=1, phone_image_wait_ms=waited_ms)
 
     async def _speech_started(self, event):
         """开口即停声。手机暂留已完成的视觉回答，以已发采样数映射设备时钟。"""
         item = event.get("item_id")
         if self.speaking or (item and item == self.item_id):
             return
+        self._drop_image()
         self.item_id = item
         self.speaking = self.awaiting_reply = True
         if self.transcript_deadline:
@@ -84,14 +126,11 @@ class _Conversation:
         if not self.client.device_kwargs["video_enabled"] or not self.sent_ms:
             return
         jpeg = self.devices.frame_at(stamp) if stamp is not None else None
-        image = protocol.encode_image(jpeg)
-        if image is None:
+        if jpeg is None:
             self.client.count(images_skipped=1)
             return
-        await protocol.send(self.ws, "input_image_buffer.append", image=image)
-        if self.phone:
-            self.phone.frame = jpeg
-        self.client.count(images_sent=1)
+        self.pending_image = start, jpeg, self.sent_ms
+        await self._try_image()
 
     def _flush_text(self):
         """仅暂存抢在用户转写前到达的字幕，避免先显示停播确认，不阻塞音频。"""
@@ -118,6 +157,7 @@ class _Conversation:
             return
         if self.phone and not self.phone.waiting:
             return
+        self._drop_image()
         text = event.get("transcript")
         failed = event["type"].endswith(".failed")
         text = text.strip() if not failed and isinstance(text, str) else ""
@@ -145,6 +185,13 @@ class _Conversation:
             if self.silent_turn:
                 self.callbacks.on_listen()
                 self.callbacks.on_task_event("playback_stopped", {})
+        if self.phone and self.phone.visual_without_frame:
+            self.silent_turn = True
+            self.awaiting_reply = False
+            self.pending_text = None
+            self.phone.missing_frame()
+            self.callbacks.on_listen()
+            return
         self._flush_text()
         if self.phone and not self.phone.fields:
             self.phone.release_audio()
@@ -188,7 +235,7 @@ class _Conversation:
 
     def _output(self, event):
         """只接收当前响应 ID 的流式字幕与音频，取消后的迟到片段不出声。"""
-        if (not self.response_id or event.get("response_id") != self.response_id
+        if (self.silent_turn or not self.response_id or event.get("response_id") != self.response_id
                 or self.guard.is_set() or self.client._stop.is_set()):
             return
         kind = event["type"]
@@ -229,6 +276,11 @@ class _Conversation:
                 await self._speech_started(event)
             elif kind in ("input_audio_buffer.speech_stopped", "input_audio_buffer.committed"):
                 if event.get("item_id", self.item_id) == self.item_id:
+                    if self.onsets and self.speaking:
+                        end = event.get("audio_end_ms")
+                        valid = type(end) is int and 0 <= end <= self.sent_ms
+                        self.onsets.close_turn(end if valid else self.sent_ms)
+                    self._drop_image()
                     self.speaking = False
                     if self.phone and self.phone.waiting and self.phone.saved and not self.transcript_deadline:
                         self.transcript_deadline = asyncio.get_running_loop().call_later(
@@ -267,7 +319,7 @@ class _Conversation:
                         raise ConnectionError("USB 连接中断")
                     raise BailianError("采集异常，请检查设备和音频队列")
                 try:
-                    samples, stamp = await asyncio.to_thread(self.devices.audio.get, True, .2)
+                    samples, stamp, onset = await asyncio.to_thread(self._read_audio, self.sent_ms + 100)
                 except queue.Empty:
                     if time.monotonic() - last_input > 3:
                         raise ConnectionError("未收到音频")
@@ -277,8 +329,11 @@ class _Conversation:
                 last_input = time.monotonic()
                 self.sent_ms += 100
                 self.last_stamp = stamp
+                if self.onsets:
+                    self.onsets.record(onset)
                 await protocol.send(self.ws, "input_audio_buffer.append", audio=protocol.encode_audio(samples))
                 self.client.count(audio_blocks_sent=1)
+                await self._try_image()
             await asyncio.to_thread(self.devices.finish_input)
             deadline = time.monotonic() + 8
             while time.monotonic() < deadline:
@@ -290,6 +345,7 @@ class _Conversation:
                     break
                 await asyncio.sleep(.05)
         finally:
+            self._drop_image()
             if self.transcript_deadline:
                 self.transcript_deadline.cancel()
             if self.phone:

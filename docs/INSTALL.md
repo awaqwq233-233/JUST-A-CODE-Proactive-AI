@@ -718,7 +718,7 @@ GUI现有启动命令保持不变，“长期记忆”窗口提供查看来源�
 
 ## MIX 2S 有线输入与 Mac 耳机输出
 
-在 Apple Silicon Mac 完成 Gateway 安装后，执行可选的桥接安装阶段。版本、官方 macOS arm64 归档及组件 SHA256 见[手机桥接清单](../phone.lock.json)。安装器验证 scrcpy 客户端、手机端服务和配套 ADB，并检查程序版本。自 2026-12-20 起，同一步还会核对 `PhoneLabels.swift` 的源码哈希，用 Xcode Command Line Tools 中的 swiftc 和系统 Vision 编译标识识别器，用系统 Tingting 中文声音预生成一句“请对准型号或配色标识。”。程序与提示音位于 Git 忽略的 `.cache/phone/`。安装不打开摄像头、麦克风或播放设备。已有手机桥接的机器也需运行下列命令更新，执行成功后重启工作台。
+在 Apple Silicon Mac 完成 Gateway 安装后，执行可选的桥接安装阶段。版本、官方 macOS arm64 归档及组件 SHA256 见[手机桥接清单](../phone.lock.json)。安装器验证 scrcpy 客户端、手机端服务和配套 ADB，并检查程序版本。自 2026-12-20 起，同一步还会核对 `PhoneLabels.swift` 的源码哈希，用 Xcode Command Line Tools 中的 swiftc 和系统 Vision 编译标识识别器，用系统 Tingting 中文声音预生成“请对准型号或配色标识。”和“没收到画面，请再问一次。”两条固定提示。程序与提示音位于 Git 忽略的 `.cache/phone/`。安装不打开摄像头、麦克风或播放设备。已有手机桥接的机器也需运行下列命令更新，执行成功后重启工作台。
 
 ```bash
 python3.11 new_computer_download/setup_new_computer.py --only phone
@@ -740,14 +740,14 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 转写开启时，视觉问句按语音起点取帧，随身入口只处理对话与感知。关闭转写后，模型直接接收每秒配对的音画。连接中断会结束本次采集，按配置的重试次数重新建会话。若重试用尽，重新插线、解锁并确认授权，再启动语音。
 
-更新源码后重启工作台即可使用新的手机选帧和本地分句，无需重新下载模型或桥接程序。新机的 Gateway 安装自检会用合成图检查 JPEG 编码和取帧。两条路径都在手机解码线程比较开口前的相邻帧，预览仍显示当前画面。终端报告的 `stats.onset_frames` 统计命中 15 fps 短时缓存的次数，`onset_sharper_frames` 统计其中改选较清晰画面的次数，`onset_max_age_ms` 是这些缓存命中里画面与开口的最大时间差。百炼实际发图数另看 `stats.images_sent`。
+更新手机组件后重启工作台，无需重新下载模型。新机的 Gateway 安装自检会用合成图和静音检查 JPEG 编码、取帧、有声判断和手机词表。两条路径都在手机解码线程比较开口前的相邻帧，预览仍显示当前画面。终端报告的 `stats.onset_frames` 统计命中 15 fps 短时缓存的次数，`onset_sharper_frames` 统计其中改选较清晰画面的次数，`onset_max_age_ms` 是这些缓存命中里画面与开口的最大时间差。百炼实际发图数另看 `stats.images_sent`。
 
-**检查两路的插话与标识核对**。两路都先停声。遇到疑似闲谈时，本地保留确认过的视觉回答，百炼可续播已完整生成的剩余部分。真问题、换物和停词仍可中断。若旁人问了一个完整问题或两个人同时讲话，仍可能误判。这个功能不识别声纹。百炼的连续音频与开口发图规则不变，已发出的内容可能计费。
+**检查两路的插话与标识核对**。两路都先停声。遇到疑似闲谈时，本地保留确认过的视觉回答，百炼可续播已完整生成的剩余部分。真问题、换物和停词仍可中断。若旁人问了一个完整问题或两个人同时讲话，仍可能误判。这个功能不识别声纹。百炼仍持续接收音频。手机发图前由 Mac 和百炼分别检测开口。两者的语音起点相差不超过半秒，且还在同一句内，才会尝试发送最初选定的画面。超过开口后一秒或语音已提交就放弃这张图。没有发图仍可能产生音频和回复费用。
 
 - 对准中央标签问“具体型号是什么”或“型号和官方配色呢”。识别器只处理本轮开口图，要求显式字段和值在同一行，整图和中央区域读数相同。遮挡、换物、同图多个型号和只见外观时再追问。不能凭标签验证真伪或确认标签一定属于眼前的物体。普通颜色问题仍可描述外观。
 - 本地打开转写时，标识短答走 MiniCPM 原生合成。百炼在精确追问时等语音字幕和当前标识核对后再播，可能多等一会儿。原回答与标识冲突、缺少语音字幕或夹带猜测时，听到的是本机固定中文提示。百炼不再生成第二遍，其他合格回复仍使用原选音色。
-- 若缺少识别器或识别超时，按没有可用标识处理。若报告出现 `phone_label_cue_missing`，提示只能显示文字。检查“系统设置 → 辅助功能 → 朗读内容或阅读与朗读 → 系统声音”里的普通话 Tingting，并重新运行本节手机安装。确认看到“手机标识识别器与本机提示音已准备”。不用重编译 MiniCPM。
-- 本地报告用 `task_phone_interrupt_ignored` 和 `task_phone_interrupt_confirmed` 对照保留与换题，用 `task_phone_label_read` 和 `task_phone_label_uncertain` 对照标识。百炼看 `phone_interrupt_resumed`、`phone_background_ignored`、`phone_background_images_sent` 和 `phone_label_blocked`。这些计数反映程序判定，仍需对照耳机听感和说话人意图。
+- 若缺少识别器或识别超时，按没有可用标识处理。百炼明确的视觉问题缺图时，客户端会拦下原回答，提示重问。若报告出现 `phone_label_cue_missing` 或 `phone_no_frame_cue_missing`，相应提示只能显示文字。检查“系统设置 → 辅助功能 → 朗读内容或阅读与朗读 → 系统声音”里的普通话 Tingting，并重新运行本节手机安装。确认看到“手机标识识别器与本机提示音已准备”。不用重编译 MiniCPM。
+- 本地报告用 `task_phone_interrupt_queued` 检查是否有连续两句等待判定，用 `task_phone_interrupt_ignored` 和 `task_phone_interrupt_confirmed` 对照保留与换题，用 `task_phone_label_read` 和 `task_phone_label_uncertain` 对照标识。百炼看 `phone_interrupt_resumed`、`phone_background_ignored`、`phone_background_images_sent` 和 `phone_label_blocked`。另用 `phone_images_no_onset` 统计等待本机确认后未发的候选图，用 `phone_visual_no_frame` 统计明确问了视觉问题但缺图的次数。`phone_images_delayed` 记录延后发送的图片数，`phone_image_wait_ms` 是这些图片从收到开口事件到发图累计多等的音频毫秒数。该数不含网络传输和回答时间。以上计数反映程序判定，仍需对照耳机听感和说话人意图。
 
 **分析本地漏答**。终端统计中的 `task_phone_visual_questions` 记录已确认的物品、品牌、全景和标识问句数。`task_phone_visual_answered` 只表示取得可用字幕，是否合成完成另看 `task_speech_visual_completed`。没有得到字幕时，`task_phone_visual_superseded_*` 记录被新话轮覆盖的数量，`task_phone_visual_closed_*` 记录会话结束时的数量。后缀表示最后观察到的阶段，可能与实际根因不同。阶段含义见[技术契约](ARCHITECTURE.md)。
 
@@ -781,7 +781,7 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 1. 在百炼控制台选择已开通 [qwen3.8-omni-flash-realtime](https://help.aliyun.com/zh/model-studio/qwen3-8-omni-flash-realtime) 的北京或新加坡业务空间，复制该空间的 **API Host** 和对应 **API Key**。请填写专属域名，例如 `llm-xxx.cn-beijing.maas.aliyuncs.com`，其中 `llm-xxx` 换成自己的业务空间 ID。新加坡域名以 `.ap-southeast-1.maas.aliyuncs.com` 结尾。不要带 `https://`、端口或路径。[官方接入地址和鉴权](https://help.aliyun.com/zh/model-studio/omni-realtime-websocket-access) · [业务空间 ID](https://help.aliyun.com/zh/model-studio/obtain-the-app-id-and-workspace-id)
 2. 打开工作台，将「语音」滑至「云端 百炼」，点击「百炼配置」，填写以上两项并保存。保存只检查格式，不联网。密钥输入框再次打开时留空可保留原值。也可直接编辑项目根目录下的 `secrets/bailian.json`，两个 JSON 字符串字段分别为 `api_host` 和 `api_key`。该文件是本机明文凭据，Git 已忽略整个 `secrets/` 目录，切勿分享或提交。GUI 在 macOS 新建文件的权限为 `0600`。移除配置可在停止语音后将两个字段值清空。
-3. 选择 Mac 或 USB 手机输入，选定耳机作为输出。只发声音时用 Mac 输入并关闭「设置 → 输入与输出 → 启用摄像头」（Qt 在「设备」页）。手机模式同时使用后摄和手机麦克风。点击「启动语音」并同意云传输后开始连接。**麦克风音频会持续上传，包括静音和环境声。** 视频开启时，每个检测到的语音起点还会尝试上传一帧 JPEG。百炼可能按用量计费。客户端不保存原始音视频，不把本地记忆、参考音、任务或资料作为上下文发送。
+3. 选择 Mac 或 USB 手机输入，选定耳机作为输出。只发声音时用 Mac 输入并关闭「设置 → 输入与输出 → 启用摄像头」（Qt 在「设备」页）。手机模式同时使用后摄和手机麦克风。点击「启动语音」并同意云传输后开始连接。**麦克风音频会持续上传，包括静音和环境声。** 视频开启时，每次开口最多上传一帧 JPEG。手机仅在本机和百炼均检测到这次开口时尝试上传，旁人说话也可能触发。百炼可能按用量计费。客户端不保存原始音视频，不把本地记忆、参考音、任务或资料作为上下文发送。
 4. 「停止语音」后可切回本地，重新启动百炼须再次确认。默认启动仍选本地。百炼默认使用 Tina 音色和云端转写，语音只用于对话与画面问答。断线时暂停采集、有限次重连，不向另一模型转发，不恢复上一连接的聊天记录。
 
 **核对物品细节**。先将目标放在中央问“这是什么”，观察是否只答该物品的类别。再用不含个人信息的标签，分别在遮住和露出型号时追问。遮住时应说明无法确定，露出时逐字核对。询问颜色时区分外观看到的色调与官方配色名。换物后再问一次，检查是否沿用旧结论。手机每个开口仍最多尝试上传一张完整画面，保留小字细节可能增大单张图片。
