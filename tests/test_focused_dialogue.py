@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from src.omni.dialogue import focused_question, greeting_answer, short_caption, voice_event
+from src.omni.dialogue import focused_question, greeting_answer, short_caption, visual_question_key, voice_event
 from src.omni.gateway_client import GatewayCallbacks, GatewayClient
 from src.omni.media import LiveDevices
 from src.omni.realtime_protocol import load_audio, load_reference
@@ -25,6 +25,9 @@ def segment(text, score=-.2):
 
 @pytest.mark.parametrize("question, expected", [
     ("这是什么？", ("object", "")), ("这个是什么东西", ("object", "")),
+    ("這是一個什麼東西？", ("object", "")), ("这是个啥？", ("object", "")),
+    ("这是一个什么东西，打开文件", None), ("这是个什么任务", None),
+    ("究竟是什么", None), ("叫的是什么", None),
     ("这是什么呀", ("object", "")), ("这个是什么牌子的啊", ("brand", "")),
     ("這是什麼鼠標？", ("object", "鼠标")), ("这是什么牌子的鞋", ("brand", "鞋")),
     ("你看到了什么牌子的咖啡豆？", ("brand", "咖啡豆")),
@@ -37,6 +40,15 @@ def test_complete_visual_intent(question, expected):
     assert focused_question(question) == expected
     if expected:
         assert route_task(question) is None
+
+
+@pytest.mark.parametrize("text", [
+    "你看到的是什么，顺便查一下电量", "你看到的是什么文件", "究竟是什么", "叫的是什么",
+    "请描述一下你看见的是什么然后打开它", "这是一个什么东西，帮我删除",
+])
+def test_short_visual_phrases_cannot_rewrite_unrelated_speech(text):
+    """不能从错听的句子推断物品，也不能截取复合指令中的疑问部分。"""
+    assert visual_question_key(text) is None
 
 
 @pytest.mark.parametrize("raw,kind,subject,expected", [
@@ -57,7 +69,7 @@ def test_question_limits_entire_spoken_answer(raw, kind, subject, expected):
 def test_confident_noise_never_becomes_a_turn(text):
     """高置信度片尾幻听也无法写入原话或派发任务。"""
     assert transcription_quality(segment(text)) == (None, "noise_transcription")
-    for real in ("帮我订阅新闻", "关注", "停停停停", "谢谢"):
+    for real in ("帮我订阅新闻", "关注", "停停停停", "停一下，" * 4, "谢谢"):
         assert transcription_quality(segment(real)) == (real, None)
 
 

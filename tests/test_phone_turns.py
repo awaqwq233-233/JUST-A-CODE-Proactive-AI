@@ -33,7 +33,9 @@ def test_label_grammar_only_whole_questions(text, fields):
 
 
 @pytest.mark.parametrize("text", ["这是什么", "请描述整个画面", "这个是什么牌子的", "停一下",
-                                  "具体型号和官方配色呢", "再说一遍", "它怎么用", "慢一点", "你在吗"])
+                                  "具体型号和官方配色呢", "再说一遍", "它怎么用", "慢一点", "你在吗",
+                                  "不要说了", "能不能停一下", "请你停一下", "你能不能别说了",
+                                  "你说的是停一下吗", "请问你是不是说了停一下"])
 def test_interrupt_questions_and_controls(text):
     """明确插话、停播与改变语速优先。"""
     assert directed_turn(text)
@@ -284,6 +286,53 @@ def test_phone_local_stop_homophone_requires_playing(mobile, overlap):
     mobile.finish("听一下。", overlap=overlap)
     assert guard.is_set() == overlap
     assert mobile.words == (["这是什么", "听一下。"] if overlap else ["这是什么"])
+
+
+@pytest.mark.parametrize("text", [
+    "停一下这个词怎么写？", "停止播报这四个字怎么读", "“別說了”這三個字怎麼寫？",
+    "听一下这段音乐", "请你不要停一下", "他问你是不是说了停一下", "请你别停，继续说",
+    "他问你是不是说了停了一下", "她问我是不是喊过请问一下", "請你別停，繼續講",
+    "停一下不是让你停", "别停一下又走啊", "车停一下就走", "停一下" * 5,
+])
+def test_phone_stop_mention_resumes_original_answer(mobile, text):
+    """整句没喊停时，仍须检查是否被宽泛问题匹配误撤销原答。"""
+    mobile.start(b"original")
+    mobile.finish("这是什么")
+    guard = mobile.pipe.response_guard
+    mobile.start(b"other")
+    assert guard.paused
+    mobile.finish(text, overlap=True)
+    assert not guard.is_set() and not guard.paused and mobile.pipe.response_guard is guard
+    assert mobile.words == ["这是什么"] and mobile.pipe.turn_jpeg == b"original"
+    assert mobile.pipe.stats()["phone_interrupt_ignored"] == 1
+
+
+@pytest.mark.parametrize("text", ["停一下，" * 4, "別說了", "停止播報", "聽一下"])
+def test_phone_full_stop_keeps_original_transcript(mobile, text):
+    """保留四次重复的完整停词与繁体原文，停声只通知一次。"""
+    mobile.start(b"original")
+    mobile.finish("这是什么")
+    guard = mobile.pipe.response_guard
+    stops = []
+    mobile.pipe.on_playback_stop = lambda: stops.append(True)
+    mobile.start(b"other")
+    mobile.finish(text, overlap=True)
+    assert guard.is_set() and stops == [True] and mobile.words == ["这是什么", text]
+
+
+@pytest.mark.parametrize("text,kind", [
+    ("这是个什么东西？", "object"), ("这是一个什么东西", "object"),
+    ("你看到的是什么？", "scene"), ("你現在看見的是什麼？", "scene"),
+])
+def test_phone_short_visual_question_switches_to_own_frame(mobile, text, kind):
+    """物品和场景问法分开，使用候选开口的画面，不把相似误识补成视觉问题。"""
+    seq = mobile.start(b"first")
+    mobile.finish("这是什么牌子")
+    mobile.start(b"second")
+    mobile.finish(text, overlap=True)
+    assert mobile.pipe.visual_intent == (seq + 1, kind, False)
+    assert mobile.pipe.turn_jpeg == b"second" and mobile.words[-1] == text
+    assert mobile.pipe.tasks.empty()
 
 
 def test_phone_prepare_while_paused_old_question_cancelled_on_switch(mobile):

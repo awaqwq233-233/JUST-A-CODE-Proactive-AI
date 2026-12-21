@@ -5,6 +5,8 @@
     "device": "cpu",
     "compute_type": "int8",
     "cpu_threads": 2,
+    "mobile_cpu_threads": 4,
+    "mobile_min_cpus": 8,
     "language": "zh"
   },
   "sizes": {"model.bin": 483546902},

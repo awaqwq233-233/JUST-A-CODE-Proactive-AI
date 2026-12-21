@@ -62,17 +62,26 @@ def decode_segments(model, samples, *, mobile=False):
             for s in segments]
 
 
-def worker_main(directory):
+def worker_threads(mobile):
+    """仅在逻辑核充足的手机会话中增加并行度，桌面和核数未知时沿用原预算。"""
+    runtime = json.loads((ROOT / "transcription.lock.json").read_text(encoding="utf-8"))["runtime"]
+    if mobile and (os.cpu_count() or 0) >= runtime["mobile_min_cpus"]:
+        return runtime["mobile_cpu_threads"]
+    return runtime["cpu_threads"]
+
+
+def worker_main(directory, *, mobile=False):
     """独立解释器只加载 CPU Whisper；JSON 管道不引入 Qt/OpenCV 或共享信号量。"""
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-    os.environ["OMP_NUM_THREADS"] = "2"
-    os.environ["VECLIB_MAXIMUM_THREADS"] = "2"
     try:
+        threads = worker_threads(mobile)
+        os.environ["OMP_NUM_THREADS"] = str(threads)
+        os.environ["VECLIB_MAXIMUM_THREADS"] = str(threads)
         import numpy as np
         from faster_whisper import WhisperModel
         model = WhisperModel(str(directory), device="cpu", compute_type="int8",
-                             cpu_threads=2, num_workers=1, local_files_only=True)
+                             cpu_threads=threads, num_workers=1, local_files_only=True)
         model.feature_extractor.mel_filters = StableMelProduct(model.feature_extractor.mel_filters)
         print(json.dumps({"ready": True, "isolated": "cv2" not in sys.modules and "torch" not in sys.modules}), flush=True)
         while True:
@@ -84,7 +93,7 @@ def worker_main(directory):
             samples = np.frombuffer(raw, dtype="<f4")
             if not 4800 <= len(samples) <= 192000 or not np.isfinite(samples).all():
                 raise ValueError("Whisper input")
-            result = decode_segments(model, samples, mobile=request.get("mobile") is True)
+            result = decode_segments(model, samples, mobile=mobile)
             print(json.dumps({"segments": result}, ensure_ascii=False), flush=True)
     except Exception as error:
         print(json.dumps({"error": type(error).__name__}), flush=True)
@@ -109,7 +118,8 @@ class WhisperProcess:
             if self.stopped.is_set():
                 raise RuntimeError("Whisper 启动已取消")
             self.process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
-                "--worker", str(directory)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                "--phone-worker" if self.mobile else "--worker", str(directory)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, cwd=ROOT, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
             self.reader = threading.Thread(target=self._read_output, name="jac-whisper-pipe", daemon=True)
             self.reader.start()
@@ -158,7 +168,7 @@ class WhisperProcess:
         raw = np.asarray(samples, dtype="<f4").tobytes()
         if not 19200 <= len(raw) <= 768000:
             raise ValueError("Whisper 输入须为有界完整句")
-        request = {"audio": base64.b64encode(raw).decode("ascii"), "mobile": self.mobile}
+        request = {"audio": base64.b64encode(raw).decode("ascii")}
         self.process.stdin.write((json.dumps(request) + "\n").encode("ascii"))
         self.process.stdin.flush()
         return self._receive(30)["segments"]
@@ -194,7 +204,7 @@ class WhisperProcess:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--worker":
-        worker_main(sys.argv[2])
+    if len(sys.argv) == 3 and sys.argv[1] in {"--worker", "--phone-worker"}:
+        worker_main(sys.argv[2], mobile=sys.argv[1] == "--phone-worker")
     else:
         raise SystemExit("仅供固定 CPU 子进程使用")

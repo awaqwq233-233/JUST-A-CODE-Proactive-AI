@@ -3,6 +3,7 @@
 import asyncio
 import time
 
+from .dialogue import playback_stop
 from .phone_dialogue import PhoneGuard, directed_turn, label_fields, visual_turn
 from .phone_labels import CUE, NO_FRAME_CUE, cue_samples, matches_labels, read_labels
 
@@ -10,9 +11,11 @@ from .phone_labels import CUE, NO_FRAME_CUE, cue_samples, matches_labels, read_l
 class CloudPhoneReply:
     """每个开口对应一个对象，最多保留一条已经完整生成、可继续播放的视觉回答。"""
 
-    def __init__(self, client, devices, previous):
+    def __init__(self, client, devices, previous, item_id=None):
         """暂停有剩余采样的完整回答。已被服务端取消的部分不能恢复。"""
         self.client, self.devices = client, devices
+        self.item_id = item_id
+        self.pending_stops = {}
         self.guard = PhoneGuard()
         self.saved = None
         self.visual = self.visual_without_frame = self.complete = False
@@ -30,10 +33,65 @@ class CloudPhoneReply:
         if previous is not None:
             self.last_visual = previous.last_visual
             self.saved = previous.detach()
+            if self.saved is not None and self.saved is previous.saved:
+                self.pending_stops, previous.pending_stops = previous.pending_stops, {}
+            else:
+                previous.clear_stops()
             self.protected = self.saved is not None or time.monotonic() - self.last_visual < 3
             if self.saved is not None:
                 self.saved.paused = True
                 self.client.count(phone_interrupt_candidates=1)
+
+    def defer_stop(self, previous, overlap, deadline):
+        """同一段暂停音频最多等八个旧话轮。沿用原计时器，不延长截止时间或保留音画。"""
+        item = previous.item_id
+        if (self.saved is None or self.saved is not previous.saved or not previous.waiting
+                or not isinstance(item, str) or not 0 < len(item) <= 256 or item in self.pending_stops):
+            deadline.cancel()
+            return
+        previous.frame = None
+        previous.audio.clear()
+        previous.spoken = ""
+        if len(self.pending_stops) >= 8:
+            _, _, oldest = self.pending_stops.pop(next(iter(self.pending_stops)))
+            oldest.cancel()
+        self.pending_stops[item] = previous, overlap, deadline
+
+    def clear_stops(self):
+        """换答、确认停播或断开时，取消所有只属于旧声音的转写计时器。"""
+        for _, _, deadline in self.pending_stops.values():
+            deadline.cancel()
+        self.pending_stops.clear()
+
+    def _resume_saved(self):
+        """最新话轮及所有旧候选均已排除才恢复，一次只记实际发生的续播。"""
+        if (not self.waiting and not self.pending_stops and self.saved is not None
+                and self.saved.paused and self.saved.recoverable()):
+            self.saved.paused = False
+            self.client.count(phone_interrupt_resumed=1)
+
+    def _cancel_saved(self):
+        """撤销旧回答的剩余采样。当前话轮仍可独立确认新问题。"""
+        self.clear_stops()
+        if self.saved is not None and not self.saved.is_set():
+            self.saved.set()
+            self.client.count(phone_interrupt_confirmed=1)
+
+    def settle_stop(self, item, text, *, expired=None):
+        """旧项只认整句停词，同音词按原开口判断重叠，不得生成回答或改变当前话轮。"""
+        if not isinstance(item, str) or item not in self.pending_stops:
+            return False
+        previous, overlap, deadline = self.pending_stops[item]
+        if expired is not None and previous is not expired:
+            return False
+        del self.pending_stops[item]
+        deadline.cancel()
+        if (text and self.saved is previous.saved and self.saved is not None and self.saved.recoverable()
+                and asyncio.get_running_loop().time() < deadline.when() and playback_stop(text, interrupting=overlap)):
+            self._cancel_saved()
+            return True
+        self._resume_saved()
+        return False
 
     def detach(self):
         """下一次开口只继承尚可恢复的旧声音，不继承图、文字、转写或待核验的片段。"""
@@ -46,6 +104,7 @@ class CloudPhoneReply:
 
     def close(self):
         """连接关闭或显式停止时撤销所有暂存与暂停的输出。"""
+        self.clear_stops()
         if self.check is not None:
             self.check.cancel()
         self.guard.set()
@@ -57,9 +116,7 @@ class CloudPhoneReply:
         self.waiting = False
         protect = self.protected and (bool(text) or self.saved is not None)
         if not stop and (self.onset_missed or protect) and not directed_turn(text):
-            if self.saved is not None:
-                self.saved.paused = False
-                self.client.count(phone_interrupt_resumed=1)
+            self._resume_saved()
             self.client.count(phone_background_ignored=1)
             if self.frame is not None:
                 self.client.count(phone_background_images_sent=1)
@@ -67,10 +124,8 @@ class CloudPhoneReply:
             self.audio.clear()
             self.frame = None
             return False
-        if self.saved is not None:
-            self.saved.set()
-            self.saved = None
-            self.client.count(phone_interrupt_confirmed=1)
+        self._cancel_saved()
+        self.saved = None
         self.visual = bool(text and visual_turn(text))
         self.visual_without_frame = self.visual and self.frame is None
         self.last_visual = time.monotonic() if self.visual else 0.

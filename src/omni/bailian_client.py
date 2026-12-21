@@ -99,16 +99,18 @@ class _Conversation:
     async def _speech_started(self, event):
         """开口即停声。手机暂留已完成的视觉回答，以已发采样数映射设备时钟。"""
         item = event.get("item_id")
-        if self.speaking or (item and item == self.item_id):
+        if (self.speaking or (item and item == self.item_id)
+                or (self.phone and isinstance(item, str) and item in self.phone.pending_stops)):
             return
         self._drop_image()
         self.item_id = item
         self.speaking = self.awaiting_reply = True
-        if self.transcript_deadline:
-            self.transcript_deadline.cancel()
-            self.transcript_deadline = None
         if self.client.phone_usb:
-            self.phone = CloudPhoneReply(self.client, self.devices, self.phone)
+            previous = self.phone
+            self.phone = CloudPhoneReply(self.client, self.devices, previous, item)
+            if self.transcript_deadline:
+                self.phone.defer_stop(previous, self.interrupting, self.transcript_deadline)
+                self.transcript_deadline = None
             self.guard = self.phone.guard
         else:
             self.guard.set()
@@ -148,19 +150,28 @@ class _Conversation:
 
     def _missing_transcript(self, turn):
         """完成后仍等不到转写时按识别失败处理，不会让后续问题长期阻塞。"""
-        if turn is self.phone and turn.waiting and not self.client._stop.is_set():
+        if self.client._stop.is_set():
+            return
+        if turn is not self.phone:
+            self.phone.settle_stop(turn.item_id, "", expired=turn)
+        elif turn.waiting:
             self._transcription({"item_id": self.item_id, "type": "conversation.item.input_audio_transcription.failed"})
 
     def _transcription(self, event):
         """整句命中时撤销本轮已排队的采样，并拦住稍后自动生成的确认回复。"""
-        if event.get("item_id", self.item_id) != self.item_id or self.silent_turn:
-            return
-        if self.phone and not self.phone.waiting:
-            return
-        self._drop_image()
+        item = event.get("item_id", self.item_id)
         text = event.get("transcript")
         failed = event["type"].endswith(".failed")
         text = text.strip() if not failed and isinstance(text, str) else ""
+        if item != self.item_id:
+            if self.phone and not self.client._stop.is_set() and self.phone.settle_stop(item, text):
+                self.client.count(playback_stops=1, transcriptions=1)
+                self.callbacks.on_user_transcript(text)
+                self.callbacks.on_task_event("playback_stopped", {})
+            return
+        if self.silent_turn or (self.phone and not self.phone.waiting):
+            return
+        self._drop_image()
         stopped = playback_stop(text, interrupting=self.interrupting)
         if self.transcript_deadline:
             self.transcript_deadline.cancel()

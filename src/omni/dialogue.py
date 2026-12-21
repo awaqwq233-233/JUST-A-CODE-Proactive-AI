@@ -23,7 +23,7 @@ def playback_stop(text, *, interrupting=False):
     """仅匹配整句停止词，调用方确认播报重叠后才容忍孤立的同音转写。"""
     if not text:
         return False
-    key = normalize_transcript(text)
+    key = normalize_transcript(text).translate(str.maketrans("別說聽", "别说听"))
     return bool(re.fullmatch(r"停{1,4}|(?:停一下){1,4}|先停一下|停止播报|别说了", key)
                 or (interrupting and key == "听一下"))
 
@@ -44,13 +44,13 @@ def noise_transcript(text):
     return bool(re.fullmatch(r"(?:(?:请|欢迎|记得|感谢|谢谢|大家|您的|支持|我的|本)?"
                              r"(?:订阅|点赞|转发|关注|观看|收看|频道)){2,}", key)
                 or re.fullmatch(r"(?:感谢|谢谢)(?:您|大家|您的)?(?:观看|收看|订阅|关注)", key)
-                or (not re.fullmatch(r"停{1,4}|听{2,4}", key)
-                    and re.fullmatch(r"([\u4e00-\u9fffa-z]{1,8})\1{3,}", key)))
+                or (re.fullmatch(r"([\u4e00-\u9fffa-z]{1,8})\1{3,}", key)
+                    and not re.fullmatch(r"听{2,4}", key) and not playback_stop(text)))
 
 
 def visual_key(text):
     """统一视觉问句中的口语和繁简字，供同音频的两次转写核对。"""
-    return normalize_transcript(text).translate(str.maketrans("麼麽見標機顏麵", "么么见标机颜面"))
+    return normalize_transcript(text).translate(str.maketrans("麼麽見標機顏麵東", "么么见标机颜面东"))
 
 
 # 物品名是一段短名词。含复合动作、工具、检索或输出指令时退出视觉捷径。
@@ -74,6 +74,8 @@ def focused_question(text):
     if match:
         subject = match[1] or ""
         return None if _ACTION.search(subject) else ("brand", subject)
+    if re.fullmatch(_PREFIX + _DEICTIC + r"是一?个(?:什么|啥)(?:东西|物品|物体)?", key):
+        return "object", ""
     match = re.fullmatch(_PREFIX + _DEICTIC + rf"是(?:什么|啥)(?:型号的)?({_NOUN})?", key)
     if match:
         subject = match[1] or ""
@@ -87,7 +89,8 @@ def visual_question_key(text):
     key = visual_key(text)
     if focused_question(text):
         return key
-    return key if re.fullmatch(r"(?:请|请你)?(?:描述一下)?(?:你现在|现在你|你|现在)?(?:看到了|看见了|看到|看见)什么", key) else None
+    return key if re.fullmatch(r"(?:请|请你)?(?:描述一下)?(?:你现在|现在你|你|现在)?"
+                               r"(?:看到|看见)(?:了|的是)?什么", key) else None
 
 
 # 英文商标单独朗读时容易错音。只有完整可见的品牌名才换成对应的中文读法。

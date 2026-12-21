@@ -535,7 +535,7 @@ def step_m0(args):
         log("[dry-run] macOS 26+ 使用系统 swiftc 构建并自检 SwiftUI Liquid Glass 工作台。")
         log("[dry-run] 保留现有 .venv，不启动服务。")
         if not args.skip_transcription_model:
-            log(f"[dry-run] 准备仓库外锁定 Whisper 资源及 CPU 自检：{args.whisper_model_dir}")
+            log(f"[dry-run] 准备仓库外锁定 Whisper 资源，桌面与手机 CPU 子进程分别用静音自检：{args.whisper_model_dir}")
         install_agent(mirror=index, dry_run=True)
         if not getattr(args, 'skip_embed', False):
             install_memory(mirror=index, dry_run=True)
@@ -603,7 +603,10 @@ def step_m0(args):
          "from src.omni.task_speech import TaskSpeechQueue; "
          "from src.omni.response_gate import ResponseGate; "
          "from src.omni.task_pipeline import conversation_retry_key; "
-         "from src.omni.dialogue import focused_question, greeting_answer; "
+         "from src.omni.dialogue import focused_question, greeting_answer, playback_stop; "
+         "from src.omni.phone_dialogue import directed_turn, visual_turn; "
+         "assert visual_turn('你看到的是什么') and focused_question('这是个什么东西') == ('object',''); "
+         "assert playback_stop('別說了') and not directed_turn('停一下这个词怎么写'); "
          "assert focused_question('这是什么牌子的杯子') == ('brand','杯子') and greeting_answer('你在吗'); "
          "from src.omni.transcription_worker import TRANSCRIPTION_VOCABULARY, PHONE_VOCABULARY, decode_segments; "
          "from src.omni.voice_activity import PhoneOnsets; "

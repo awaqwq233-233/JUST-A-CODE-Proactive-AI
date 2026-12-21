@@ -137,14 +137,21 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.download_models:
         download_resources(args.model_dir)
-    verify_resources(args.model_dir)
     if args.self_test:
-        worker = WhisperProcess(args.model_dir)
-        try:
-            worker.start()
-        finally:
-            worker.stop()
-            worker.close()
+        import numpy as np
+        for mobile in (False, True):
+            worker = WhisperProcess(args.model_dir)
+            worker.mobile = mobile
+            try:
+                worker.start()
+                if not isinstance(worker.transcribe(np.zeros(16000, dtype=np.float32)), list):
+                    raise RuntimeError("Whisper CPU 自检未返回有效分段")
+            finally:
+                worker.stop()
+                worker.close()
+            print("[通过] " + ("手机" if mobile else "桌面") + " CPU 子进程已完成静音转写")
+    else:
+        verify_resources(args.model_dir)
     print("[通过] Whisper 资源与所请求的 CPU 自检已完成")
     return 0
 

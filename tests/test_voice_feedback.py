@@ -10,7 +10,7 @@ import pytest
 from src.omni.media import LiveDevices
 from src.omni.response_gate import ResponseGate
 from src.omni.task_pipeline import conversation_retry_key, route_instruction, transcription_quality
-from src.omni.transcription_worker import decode_segments
+from src.omni.transcription_worker import decode_segments, worker_threads
 from src.tools.local_actions import LocalActionExecutor
 
 
@@ -70,6 +70,15 @@ def test_vocabulary_only_guides_acoustic_decode_and_does_not_rewrite_words():
     assert text == "拆一下电池电量" and error is None and route_instruction(text) is None
     result[0]["avg_logprob"] = -1
     assert transcription_quality(result) == (None, "low_confidence")
+
+
+@pytest.mark.parametrize("cores,mobile,expected", [
+    (None, True, 2), (4, True, 2), (7, True, 2), (8, True, 4), (18, True, 4), (18, False, 2),
+])
+def test_whisper_thread_budget_is_limited_to_mobile(monkeypatch, cores, mobile, expected):
+    """只有满足核数要求的手机会话使用四线程，未知机器回到原预算。"""
+    monkeypatch.setattr("os.cpu_count", lambda: cores)
+    assert worker_threads(mobile) == expected
 
 
 @pytest.mark.parametrize("mobile", [False, True])

@@ -36,11 +36,29 @@ def visual_turn(text):
     return bool(visual_question_key(text) or scene_question(text) or label_fields(text))
 
 
+def _keep_reply(key):
+    """整句要求继续或只是在转述、讨论停词时，避免被“请你”“怎么”等泛问句规则抢走旧答。"""
+    key = key.translate(str.maketrans("別說詞讀繼續問來過講", "别说词读继续问来过讲"))
+    # 短引语本身可能听错。仅按明确的第三人称转述结构排除，保留直接向助手发问的句式。
+    if re.fullmatch(r'(?:他|她|有人)问(?:你|我)?是不是(?:说|喊)(?:了|过)[“「"]?[\u4e00-\u9fffa-z0-9]{1,12}[”」"]?', key):
+        return True
+    if not re.search(r"停|[听聽]一下|别说了", key):
+        return False
+    if re.fullmatch(r"(?:请你|麻烦你|请|你)?(?:别|不要|不用|不必)停(?:一下|下来|止(?:播报)?)?"
+                    r"(?:继续(?:说|讲|播报))?[啊呀吧]?", key):
+        return True
+    mention = re.fullmatch(r'[“「"]?(.{1,12}?)[”」"]?(?:这(?:个词|[两二三四五六2-6]?个字))?'
+                           r'(?:怎么(?:写|读|念)|是什么意思)[啊呀呢]?', key)
+    return bool(mention and playback_stop(mention[1], interrupting=True))
+
+
 def directed_turn(text):
     """仅在保护上一句时判定插话意图。明确寻址、问题、纠正与控制优先，闲谈片段不抢答。"""
     if not text:
         return False
     key = visual_key(text)
+    if _keep_reply(key):
+        return False
     return bool(playback_stop(text) or visual_turn(text) or greeting_answer(text)
                 or re.match(r"^(?:jac|贾维斯|助手|请你|请问|帮我看看|麻烦你|换个问题)", key)
                 or re.fullmatch(r"(?:请|你)?(?:等一下|等等|不要说了|换一个|说错了|不对|先别说|"
