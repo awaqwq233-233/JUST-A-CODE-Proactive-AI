@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import deque
+from dataclasses import dataclass
 import logging
 import queue
 import ssl
@@ -17,12 +18,23 @@ from .bailian_protocol import BailianError
 from .bailian_usage import price_bounds, usage_counts
 from .bailian_voice import selected_voice
 from .dialogue import playback_stop
-from .phone_cloud import CloudPhoneReply
+from .phone_cloud import CloudPhoneReply, PhoneImagePreview
 from .voice_activity import PhoneOnsets
 from .voice_client import VoiceClient
 
 # 长回复已收到 1.28 秒可播内容时可以提前起播，实际等待仍以首包后 150 ms 为限。
 PREBUFFER_SAMPLES = 24_000 * 1280 // 1000
+
+
+@dataclass(repr=False)
+class _OpeningImage:
+    """本次开口唯一的候选。核对中不再查询当前画面，也不重复消费本机起点。"""
+
+    start_ms: int
+    jpeg: bytes
+    queued_ms: int
+    preview: PhoneImagePreview | None = None
+    matched_ms: int | None = None
 
 
 def open_socket(settings):
@@ -64,37 +76,62 @@ class _Conversation:
         onset = self.onsets.measure(samples, end_ms) if self.onsets else None
         return samples, stamp, onset
 
-    def _drop_image(self):
+    def _drop_image(self, *, filtered=False):
         """未通过本机核对的画面不能在本轮提交后补发，也不能转给下一问。"""
-        if self.pending_image is not None:
-            self.pending_image = None
-            self.phone.onset_missed = True
+        candidate, self.pending_image = self.pending_image, None
+        if candidate is None:
+            return
+        self.phone.image_withheld = True
+        if filtered:
+            self.phone.image_filtered = True
+            self.client.count(images_skipped=1, phone_images_filtered=1)
+        elif candidate.matched_ms is not None:
+            self.client.count(images_skipped=1, phone_images_preview_expired=1)
+        else:
             self.client.count(images_skipped=1, phone_images_no_onset=1)
+
+    def _phone_image_ready(self, candidate):
+        """同景插话已有疑似旁白开头时，最多再等四个包，下一包将超出原一秒期限时立即决定。"""
+        age = self.sent_ms - candidate.start_ms
+        if self.client._stop.is_set() or age > 1000:
+            self._drop_image()
+            return False
+        preview = candidate.preview
+        if candidate.matched_ms is None:
+            if not self.onsets.take(candidate.start_ms):
+                return False
+            candidate.matched_ms = self.sent_ms
+            if preview is not None:
+                self.client.count(phone_images_same_view=1, phone_images_preview_seen=int(bool(preview.events)))
+        if preview is not None and preview.possible:
+            if age + 100 <= 1000 and self.sent_ms - candidate.matched_ms < 400:
+                return False
+            if preview.confirmed:
+                self._drop_image(filtered=True)
+                return False
+        return True
 
     async def _try_image(self):
         """只发送开口时选定的一帧，等待确认期间不暂停上行、收包或停播。"""
-        if self.pending_image is None:
+        candidate = self.pending_image
+        if candidate is None or (self.onsets and not self._phone_image_ready(candidate)):
             return
-        start, jpeg, queued_ms = self.pending_image
-        if self.onsets:
-            if self.client._stop.is_set() or self.sent_ms - start > 1000:
-                self._drop_image()
-                return
-            if not self.onsets.take(start):
-                return
         # 发包可能让出事件循环。先取走候选，避免接收器和取音循环重复发图。
         self.pending_image = None
-        image = protocol.encode_image(jpeg)
+        image = protocol.encode_image(candidate.jpeg)
         if image is None:
             self.client.count(images_skipped=1)
             return
-        waited_ms = self.sent_ms - queued_ms
+        waited_ms = self.sent_ms - candidate.queued_ms
+        extra_ms = self.sent_ms - candidate.matched_ms if candidate.matched_ms is not None else 0
         if self.phone:
-            self.phone.frame = jpeg
+            self.phone.frame = candidate.jpeg
         await protocol.send(self.ws, "input_image_buffer.append", image=image)
         self.client.count(images_sent=1)
         if waited_ms:
             self.client.count(phone_images_delayed=1, phone_image_wait_ms=waited_ms)
+        if extra_ms:
+            self.client.count(phone_images_preview_delayed=1, phone_image_preview_wait_ms=extra_ms)
 
     async def _speech_started(self, event):
         """开口即停声。手机暂留已完成的视觉回答，以已发采样数映射设备时钟。"""
@@ -126,11 +163,18 @@ class _Conversation:
         self.client.count(speech_starts=1)
         if not self.client.device_kwargs["video_enabled"] or not self.sent_ms:
             return
-        jpeg = self.devices.frame_at(stamp) if stamp is not None else None
+        preview = None
+        if self.phone and stamp is not None:
+            jpeg, self.phone.view = self.devices.opening_at(stamp)
+            if (self.phone.protected and self.phone.view is not None and self.phone.view is self.phone.last_view
+                    and isinstance(item, str) and item):
+                preview = PhoneImagePreview()
+        else:
+            jpeg = self.devices.frame_at(stamp) if stamp is not None else None
         if jpeg is None:
             self.client.count(images_skipped=1)
             return
-        self.pending_image = start, jpeg, self.sent_ms
+        self.pending_image = _OpeningImage(start, jpeg, self.sent_ms, preview)
         await self._try_image()
 
     def _flush_text(self):
@@ -292,6 +336,10 @@ class _Conversation:
                     self.speaking = False
                     if self.phone and self.phone.waiting and self.phone.saved:
                         self.phone.wait_for_transcript(self._missing_transcript)
+            elif kind == "conversation.item.input_audio_transcription.delta":
+                if self.pending_image and self.pending_image.preview and event.get("item_id") == self.item_id:
+                    self.pending_image.preview.note(event, self.sent_ms)
+                    await self._try_image()
             elif kind in ("conversation.item.input_audio_transcription.completed",
                           "conversation.item.input_audio_transcription.failed"):
                 self._transcription(event)

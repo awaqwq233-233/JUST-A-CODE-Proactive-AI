@@ -829,6 +829,256 @@ def complete_phone_reply(replay, *, status="completed"):
     replay.feed({"type": "response.done", "response": {"id": "old", "status": status}})
 
 
+def preview_event(stash, *, text="", item="b", event_id="p1"):
+    """服务端的中间转写是完整快照，文字始终随输入项和事件 ID 传递。"""
+    return {"type": "conversation.item.input_audio_transcription.delta", "event_id": event_id,
+            "item_id": item, "content_index": 0, "text": text, "stash": stash}
+
+
+def preview_turn(*, scene="same"):
+    """生成一条已播一半的视觉答复和下一句开口，取景不变时两次 JPEG 仍各不相同。"""
+    replay = AudioReplay(phone=True)
+    view = object()
+    devices, s = replay.devices, replay.session
+    devices.opening_at = lambda stamp: (devices.frame_at(stamp), view)
+    complete_phone_reply(replay)
+    if scene == "changed":
+        view = object()
+    elif scene == "unknown":
+        view = None
+    elif scene == "expired":
+        np.testing.assert_array_equal(replay.render(1.25), .25)
+        s.phone.last_visual -= 4
+    s.sent_ms, s.last_stamp = 1200, 1.62
+    devices.history.append((1.21, b"\xff\xd8opening\xff\xd9"))
+    replay.feed({"type": "input_audio_buffer.speech_started", "item_id": "b", "audio_start_ms": 800})
+    devices.history.append((1.5, b"\xff\xd8later\xff\xd9"))
+    assert s.pending_image and s.phone.frame is None
+    return replay
+
+
+def advance_image(replay, ms, *, onset=False, send=False):
+    """模拟下一批音频到达，并发的两次尝试必须至多发出同一张开口图。"""
+    s = replay.session
+    s.sent_ms = ms
+    s.ws = ScriptedSocket()
+    if onset:
+        s.onsets.record(1010)
+
+    async def deliver():
+        """让收包与发包任务争用同一个候选。"""
+        await asyncio.gather(s._try_image(), s._try_image())
+
+    asyncio.run(deliver())
+    assert len(s.ws.sent) == int(send)
+    if send:
+        assert base64.b64decode(s.ws.sent[0]["image"]) == s.phone.frame == b"\xff\xd8opening\xff\xd9"
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+@pytest.mark.parametrize("phrase,expected", [("左边有人在走", .25), ("别说了", 0), ("请算一加一", -.25)])
+def test_phone_preview_can_skip_an_image_but_never_decide_playback(confirmed, phrase, expected):
+    """已确认文字或相邻两包的一致草稿可省图。播放仍等整句决定，最终的语音问题也能出声。"""
+    replay = preview_turn()
+    s = replay.session
+    replay.feed(preview_event("讲" if confirmed else "不用停", text="不用停，继续" if confirmed else ""))
+    advance_image(replay, 1400, onset=True)
+    assert not s.onsets.take(1010) and not replay.render(1.7).any()
+    if not confirmed:
+        s.sent_ms = 1500
+        replay.feed(preview_event("不用停，继续说", event_id="p2"))
+    advance_image(replay, 1600)
+    assert s.pending_image
+    advance_image(replay, 1800)
+    assert not s.pending_image and s.phone.frame is None and not replay.render(1.9).any()
+    assert replay.transcripts == ["这是什么"] and not replay.tasks
+    replay.feed(preview_event("这是什么", event_id="late"),
+                {"type": "input_audio_buffer.committed", "item_id": "b"},
+                {"type": "response.created", "response": {"id": "new"}}, audio_chunk("new", -8192, 1200),
+                transcript("b", phrase), {"type": "response.done", "response": {"id": "new", "status": "completed"}})
+    np.testing.assert_array_equal(replay.render(2.), expected)
+    assert not replay.render(2.05).any()
+    stats = replay.client.stats()
+    assert stats["phone_images_same_view"] == stats["phone_images_preview_seen"] == 1
+    assert stats["images_sent"] == stats["phone_images_filtered"] == stats["images_skipped"] == 1
+    assert stats.get("playback_stops", 0) == int(not expected)
+    assert "phone_images_no_onset" not in stats and "phone_background_images_sent" not in stats
+    assert "phone_images_filter_misses" not in stats and "不用停" not in str(stats)
+
+
+@pytest.mark.parametrize("scene", ["changed", "unknown", "expired"])
+def test_phone_new_view_or_unprotected_reply_ignores_preview(scene):
+    """换物、仅有预览历史和已过保护期时，已有明确旁白词头也不推迟发图。"""
+    replay = preview_turn(scene=scene)
+    replay.feed(preview_event("", text="今天早上"))
+    advance_image(replay, 1400, onset=True, send=True)
+    assert "phone_images_same_view" not in replay.client.stats()
+
+
+@pytest.mark.parametrize("events", [
+    [], [preview_event("明天", item="a")], [preview_event("别说了")],
+    [preview_event("停一下")], [preview_event("这是什么牌子", text="我说")],
+    [preview_event("", text="我说")], [preview_event("你听我说")], [preview_event("我在后面")],
+    [preview_event("请问")], [preview_event("明天", text=None)],
+    [dict(preview_event("明天"), content_index=False)], [preview_event("今天" * 50)],
+])
+def test_phone_preview_missing_unrelated_or_uncertain_never_holds_image(events):
+    """缺少本轮证据、明确要看东西、停词开头或无效快照均沿用原发图时间。"""
+    replay = preview_turn()
+    replay.feed(*events)
+    advance_image(replay, 1400, onset=True, send=True)
+    replay.feed(preview_event("", text="明天早上", event_id="late"))
+    assert replay.transcripts == ["这是什么"] and not replay.tasks
+    stats = replay.client.stats()
+    assert stats["phone_images_same_view"] == 1 and "phone_images_preview_delayed" not in stats
+
+
+@pytest.mark.parametrize("revised", ["这是什么", "今天看到的是什么", "明天这台是什么型号", "停一下"])
+def test_phone_revised_preview_releases_only_original_frame(revised):
+    """纠正临时草稿或后接视觉线索时立即发原图，忽略上一句与重复事件。"""
+    replay = preview_turn()
+    s = replay.session
+    replay.feed(preview_event("明天"))
+    advance_image(replay, 1400, onset=True)
+    s.sent_ms = 1500
+    replay.feed(preview_event("明天早", event_id="p2"), preview_event("这是什么", item="a", event_id="p3"))
+    assert s.pending_image and not replay.render(1.6).any()
+    replay.feed(preview_event(revised, event_id="p4"), preview_event("明天", event_id="p2"), image=True)
+    assert base64.b64decode(s.ws.sent[0]["image"]) == b"\xff\xd8opening\xff\xd9"
+    assert replay.transcripts == ["这是什么"] and not replay.tasks and not replay.render(1.7).any()
+    advance_image(replay, 1700)
+    stats = replay.client.stats()
+    assert stats["phone_images_preview_delayed"] == 1 and stats["phone_image_preview_wait_ms"] == 100
+    assert stats["phone_image_wait_ms"] == 300 and "phone_images_filtered" not in stats
+
+
+@pytest.mark.parametrize("repeated", ["duplicate_id", "same_packet", "different_prefix", "single"])
+def test_phone_preview_requires_independent_agreement(repeated):
+    """重复事件、同包多次、互相改写的词头和单一草稿都不能当成两次独立证据。"""
+    replay = preview_turn()
+    replay.feed(preview_event("明天早"))
+    if repeated == "same_packet":
+        replay.feed(preview_event("明天早", event_id="p2"))
+    advance_image(replay, 1400, onset=True)
+    if repeated == "duplicate_id":
+        replay.feed(preview_event("明天早"))
+    elif repeated == "different_prefix":
+        replay.feed(preview_event("今天早", event_id="p2"))
+    advance_image(replay, 1800, send=True)
+    assert replay.client.stats()["phone_image_preview_wait_ms"] == 400
+
+
+def test_phone_preview_cannot_replace_or_extend_onset_confirmation():
+    """有草稿仍须本机确认。距一秒不足一包时，有疑问立即发图，不等到过期。"""
+    replay = preview_turn()
+    replay.feed(preview_event("明天"))
+    advance_image(replay, 1600)
+    assert replay.session.pending_image and not replay.session.phone.frame
+    advance_image(replay, 1750, onset=True, send=True)
+    assert "phone_images_preview_delayed" not in replay.client.stats()
+
+
+def test_phone_preview_releases_candidate_before_network_wait():
+    """证据被改写后发图，发送等待期间的新音频与迟到草稿不得重复发送或挪用开口图。"""
+    replay = preview_turn()
+    replay.feed(preview_event("我没有"))
+    advance_image(replay, 1400, onset=True)
+    s = replay.session
+
+    async def race():
+        """将一次模拟发送挂起到另一个协程完成取音处理。"""
+        sending, release = asyncio.Event(), asyncio.Event()
+        socket = s.ws = ScriptedSocket(preview_event("我没有看清", event_id="p2"), EOFError())
+        send = socket.send
+
+        async def slow_send(message):
+            """在模拟写入内存之前主动让出事件循环。"""
+            sending.set()
+            await release.wait()
+            await send(message)
+
+        socket.send = slow_send
+        s.sent_ms = 1500
+        receiver = asyncio.create_task(s.receive())
+        await asyncio.wait_for(sending.wait(), 1)
+        assert s.pending_image is None
+        s.sent_ms = 1600
+        await s._try_image()
+        release.set()
+        with pytest.raises(EOFError):
+            await receiver
+
+    asyncio.run(race())
+    assert len(s.ws.sent) == 1 and base64.b64decode(s.ws.sent[0]["image"]) == b"\xff\xd8opening\xff\xd9"
+    assert replay.client.stats()["phone_image_preview_wait_ms"] == 100
+
+
+@pytest.mark.parametrize("opening,revised,skip", [
+    ("明天", "明天要用的", False), ("今天", "今天", False), ("明天", "明天早上", True),
+    ("你先", "你先走", True), ("我没", "我没有", False), ("我没", "我没有说", True),
+    ("你別", "你別停", True), ("请各位", "请各位看这边", False), ("我已经", "我已经把标签", False),
+])
+def test_phone_preview_needs_a_specific_phrase_and_no_visual_clue(opening, revised, skip):
+    """常见开头不能单独排除后半句追问。跨包对齐后还要核对当前完整快照。"""
+    replay = preview_turn()
+    replay.feed(preview_event(opening))
+    advance_image(replay, 1400, onset=True)
+    s = replay.session
+    s.sent_ms = 1500
+    early = not skip and revised not in ("今天", "我没有")
+    replay.feed(preview_event(revised, event_id="updated"), image=early)
+    advance_image(replay, 1800, send=not skip and not early)
+    assert (s.phone.frame is None) == skip
+    assert replay.client.stats().get("phone_images_filtered", 0) == int(skip)
+
+
+@pytest.mark.parametrize("terminal", ["speech_stopped", "committed", "stop", "expired"])
+def test_phone_preview_never_extends_original_window(terminal):
+    """已确认开口后关闭或超时单独记账，不算未匹配或节省的图片。"""
+    replay = preview_turn()
+    replay.feed(preview_event("今天"))
+    s = replay.session
+    advance_image(replay, 1400, onset=True)
+    if terminal == "stop":
+        replay.client._stop.set()
+    elif terminal != "expired":
+        replay.feed({"type": "input_audio_buffer." + terminal, "item_id": "b"})
+    advance_image(replay, 1900 if terminal == "expired" else 1500)
+    assert not s.pending_image and not s.onsets.take(1010)
+    replay.feed(preview_event("这是什么", event_id="new"))
+    stats = replay.client.stats()
+    assert stats["phone_images_preview_expired"] == stats["images_skipped"] == 1
+    assert "phone_images_no_onset" not in stats and "phone_images_filtered" not in stats
+
+
+@pytest.mark.parametrize("phrase", ["这是什么", "我说的是这台手机，它是什么颜色？"])
+def test_phone_filtered_visual_question_needs_retry(monkeypatch, phrase):
+    """直到提交后才识别出追问时单列误挡，不交付早到或迟到的缺图猜测。"""
+    from src.omni import phone_cloud
+    monkeypatch.setattr(phone_cloud, "cue_samples", lambda *, missing_frame: np.full(1200, .5, np.float32))
+    replay = preview_turn()
+    replay.feed(preview_event("", text="你先走"))
+    advance_image(replay, 1600, onset=True)
+    advance_image(replay, 1800)
+    replay.feed({"type": "input_audio_buffer.committed", "item_id": "b"},
+                {"type": "response.created", "response": {"id": "r"}}, audio_chunk("r", -8192, 1200))
+    s = replay.session
+
+    async def finish():
+        """缺图提示和旧回复共用同一套取消保护。"""
+        s._transcription(transcript("b", phrase))
+        await s.phone.check
+        s._output(audio_chunk("r"))
+        s._response_done({"id": "r", "status": "completed"})
+
+    asyncio.run(finish())
+    assert replay.client.get_reply_text() == phone_cloud.NO_FRAME_CUE
+    np.testing.assert_array_equal(replay.render(2.), .5)
+    assert not replay.render(2.1).any()
+    stats = replay.client.stats()
+    assert stats["phone_visual_no_frame"] == stats["phone_images_filter_misses"] == stats["phone_images_filtered"] == 1
+
+
 @pytest.mark.parametrize("phrase,expected", [
     ("对面往前冲了", .25), ("右边还有人", .25), ("停一下", 0), ("这是什么", -.25),
     ("请你不要停一下", .25), ("停一下这个词怎么写", .25), ("停止播報", 0),

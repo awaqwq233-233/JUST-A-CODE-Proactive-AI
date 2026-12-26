@@ -136,6 +136,31 @@ def test_phone_changed_subject_or_occlusion_stops_lookback():
     assert phone.frame_at(3.05) == sharp and not phone.onset_sharper_frames
 
 
+def test_phone_opening_view_tracks_motion_and_gaps_at_capture_time():
+    """取景标记随局部遮挡、转回、缓慢漂移和断帧更换。迟到查询仍取各自的开口标记。"""
+    phone = PhoneDevices(input_device=None, output_device=None, camera=0, streaming=True)
+    frame = np.full((480, 640, 3), 120, np.uint8)
+    push_frame(phone, frame, 1.)
+    first, view = phone.opening_at(1.)
+    assert view is not None
+    push_frame(phone, frame + 3, 1.067)
+    second, same = phone.opening_at(1.07)
+    assert same is view and second != first
+    push_frame(phone, frame + 6, 1.133)
+    drift = phone.opening_at(1.14)[1]
+    changed = frame + 6
+    changed[200:250, 280:320] = 0
+    push_frame(phone, changed, 1.2)
+    occluded = phone.opening_at(1.21)[1]
+    push_frame(phone, frame, 1.267)
+    back = phone.opening_at(1.27)[1]
+    push_frame(phone, frame, 1.6)
+    after_gap = phone.opening_at(1.61)[1]
+    assert len({view, drift, occluded, back, after_gap}) == 5
+    assert phone.opening_at(1.07) == (second, view)
+    assert phone.opening_at(.99) == (None, None)
+
+
 def test_phone_cloud_image_stays_inside_protocol_budget():
     """高熵画面会触发压缩回退，仍使用完整视场的一张 JPEG。"""
     phone = PhoneDevices(input_device=None, output_device=None, camera=0, streaming=True)
@@ -222,6 +247,7 @@ def test_phone_late_onset_uses_preview_history_without_crossing_time():
     for i in range(1, 26):
         push_frame(phone, changed, 2 + i / 15)
     assert phone.openings.at(.1) is None
+    assert phone.opening_at(.1) == (first, None)
     assert phone.frame_at(.1) == first and phone.frame_at(1.1) is None
     assert phone.frame_at(2.1) == phone.latest_video() != first
 

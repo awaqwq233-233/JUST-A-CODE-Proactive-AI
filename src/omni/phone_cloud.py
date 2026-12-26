@@ -1,11 +1,58 @@
-"""手机百炼的本地播放保护。只依赖当前连接的转写、已发送的开口帧和已收到的音频。"""
+"""手机百炼的开口图与播放保护。所有判定仅限当前连接。"""
 
 import asyncio
+import re
 import time
 
-from .dialogue import playback_stop
+from .dialogue import playback_stop, visual_key
 from .phone_dialogue import PhoneGuard, directed_turn, label_fields, visual_turn
 from .phone_labels import CUE, NO_FRAME_CUE, cue_samples, matches_labels, read_labels
+
+
+# “我说”“我没有”“今天”和停词后都可能接视觉追问。只筛选更具体的否定、转述、行程和集体招呼。
+_BACKGROUND = (
+    "别停", "不要停", "不用停", "不必停", "你别停", "你不要停", "请别停", "请不要停", "请你别停", "请你不要停",
+    "我没说", "我没有说", "他喊", "她喊", "有人喊", "他说过", "她说过", "他说了", "她说了",
+    "你先走", "你先去", "我先走", "我们先走", "我们先去", "我们一起去", "我已经到", "我已经走", "我们已经到", "我们已经走",
+    "请各位", "大家好", "欢迎大家", "各位游客", "各位朋友",
+) + tuple(day + part for day in ("昨天", "今天", "明天", "后天") for part in ("早", "晚", "上午", "中午", "下午"))
+_INCOMPLETE = frozenset(phrase[:n] for phrase in _BACKGROUND for n in range(1, len(phrase)))
+_VIEW_WORDS = re.compile(r"这|那|它|看|画面|场景|镜头|拍|描述|介绍|颜色|配色|型号|品牌|牌子|第几|标志|标识|上面|手里")
+_QUESTION = re.compile(r"哪|什么|怎么|多少|几|谁|请问|帮我|麻烦|具体|官方|吗|呢|啥|换")
+_PREVIEW_CHARS = str.maketrans("們別說場鏡頭號嗎沒過經歡遊", "们别说场镜头号吗没过经欢游")
+
+
+class PhoneImagePreview:
+    """只供本轮待发图使用。中间转写不交付、不判停、不启动回复。"""
+
+    def __init__(self):
+        """仅保留规则命中的固定词头、事件标识和音频时钟，不缓存整句草稿。"""
+        self.prefix = self.first_ms = None
+        self.events = set()
+        self.possible = self.confirmed = False
+
+    def note(self, event, sent_ms):
+        """用整份快照覆盖草稿。要求词组完整，且已确认或至少前两字在不同音频包间保持一致。"""
+        text, stash = event.get("text"), event.get("stash")
+        index, event_id = event.get("content_index"), event.get("event_id")
+        if (type(index) is not int or index != 0 or not isinstance(event_id, str)
+                or not 0 < len(event_id) <= 256 or not isinstance(text, str) or not isinstance(stash, str)
+                or len(text) + len(stash) > 96 or len(self.events) >= 32):
+            self.possible = self.confirmed = False
+            self.prefix = None
+            return
+        if event_id in self.events:
+            return
+        self.events.add(event_id)
+        stable = visual_key(text).translate(_PREVIEW_CHARS)
+        key = stable + visual_key(stash).translate(_PREVIEW_CHARS)
+        complete = key.startswith(_BACKGROUND)
+        self.possible = (complete or key in _INCOMPLETE) and not (_VIEW_WORDS.search(key) or _QUESTION.search(key))
+        prefix = key[:2] if self.possible else None
+        if self.prefix != prefix:
+            self.first_ms = sent_ms
+        self.prefix = prefix
+        self.confirmed = self.possible and complete and (stable.startswith(_BACKGROUND) or sent_ms > self.first_ms)
 
 
 class CloudPhoneReply:
@@ -24,8 +71,8 @@ class CloudPhoneReply:
         self.protected = False
         self.waiting = True
         self.fields = ()
-        self.frame = None
-        self.onset_missed = False
+        self.frame = self.view = self.last_view = None
+        self.image_withheld = self.image_filtered = False
         self.audio = []
         self.samples = 0
         self.spoken = ""
@@ -34,6 +81,7 @@ class CloudPhoneReply:
         self.last_visual = 0.
         if previous is not None:
             self.last_visual = previous.last_visual
+            self.last_view = previous.last_view
             self.saved = previous.detach()
             if self.saved is not None and self.saved is previous.saved:
                 self.pending_stops, previous.pending_stops = previous.pending_stops, {}
@@ -145,7 +193,7 @@ class CloudPhoneReply:
         self.cancel_deadline()
         self.waiting = False
         protect = self.protected and (bool(text) or self.saved is not None)
-        if not stop and (self.onset_missed or protect) and not directed_turn(text):
+        if not stop and (self.image_withheld or protect) and not directed_turn(text):
             self._resume_saved()
             self.client.count(phone_background_ignored=1)
             if self.frame is not None:
@@ -157,7 +205,12 @@ class CloudPhoneReply:
         self._cancel_saved()
         self.saved = None
         self.visual = bool(text and visual_turn(text))
-        self.visual_without_frame = self.visual and self.frame is None
+        self.last_view = self.view if self.visual and self.frame is not None else None
+        # 预览判断错了时，带明确指代的复合追问也不能播放缺图猜测。
+        needs_view = self.image_filtered and not stop and _VIEW_WORDS.search(visual_key(text).translate(_PREVIEW_CHARS))
+        self.visual_without_frame = self.frame is None and (self.visual or bool(needs_view))
+        if self.image_filtered and self.visual_without_frame:
+            self.client.count(phone_images_filter_misses=1)
         self.last_visual = time.monotonic() if self.visual else 0.
         self.fields = label_fields(text) if text else ()
         if not self.fields:

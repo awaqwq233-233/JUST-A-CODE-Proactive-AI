@@ -36,20 +36,24 @@ class PhoneDevices(LiveDevices):
         if self.streaming:
             from .bailian_protocol import MAX_IMAGE_BYTES
             limit = MAX_IMAGE_BYTES
-        self.openings = OpeningFrames(limit)
+        self.openings = OpeningFrames(limit, track_view=self.streaming)
         self.onset_frames = self.onset_sharper_frames = 0
         self.onset_max_age_ms = 0.
 
     def frame_at(self, timestamp):
         """本地视觉问句和云端开口事件共享原始帧率，迟到事件仍可查预览历史。"""
-        result = self.openings.at(timestamp)
+        return self.opening_at(timestamp)[0]
+
+    def opening_at(self, timestamp):
+        """一次取出开口图和连续取景标记。预览历史无法证明期间未换物。"""
+        result = self.openings.with_view(timestamp)
         if result is None:
-            return super().frame_at(timestamp)
-        jpeg, age, sharper = result
+            return super().frame_at(timestamp), None
+        jpeg, age, sharper, view = result
         self.onset_frames += 1
         self.onset_sharper_frames += sharper
         self.onset_max_age_ms = max(self.onset_max_age_ms, age * 1000)
-        return jpeg
+        return jpeg, view
 
     def _gateway_packet(self, block, end):
         """本地一秒上行仍按手机媒体时间匹配中点之前最近的后摄画面。"""

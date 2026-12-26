@@ -225,6 +225,10 @@ class LiveDevices:
             return next((jpeg for stamp, jpeg in reversed(self.history)
                          if 0 <= timestamp - stamp <= 1), None)
 
+    def opening_at(self, timestamp):
+        """普通预览没有手机连续取景标记，只返回按时间匹配的画面。"""
+        return self.frame_at(timestamp), None
+
     def publish_frame(self, frame, *, stamp=None):
         """发布最新预览和上行 JPEG，返回同一份编码供手机按时间检索。"""
         if stamp is None and self.streaming:
