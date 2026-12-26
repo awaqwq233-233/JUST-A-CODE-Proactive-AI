@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL_DIR = Path.home() / ".cache/jac/models/whisper-small"
 TRANSCRIPTION_VOCABULARY = "查询 电池 电量 CPU 内存 Python GitHub Lightroom Classic Safari Word DOCX Excel 文档 停"
 PHONE_VOCABULARY = "物品 牌子 品牌 型号 配色 全景 眼前 颜色 手机 鼠标 停"
+PHONE_PLAYBACK_VOCABULARY = "继续 播报 暂停 停止"
 
 
 class StableMelProduct:
@@ -52,11 +53,16 @@ def verify_resources(model_dir):
     return directory
 
 
-def decode_segments(model, samples, *, mobile=False):
-    """以有限中英词汇辅助声学解码，不注入指令示例或沿用上一句的文字。"""
+def decode_segments(model, samples, *, mobile=False, playback_review=False):
+    """手机复核只切换到相互竞争的播放词汇，不注入整句指令或沿用首轮文字。"""
+    words = PHONE_VOCABULARY if mobile else TRANSCRIPTION_VOCABULARY
+    if playback_review:
+        if not mobile:
+            raise ValueError("播放复核仅限手机转写")
+        words = PHONE_PLAYBACK_VOCABULARY
     segments, _ = model.transcribe(samples, language="zh", beam_size=2 if mobile else 5,
         temperature=0, condition_on_previous_text=False, vad_filter=False,
-        hotwords=PHONE_VOCABULARY if mobile else TRANSCRIPTION_VOCABULARY)
+        hotwords=words)
     return [{"text": s.text, "avg_logprob": s.avg_logprob,
              "no_speech_prob": s.no_speech_prob, "compression_ratio": s.compression_ratio}
             for s in segments]
@@ -93,7 +99,8 @@ def worker_main(directory, *, mobile=False):
             samples = np.frombuffer(raw, dtype="<f4")
             if not 4800 <= len(samples) <= 192000 or not np.isfinite(samples).all():
                 raise ValueError("Whisper input")
-            result = decode_segments(model, samples, mobile=mobile)
+            result = decode_segments(model, samples, mobile=mobile,
+                                     playback_review=request.get("playback_review") is True)
             print(json.dumps({"segments": result}, ensure_ascii=False), flush=True)
     except Exception as error:
         print(json.dumps({"error": type(error).__name__}), flush=True)
@@ -160,8 +167,8 @@ class WhisperProcess:
                 raise RuntimeError("Whisper CPU 子进程已退出")
         raise RuntimeError("Whisper CPU 转写已停止")
 
-    def transcribe(self, samples):
-        """处理一条有界完整语音，供专用转写线程调用。"""
+    def transcribe(self, samples, *, playback_review=False):
+        """处理一条有界完整语音，复核仅传模式标志，词表由子进程固定。"""
         if self.stopped.is_set():
             raise RuntimeError("Whisper 已停止")
         import numpy as np
@@ -169,6 +176,10 @@ class WhisperProcess:
         if not 19200 <= len(raw) <= 768000:
             raise ValueError("Whisper 输入须为有界完整句")
         request = {"audio": base64.b64encode(raw).decode("ascii")}
+        if playback_review:
+            if not self.mobile:
+                raise ValueError("播放复核仅限手机转写")
+            request["playback_review"] = True
         self.process.stdin.write((json.dumps(request) + "\n").encode("ascii"))
         self.process.stdin.flush()
         return self._receive(30)["segments"]

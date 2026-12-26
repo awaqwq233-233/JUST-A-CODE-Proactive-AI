@@ -364,6 +364,144 @@ def test_phone_full_stop_keeps_original_transcript(mobile, text):
     assert guard.is_set() and stops == [True] and mobile.words == ["这是什么", text]
 
 
+def recognition(text, score=-.3, **changes):
+    """生成可控制质量字段的 Whisper 单分段，不需要设备或模型。"""
+    return {"text": text, "avg_logprob": score, "no_speech_prob": .01, "compression_ratio": 1., **changes}
+
+
+def review_interruption(mobile, first, second):
+    """在真实解码线程内依次送入首轮和复核结果，核对两次使用同一段完整音频。"""
+    mobile.start(b"original")
+    mobile.finish("这是什么")
+    pipe = mobile.pipe
+    original = pipe.response_guard
+    original.submitted, original.consumed = 24000, 1200
+    calls, stops = [], []
+
+    def transcribe(samples, *, playback_review=False):
+        """模拟与独立子进程相同的单次词表切换。"""
+        calls.append((playback_review, samples))
+        return second if playback_review else first
+
+    mobile.transcribe = transcribe
+    pipe.on_playback_stop = lambda: stops.append(True)
+    mobile.start(b"candidate")
+    mobile.finish(None, overlap=True)
+    assert not pipe.fault.is_set() and pipe.tasks.empty()
+    assert [mode for mode, _ in calls] == [False, True] and calls[0][1] is calls[1][1]
+    assert pipe.stats()["phone_stop_reviews"] == 1
+    return original, stops
+
+
+@pytest.mark.parametrize("heard,score,confirmed", [
+    ("听嘴播报", -.62, "停止播報。"), ("聽水波爆", -.94, "停止 播报"),
+    ("停 被拨到", -.92, "停止播报"), ("停 追 播 报", -.9, "停止播报"),
+    ("先停一下", -.78, "先停一下"), ("停止播报", -.85, "停止播报"),
+])
+def test_phone_review_confirms_only_expected_stop(mobile, heard, score, confirmed):
+    """重听原声后只报告明确停词一次，首轮未确认文字不进入回调或计数。"""
+    original, stops = review_interruption(mobile, [recognition(heard, score)], [recognition(confirmed)])
+    assert original.is_set() and stops == [True] and mobile.words == ["这是什么", confirmed]
+    assert mobile.pipe.stats()["phone_stop_review_confirmed"] == 1
+    assert all(isinstance(value, int) for value in mobile.pipe.stats().values())
+
+
+@pytest.mark.parametrize("second", [
+    [], [recognition("停止"), recognition("播报")], [recognition("停止播报", -.76)],
+    [recognition("停止播报", -.62)], [recognition("停止播报", no_speech_prob=.46)],
+    [recognition("停止播报", compression_ratio=2.5)], [recognition("停止播报", float("nan"))],
+    [recognition("停一下")], [recognition("先停一下")], [recognition("停止播报这个词怎么读")],
+    [recognition("不要停止播报")], [recognition("这是什么牌子")], [recognition("打开计算器")],
+])
+def test_phone_review_disagreement_resumes_without_new_intent(mobile, second):
+    """低分、未改善、分段或改为其他意图均不能取消旧答、显示正文或触发任务。"""
+    original, stops = review_interruption(mobile, [recognition("听嘴播报", -.62)], second)
+    assert not stops and mobile.words == ["这是什么"]
+    assert not original.paused and not original.is_set() and original.consumed == 1200
+    assert mobile.pipe.response_guard is original and mobile.pipe.turn_jpeg == b"original"
+    assert mobile.pipe.stats()["phone_stop_review_rejected"] == 1
+
+
+@pytest.mark.parametrize("first", [
+    [], [recognition("停止"), recognition("播报")], [recognition("停止播报")],
+    [recognition("停水播报", -.91)], [recognition("听直播吧")], [recognition("听着播报")],
+    [recognition("定时播报")], [recognition("天气播报")], [recognition("请回播报")],
+    [recognition("他说停止播报")], [recognition("先停一下不是我的意思")],
+    [recognition("停止播报，我要问这个是什么")], [recognition("先停一下", -.9, no_speech_prob=.7)],
+    [recognition("停止播报", -.9, compression_ratio=3)], [recognition("听嘴播报", float("nan"))],
+])
+def test_first_pass_requires_isolated_plausible_stop(first):
+    """原已命中、近音干扰、转述、换题和不可靠音频均不增加解码开销。"""
+    _, reason = task_pipeline.transcription_quality(first)
+    assert task_pipeline.phone_stop_review_target(first, reason) is None
+
+
+@pytest.mark.parametrize("case", [
+    "desktop", "no_overlap", "no_candidate", "too_long", "expired", "prebuffer", "consumed", "next_turn",
+])
+def test_review_requires_live_short_phone_interruption(mobile, case):
+    """非手机、无重叠、无保护、长句、过期或旧音已播完均不进入复核。"""
+    pipe = mobile.pipe
+    mobile.start(b"A")
+    mobile.finish("这是什么")
+    guard = pipe.response_guard
+    guard.submitted, guard.consumed = 24000, 1200
+    number = mobile.start(b"B") if case != "no_candidate" else pipe.response_sequence
+    if case == "prebuffer":
+        guard.consumed = 0
+    if case == "consumed":
+        guard.consumed = guard.submitted
+    if case == "next_turn":
+        mobile.start(b"C")
+    pipe.perception_only = case != "desktop"
+    utterance = Utterance("test", pipe.generation, time.monotonic() - (16 if case == "expired" else 0),
+                          np.ones(48001 if case == "too_long" else 16000), case != "no_overlap", number)
+    assert pipe._review_phone_stop(utterance, [recognition("听嘴播报", -.62)], None) is None
+    assert "phone_stop_reviews" not in pipe.stats()
+
+
+@pytest.mark.parametrize("reconnect", [True, False])
+def test_inflight_phone_review_cannot_cancel_after_another_onset_or_reconnect(mobile, reconnect):
+    """慢复核不占用会话锁，后一句开口或重连后返回的合格停词不再改判。"""
+    pipe = mobile.pipe
+    mobile.start(b"A")
+    mobile.finish("这是什么")
+    pipe.response_guard.submitted, pipe.response_guard.consumed = 24000, 1200
+    ready, release = threading.Event(), threading.Event()
+
+    def transcribe(samples, *, playback_review=False):
+        """仅阻塞第二次识别，让新会话先建立。"""
+        if not playback_review:
+            return [recognition("听嘴播报", -.62)]
+        ready.set()
+        release.wait(2)
+        return [recognition("停止播报")]
+
+    mobile.transcribe = transcribe
+    number = mobile.start(b"B")
+    pipe.utterances.put(Utterance("old", pipe.generation, time.monotonic(), np.ones(16000), True, number))
+    try:
+        assert ready.wait(1)
+        assert pipe.lock.acquire(timeout=.5)
+        try:
+            if reconnect:
+                pipe.begin_session()
+            else:
+                mobile.start(b"C")
+            current = pipe.response_guard
+        finally:
+            pipe.lock.release()
+    finally:
+        release.set()
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and not pipe.stats().get("phone_stop_review_rejected"):
+        time.sleep(.005)
+    assert pipe.stats()["phone_stop_review_rejected"] == 1
+    assert pipe.response_guard is current and not current.is_set() and mobile.words == ["这是什么"]
+    if not reconnect:
+        assert current.paused and mobile.number in pipe._phone_candidates
+
+
 @pytest.mark.parametrize("text,kind", [
     ("这是个什么东西？", "object"), ("这是一个什么东西", "object"),
     ("你看到的是什么？", "scene"), ("你現在看見的是什麼？", "scene"),

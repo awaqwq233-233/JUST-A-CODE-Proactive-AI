@@ -144,12 +144,15 @@ def main(argv=None):
             worker.mobile = mobile
             try:
                 worker.start()
-                if not isinstance(worker.transcribe(np.zeros(16000, dtype=np.float32)), list):
+                silence = np.zeros(16000, dtype=np.float32)
+                if not isinstance(worker.transcribe(silence), list):
                     raise RuntimeError("Whisper CPU 自检未返回有效分段")
+                if mobile and not isinstance(worker.transcribe(silence, playback_review=True), list):
+                    raise RuntimeError("手机播放复核自检未返回有效分段")
             finally:
                 worker.stop()
                 worker.close()
-            mode = "手机" if mobile else "桌面"
+            mode = "手机（含播放复核）" if mobile else "桌面"
             print(f"[通过] {mode} CPU 子进程已完成静音转写，配置为 {worker_threads(mobile)} 线程")
     else:
         verify_resources(args.model_dir)

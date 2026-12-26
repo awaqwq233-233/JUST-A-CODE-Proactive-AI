@@ -21,6 +21,9 @@ from src.tools.search_query import web_instruction
 from src.tools.local_intents import local_instruction, is_local_request, SCOPE_PROMPT
 from src.brain.model_config import MODEL, CLOUD_MODELS
 
+MAX_NO_SPEECH_PROB = .45
+MAX_COMPRESSION_RATIO = 2.4
+
 
 @dataclass
 class Utterance:
@@ -110,7 +113,9 @@ def transcription_quality(segments):
         values = [segment.get(k) for k in ("avg_logprob", "no_speech_prob", "compression_ratio")]
         if any(not isinstance(v, (float, int)) or not np.isfinite(v) for v in values):
             return None, "invalid_transcription"
-        for rejected, code in ((values[0] < -.75, "low_confidence"), (values[1] > .45, "no_speech"), (values[2] > 2.4, "repetitive_transcription")):
+        for rejected, code in ((values[0] < -.75, "low_confidence"),
+                               (values[1] > MAX_NO_SPEECH_PROB, "no_speech"),
+                               (values[2] > MAX_COMPRESSION_RATIO, "repetitive_transcription")):
             if rejected:
                 return None, code
         texts.append(segment["text"].strip())
@@ -123,6 +128,25 @@ def transcription_quality(segments):
 def confirmed_text(segments):
     """兼容原校验入口，只有所有片段合格才返回用户文字。"""
     return transcription_quality(segments)[0]
+
+
+def phone_stop_review_target(segments, reason):
+    """首轮质量检查后只选单段四字候选。近音只决定是否重听，不能直接停播。"""
+    if reason not in {None, "low_confidence"} or len(segments) != 1:
+        return None
+    segment = segments[0]
+    # 低置信度可能先于静音、重复报出，不能让这些片段绕过原有过滤。
+    if (segment["no_speech_prob"] > MAX_NO_SPEECH_PROB
+            or segment["compression_ratio"] > MAX_COMPRESSION_RATIO):
+        return None
+    key = normalize_transcript(segment["text"]).translate(str.maketrans("聽撥紙", "听拨纸"))
+    if key in {"停止播报", "先停一下"}:
+        return key if reason == "low_confidence" else None
+    if key.startswith("停水") or key.endswith("水播报"):
+        return None
+    if re.fullmatch(r"[停听][止指只纸嘴追水回被][播波拨][报爆到]", key):
+        return "停止播报"
+    return None
 
 
 def conversation_retry_key(text):
@@ -393,6 +417,37 @@ class TaskPipeline:
                 return False
             return True
 
+    def _can_review_phone_stop(self, utterance, guard):
+        """持锁确认原答已有声音且仍能续播。后一句可能补充否定，只让最新候选尝试改判。"""
+        return (self.current(utterance.generation) and time.monotonic() - utterance.ended_at <= 15
+                and utterance.response_sequence in self._phone_candidates
+                and utterance.response_sequence == self._candidate_serial
+                and self.response_guard is guard and isinstance(guard, PhoneGuard)
+                and guard.visual and not guard.is_set() and 0 < guard.consumed < guard.submitted)
+
+    def _review_phone_stop(self, utterance, segments, reason):
+        """只为与受保护视觉播报重叠的候选重听一次原声，绝不采用复核中的其他意图。"""
+        if not self.perception_only or not utterance.overlap or len(utterance.samples) > 3 * 16000:
+            return None
+        target = phone_stop_review_target(segments, reason)
+        if not target:
+            return None
+        with self.lock:
+            guard = self.response_guard
+            if not self._can_review_phone_stop(utterance, guard):
+                return None
+            self.counters["phone_stop_reviews"] += 1
+        second = self.decoder.transcribe(utterance.samples, playback_review=True)
+        text = confirmed_text(second)
+        with self.lock:
+            if (text and len(second) == 1 and normalize_transcript(text) == target
+                    and second[0]["avg_logprob"] > segments[0]["avg_logprob"]
+                    and self._can_review_phone_stop(utterance, guard)):
+                self.counters["phone_stop_review_confirmed"] += 1
+                return text
+            self.counters["phone_stop_review_rejected"] += 1
+        return None
+
     def _retry_visual_question(self, utterance, segments, reason):
         """短视觉/展开追问仅加前导静音；两次原阈值合格且同类逐字一致才恢复。"""
         if reason not in {"low_confidence", "no_speech"} or len(utterance.samples) > 4 * 16000:
@@ -566,7 +621,10 @@ class TaskPipeline:
             try:
                 segments = self.decoder.transcribe(utterance.samples)
                 text, reason = transcription_quality(segments)
-                if text:
+                reviewed = self._review_phone_stop(utterance, segments, reason)
+                if reviewed:
+                    text = reviewed
+                elif text:
                     text = self._verify_homophone(utterance, text)
                 if text is None:
                     text = self._retry_visual_question(utterance, segments, reason)

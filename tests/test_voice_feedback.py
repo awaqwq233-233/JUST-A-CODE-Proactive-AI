@@ -99,6 +99,27 @@ def test_mobile_whisper_profile_is_scoped(mobile):
     assert transcription_quality(result) == (None, "low_confidence")
 
 
+def test_playback_review_uses_only_mobile_words_for_one_request():
+    """复核不能污染下一句词表、加入完整停词、修改质量要求或切换桌面解码配置。"""
+    profiles = []
+
+    def transcribe(samples, **options):
+        """只保存解码参数，模拟一次低置信度的明确停词。"""
+        profiles.append(options)
+        return [SimpleNamespace(text="停止播报", avg_logprob=-.8, no_speech_prob=.01, compression_ratio=1)], None
+
+    model = SimpleNamespace(transcribe=transcribe)
+    pcm = np.zeros(16000, dtype=np.float32)
+    for review in (False, True, False):
+        result = decode_segments(model, pcm, mobile=True, playback_review=review)
+        assert transcription_quality(result) == (None, "low_confidence")
+    with pytest.raises(ValueError, match="仅限手机"):
+        decode_segments(model, pcm, playback_review=True)
+    first, review, last = profiles
+    assert first == last and "型号" in first["hotwords"]
+    assert review == {**first, "hotwords": "继续 播报 暂停 停止"}
+
+
 @pytest.mark.parametrize("text", ["再详细一点", "再詳細一點", "具体一点", "继续说"])
 def test_neutral_followup_is_eligible_for_acoustic_recheck_only(text):
     """展开追问只允许重新识别音频，不产生大脑任务或补写缺失指令。"""
