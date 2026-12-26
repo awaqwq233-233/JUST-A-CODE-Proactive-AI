@@ -15,6 +15,8 @@ class CloudPhoneReply:
         """暂停有剩余采样的完整回答。已被服务端取消的部分不能恢复。"""
         self.client, self.devices = client, devices
         self.item_id = item_id
+        self.deadline = self.response_id = None
+        self.overlap = False
         self.pending_stops = {}
         self.guard = PhoneGuard()
         self.saved = None
@@ -42,25 +44,49 @@ class CloudPhoneReply:
                 self.saved.paused = True
                 self.client.count(phone_interrupt_candidates=1)
 
-    def defer_stop(self, previous, overlap, deadline):
+    def wait_for_transcript(self, on_timeout, *, completed=False):
+        """句末最多等三秒，响应完成后最多再等 400 ms。消息乱序不能延长原定时限。"""
+        loop = asyncio.get_running_loop()
+        end = loop.time() + (.4 if completed else 3.)
+        if self.deadline is not None:
+            if self.deadline.when() <= end:
+                return
+            self.cancel_deadline()
+        self.deadline = loop.call_at(end, on_timeout, self)
+
+    def cancel_deadline(self):
+        """只清理本输入项的计时器，避免迟到事件解锁其他话轮。"""
+        if self.deadline is not None:
+            self.deadline.cancel()
+            self.deadline = None
+
+    def defer_stop(self, previous, overlap, response_id):
         """同一段暂停音频最多等八个旧话轮。沿用原计时器，不延长截止时间或保留音画。"""
         item = previous.item_id
         if (self.saved is None or self.saved is not previous.saved or not previous.waiting
                 or not isinstance(item, str) or not 0 < len(item) <= 256 or item in self.pending_stops):
-            deadline.cancel()
+            previous.cancel_deadline()
             return
         previous.frame = None
         previous.audio.clear()
         previous.spoken = ""
+        previous.overlap = overlap
+        previous.response_id = response_id if isinstance(response_id, str) and 0 < len(response_id) <= 256 else None
         if len(self.pending_stops) >= 8:
-            _, _, oldest = self.pending_stops.pop(next(iter(self.pending_stops)))
-            oldest.cancel()
-        self.pending_stops[item] = previous, overlap, deadline
+            self.pending_stops.pop(next(iter(self.pending_stops))).cancel_deadline()
+        self.pending_stops[item] = previous
+
+    def deferred_response_done(self, response_id, on_timeout):
+        """旧回复完成只缩短与之绑定的待判项，不释放当前音频或结束新回复。"""
+        for previous in self.pending_stops.values():
+            if previous.response_id == response_id:
+                previous.wait_for_transcript(on_timeout, completed=True)
+                return
 
     def clear_stops(self):
         """换答、确认停播或断开时，取消所有只属于旧声音的转写计时器。"""
-        for _, _, deadline in self.pending_stops.values():
-            deadline.cancel()
+        for previous in self.pending_stops.values():
+            previous.cancel_deadline()
         self.pending_stops.clear()
 
     def _resume_saved(self):
@@ -81,13 +107,15 @@ class CloudPhoneReply:
         """旧项只认整句停词，同音词按原开口判断重叠，不得生成回答或改变当前话轮。"""
         if not isinstance(item, str) or item not in self.pending_stops:
             return False
-        previous, overlap, deadline = self.pending_stops[item]
+        previous = self.pending_stops[item]
         if expired is not None and previous is not expired:
             return False
         del self.pending_stops[item]
-        deadline.cancel()
+        deadline = previous.deadline
+        previous.cancel_deadline()
         if (text and self.saved is previous.saved and self.saved is not None and self.saved.recoverable()
-                and asyncio.get_running_loop().time() < deadline.when() and playback_stop(text, interrupting=overlap)):
+                and asyncio.get_running_loop().time() < deadline.when()
+                and playback_stop(text, interrupting=previous.overlap)):
             self._cancel_saved()
             return True
         self._resume_saved()
@@ -104,6 +132,7 @@ class CloudPhoneReply:
 
     def close(self):
         """连接关闭或显式停止时撤销所有暂存与暂停的输出。"""
+        self.cancel_deadline()
         self.clear_stops()
         if self.check is not None:
             self.check.cancel()
@@ -113,6 +142,7 @@ class CloudPhoneReply:
 
     def classify(self, text, stop):
         """直接提问和停词优先。视觉答复受保护或本机未确认开口时，拦住无明确意图的片段。"""
+        self.cancel_deadline()
         self.waiting = False
         protect = self.protected and (bool(text) or self.saved is not None)
         if not stop and (self.onset_missed or protect) and not directed_turn(text):

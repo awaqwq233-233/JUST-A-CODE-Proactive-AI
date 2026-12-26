@@ -335,19 +335,22 @@ class AudioReplay:
         assert [p["type"] for p in self.session.ws.sent] == (["input_image_buffer.append"] if image else [])
 
     def turn(self, item, start=0):
-        """提供映射到虚拟单调时钟的开口时刻。"""
+        """提供映射到虚拟时钟的开口时刻，用不同帧标记核对每次发图归属。"""
         self.session.sent_ms = 1200
         self.session.last_stamp = 1.2
         if self.session.onsets:
             # 每次 turn 独立提供音频时钟偏移，既保持虚拟设备时刻也不倒退累计采样。
             self.session.last_stamp = start / 1000 + .6
-            self.devices.history.append((start / 1000 - .01, b"\xff\xd8test\xff\xd9"))
+            jpeg = b"\xff\xd8" + str(item).encode("utf-8") + b"\xff\xd9"
+            self.devices.history.append((start / 1000 - .01, jpeg))
             start += self.clock_ms
             self.session.sent_ms = start + 600
             self.clock_ms = self.session.sent_ms + 100
             self.session.onsets.record(start)
         self.feed({"type": "input_audio_buffer.speech_started", "item_id": item, "audio_start_ms": start},
                   {"type": "input_audio_buffer.committed", "item_id": item}, image=bool(self.session.onsets))
+        if self.session.onsets:
+            assert base64.b64decode(self.session.ws.sent[0]["image"]) == jpeg == self.session.phone.frame
 
     def render(self, time):
         """取 50 ms 声卡输出，不经过操作系统或耳机。"""
@@ -904,6 +907,7 @@ def test_cloud_phone_pending_stop_keeps_its_own_overlap(old_first, phrase, start
     assert stats.get("playback_stops", 0) == stats.get("phone_interrupt_confirmed", 0) == int(stop)
     assert stats.get("phone_interrupt_resumed", 0) == int(not stop)
     assert stats["phone_interrupt_candidates"] == 2 and stats["phone_background_ignored"] == 1
+    assert stats["images_sent"] == 3 and stats["phone_background_images_sent"] == 1
     assert not replay.session.phone.pending_stops
 
 
@@ -913,7 +917,7 @@ def test_cloud_phone_old_stop_never_cancels_new_question(old_first):
     replay = AudioReplay(phone=True)
     complete_phone_reply(replay)
     replay.turn("b", 1220)
-    old, timer = replay.session.phone, replay.session.transcript_deadline
+    old, timer = replay.session.phone, replay.session.phone.deadline
     replay.turn("c", 1500)
     replay.feed({"type": "response.created", "response": {"id": "new"}}, audio_chunk("new", -8192, 2400))
     events = [transcript("b", "停一下"), transcript("c", "请描述整个画面")]
@@ -936,7 +940,7 @@ def test_cloud_phone_pending_stop_obeys_original_deadline(resolution):
     replay.turn("b", 1220)
     replay.feed({"type": "response.created", "response": {"id": "early"}},
                 {"type": "response.done", "response": {"id": "early", "status": "completed"}})
-    old, timer = replay.session.phone, replay.session.transcript_deadline
+    old, timer = replay.session.phone, replay.session.phone.deadline
     replay.turn("c", 1500)
     replay.feed(transcript("c", "对面往前冲了"))
     assert not timer.cancelled() and not replay.render(1.7).any()
@@ -967,7 +971,7 @@ def test_cloud_phone_bounded_pending_stops_transfer_once():
     timers = []
     for index in range(10):
         replay.turn(str(index), 1220 + index * 100)
-        timers.append(replay.session.transcript_deadline)
+        timers.append(replay.session.phone.deadline)
     assert timers[0].cancelled() and len(replay.session.phone.pending_stops) == 8
     replay.feed({"type": "input_audio_buffer.speech_started", "item_id": "1"},
                 transcript("9", "右边有人"), transcript("0", "停一下"), transcript("8", "左边有人"))
@@ -975,6 +979,81 @@ def test_cloud_phone_bounded_pending_stops_transfer_once():
     replay.feed(transcript("1", "停一下"), transcript("2", "停一下"))
     assert replay.tasks == ["playback_stopped"] and not replay.render(2.4).any()
     assert all(timer.cancelled() for timer in timers) and not replay.session.phone.pending_stops
+
+
+@pytest.mark.parametrize("done_first", [False, True])
+@pytest.mark.parametrize("done_at,expiry", [(.8, 1.2), (2.95, 3.)])
+@pytest.mark.parametrize("stop", [False, True])
+def test_phone_completed_response_caps_wait_in_both_orders(monkeypatch, done_first, done_at, expiry, stop):
+    """完成回执与下一次开口乱序时沿用最早截止时间。旧停词仅在截止前有效。"""
+    replay = AudioReplay(phone=True)
+    complete_phone_reply(replay)
+    s = replay.session
+
+    async def feed(*events):
+        """同一事件循环推进模拟时钟，使真实超时回调有机会执行。"""
+        s.ws = ScriptedSocket(*events, EOFError())
+        with pytest.raises(EOFError):
+            await s.receive()
+        assert not s.ws.sent
+
+    async def run():
+        """计时从第一句提交算起，后一句的响应和转写有独立归属。"""
+        loop = asyncio.get_running_loop()
+        now = start = loop.time()
+        with monkeypatch.context() as clock:
+            clock.setattr(loop, "time", lambda: now)
+            await feed({"type": "input_audio_buffer.speech_started", "item_id": "b"},
+                       {"type": "input_audio_buffer.speech_stopped", "item_id": "b"},
+                       {"type": "response.created", "response": {"id": "b-reply"}})
+            old = s.phone
+            now = start + done_at
+            done = {"type": "response.done", "response": {"id": "b-reply", "status": "completed",
+                                                          "usage": {"input_tokens": 7, "output_tokens": 2}}}
+            if done_first:
+                await feed(done)
+            await feed({"type": "input_audio_buffer.speech_started", "item_id": "c"},
+                       {"type": "input_audio_buffer.committed", "item_id": "c"},
+                       {"type": "response.created", "response": {"id": "c-reply"}})
+            current = s.phone.deadline
+            await feed(done, done)
+            assert s.response_id == "c-reply" and s.phone.deadline is current and not current.cancelled()
+            assert old.deadline.when() - start == pytest.approx(expiry)
+            await feed(transcript("c", "对面冲过来了"))
+            assert current.cancelled() and not replay.render(1.4).any()
+            now = start + expiry - .01
+            if stop:
+                await feed(transcript("b", "停一下"))
+            now = start + expiry + .01
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert not s.phone.pending_stops and old.deadline is None
+            await feed(transcript("b", "停一下"), audio_chunk("b-reply", -8192))
+            np.testing.assert_array_equal(replay.render(1.4 + expiry), 0 if stop else .25)
+            assert replay.tasks == (["playback_stopped"] if stop else [])
+            assert replay.client.stats()["usage_priced"] == 1
+            assert replay.devices.phone_pause_events == 1
+            assert replay.devices.phone_resume_events == (0 if stop else 1)
+            assert replay.devices.phone_resume_ms == (0 if stop else round(expiry * 1000))
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("rid,status", [("other", "completed"), (None, "completed"), ("early", "cancelled")])
+def test_phone_only_matched_completion_shortens_pending_stop(rid, status):
+    """无关、缺少标识或被取消的旧回执不能替代整句转写，也不能缩短待判期限。"""
+    replay = AudioReplay(phone=True)
+    complete_phone_reply(replay)
+    replay.turn("b", 1220)
+    replay.feed({"type": "response.created", "response": {"id": "early"}})
+    old = replay.session.phone
+    timer = old.deadline
+    replay.turn("c", 1500)
+    replay.feed(transcript("c", "左边有人"), {"type": "response.done", "response": {"id": rid, "status": status}})
+    assert old.deadline is timer and not timer.cancelled() and not replay.render(1.6).any()
+    replay.feed(transcript("b", "停一下"))
+    assert timer.cancelled() and not replay.render(2.).any()
+    assert replay.tasks == ["playback_stopped"]
 
 
 def test_cloud_phone_missing_transcript_stale_timer_and_cleanup():

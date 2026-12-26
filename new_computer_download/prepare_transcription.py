@@ -13,7 +13,7 @@ import threading
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from src.omni.transcription_worker import DEFAULT_MODEL_DIR, WhisperProcess, verify_resources
+from src.omni.transcription_worker import DEFAULT_MODEL_DIR, WhisperProcess, verify_resources, worker_threads
 
 
 def download_in_ranges(client, url, path, size, part_size=8 * 1024 * 1024):
@@ -149,7 +149,8 @@ def main(argv=None):
             finally:
                 worker.stop()
                 worker.close()
-            print("[通过] " + ("手机" if mobile else "桌面") + " CPU 子进程已完成静音转写")
+            mode = "手机" if mobile else "桌面"
+            print(f"[通过] {mode} CPU 子进程已完成静音转写，配置为 {worker_threads(mobile)} 线程")
     else:
         verify_resources(args.model_dir)
     print("[通过] Whisper 资源与所请求的 CPU 自检已完成")

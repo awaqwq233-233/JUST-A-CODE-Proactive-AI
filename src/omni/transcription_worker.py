@@ -63,11 +63,11 @@ def decode_segments(model, samples, *, mobile=False):
 
 
 def worker_threads(mobile):
-    """仅在逻辑核充足的手机会话中增加并行度，桌面和核数未知时沿用原预算。"""
+    """手机端按可见逻辑核数分档，桌面和核数不足或未知的设备沿用原预算。"""
     runtime = json.loads((ROOT / "transcription.lock.json").read_text(encoding="utf-8"))["runtime"]
-    if mobile and (os.cpu_count() or 0) >= runtime["mobile_min_cpus"]:
-        return runtime["mobile_cpu_threads"]
-    return runtime["cpu_threads"]
+    cores = (os.cpu_count() or 0) if mobile else 0
+    return max((tier["threads"] for tier in runtime["mobile_thread_tiers"] if cores >= tier["min_cpus"]),
+               default=runtime["cpu_threads"])
 
 
 def worker_main(directory, *, mobile=False):

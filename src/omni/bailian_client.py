@@ -54,7 +54,7 @@ class _Conversation:
         self.silent_turn = self.interrupting = False
         self._reported_ids = deque(maxlen=256)
         self.response_samples = 0
-        self.phone = self.transcript_deadline = None
+        self.phone = None
         self.onsets = PhoneOnsets() if client.phone_usb else None
         self.pending_image = None
 
@@ -108,9 +108,8 @@ class _Conversation:
         if self.client.phone_usb:
             previous = self.phone
             self.phone = CloudPhoneReply(self.client, self.devices, previous, item)
-            if self.transcript_deadline:
-                self.phone.defer_stop(previous, self.interrupting, self.transcript_deadline)
-                self.transcript_deadline = None
+            if previous and previous.deadline:
+                self.phone.defer_stop(previous, self.interrupting, self.response_id)
             self.guard = self.phone.guard
         else:
             self.guard.set()
@@ -173,9 +172,6 @@ class _Conversation:
             return
         self._drop_image()
         stopped = playback_stop(text, interrupting=self.interrupting)
-        if self.transcript_deadline:
-            self.transcript_deadline.cancel()
-            self.transcript_deadline = None
         if self.phone and not self.phone.classify(text, stopped):
             self.silent_turn = True
             self.awaiting_reply = False
@@ -214,16 +210,19 @@ class _Conversation:
     def _response_done(self, response):
         """记录服务端用量，过期响应的结束事件不得终止新回复。"""
         rid = response.get("id")
-        if isinstance(rid, str) and 0 < len(rid) <= 256:
+        valid_id = isinstance(rid, str) and 0 < len(rid) <= 256
+        if valid_id:
             if rid in self._reported_ids:
                 return
             self._reported_ids.append(rid)
         self.client.count(**usage_counts(response.get("usage")))
-        if not self.response_id or response.get("id") != self.response_id:
+        status = response.get("status")
+        if not self.response_id or rid != self.response_id:
+            if valid_id and status == "completed" and self.phone:
+                self.phone.deferred_response_done(rid, self._missing_transcript)
             return
         self.response_id = None
         self.awaiting_reply = False
-        status = response.get("status")
         if status != "completed":
             self.guard.set()
             if status not in ("cancelled", "canceled"):
@@ -231,14 +230,12 @@ class _Conversation:
         elif self.phone and not self.silent_turn:
             if self.phone.waiting:
                 self.phone.complete = self.awaiting_reply = True
-                if self.transcript_deadline:
-                    self.transcript_deadline.cancel()
-                self.transcript_deadline = asyncio.get_running_loop().call_later(.4, self._missing_transcript, self.phone)
+                self.phone.wait_for_transcript(self._missing_transcript, completed=True)
             else:
                 self._finish_phone()
         elif self.response_samples and not self.guard.is_set() and self.pending_text is None:
             self.devices.release_prebuffer(self.guard)
-        if not self.transcript_deadline:
+        if not (self.phone and self.phone.deadline):
             self._flush_text()
         self.client.count(responses_done=1)
         if not self.silent_turn:
@@ -293,9 +290,8 @@ class _Conversation:
                         self.onsets.close_turn(end if valid else self.sent_ms)
                     self._drop_image()
                     self.speaking = False
-                    if self.phone and self.phone.waiting and self.phone.saved and not self.transcript_deadline:
-                        self.transcript_deadline = asyncio.get_running_loop().call_later(
-                            3, self._missing_transcript, self.phone)
+                    if self.phone and self.phone.waiting and self.phone.saved:
+                        self.phone.wait_for_transcript(self._missing_transcript)
             elif kind in ("conversation.item.input_audio_transcription.completed",
                           "conversation.item.input_audio_transcription.failed"):
                 self._transcription(event)
@@ -357,8 +353,6 @@ class _Conversation:
                 await asyncio.sleep(.05)
         finally:
             self._drop_image()
-            if self.transcript_deadline:
-                self.transcript_deadline.cancel()
             if self.phone:
                 self.phone.close()
             self.guard.set()

@@ -73,6 +73,10 @@ class LiveDevices:
         self._prebuffered_guard = None
         self.playback_prebuffer_waits = self.playback_resume_gap_events = 0
         self.playback_resume_gap_max_ms = 0.0
+        self._paused_guard = None
+        self._pause_at = 0.
+        self.phone_pause_events = self.phone_resume_events = 0
+        self.phone_resume_ms = self.phone_resume_max_ms = 0
 
     def microphone_callback(self, data, frames, timing, status) -> None:
         """实时回调只复制入队；溢出显式失败，绝不悄悄丢弃用户语音。"""
@@ -93,6 +97,7 @@ class LiveDevices:
         while offset < frames:
             beginning = False
             if self.pending_output_cancel is not None and self.pending_output_cancel.is_set():
+                self._paused_guard = None
                 self.pending_output = np.zeros(0, dtype="float32")
                 self.pending_output_cancel = None
                 self._playback_running = False
@@ -115,6 +120,10 @@ class LiveDevices:
                     self._playback_ready_at = 0 if self._playback_gap_pending else ready_at
             if isinstance(self.pending_output_cancel, PhoneGuard) and self.pending_output_cancel.paused:
                 # 保持采样游标。下一次回调仍先处理取消，不等待转写线程。
+                if self.pending_output_cancel.consumed and self._paused_guard is None:
+                    self._paused_guard = self.pending_output_cancel
+                    self._pause_at = self._clock() + offset / 24000
+                    self.phone_pause_events += 1
                 return
             now = self._clock()
             if now < self._playback_ready_at:
@@ -128,6 +137,13 @@ class LiveDevices:
                 self.playback_resume_gap_max_ms = max(self.playback_resume_gap_max_ms,
                     max(0, now - self._playback_last_sample_at) * 1000)
             count = min(frames - offset, len(self.pending_output))
+            if self._paused_guard is not None and self.pending_output_cancel is self._paused_guard and count:
+                # 只统计已经播过、因插话停住且同一条回复真正继续交付的区间。
+                elapsed = max(0, round((now + offset / 24000 - self._pause_at) * 1000))
+                self.phone_resume_events += 1
+                self.phone_resume_ms += elapsed
+                self.phone_resume_max_ms = max(self.phone_resume_max_ms, elapsed)
+                self._paused_guard = None
             output[offset:offset + count, 0] = self.pending_output[:count]
             self.pending_output = self.pending_output[count:]
             if isinstance(self.pending_output_cancel, PhoneGuard):

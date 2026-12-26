@@ -740,7 +740,7 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 转写开启时，视觉问句按语音起点取帧，随身入口只处理对话与感知。关闭转写后，模型直接接收每秒配对的音画。连接中断会结束本次采集，按配置的重试次数重新建会话。若重试用尽，重新插线、解锁并确认授权，再启动语音。
 
-更新手机组件后重启工作台，无需重新下载模型。新机的 Gateway 安装自检会用合成图和静音检查 JPEG 编码、取帧、有声判断、手机词表及短句判定。默认的 Whisper 自检依次启动桌面和手机子进程，各转写一秒静音。手机端在至少 8 个逻辑核时使用 4 个 CPU 线程，其余情况及桌面端使用 2 个。两条路径都在手机解码线程比较开口前的相邻帧，预览仍显示当前画面。终端报告的 `stats.onset_frames` 统计命中 15 fps 短时缓存的次数，`onset_sharper_frames` 统计其中改选较清晰画面的次数，`onset_max_age_ms` 是这些缓存命中里画面与开口的最大时间差。百炼实际发图数另看 `stats.images_sent`。
+更新手机组件后重启工作台，无需重新下载模型。新机的 Gateway 安装自检会用合成图和静音检查 JPEG 编码、取帧、有声判断、手机词表及短句判定。默认的 Whisper 自检依次启动桌面和手机子进程，各转写一秒静音并显示配置的线程数。手机端在 8–15 个逻辑核时使用 4 个 CPU 线程，至少 16 核时使用 8 个。更少或未知核数及桌面端使用 2 个。两条路径都在手机解码线程比较开口前的相邻帧，预览仍显示当前画面。终端报告的 `stats.onset_frames` 统计命中 15 fps 短时缓存的次数，`onset_sharper_frames` 统计其中改选较清晰画面的次数，`onset_max_age_ms` 是这些缓存命中里画面与开口的最大时间差。百炼实际发图数另看 `stats.images_sent`。
 
 **检查两路的插话与标识核对**。两路都先停声。遇到疑似闲谈时，本地保留确认过的视觉回答，百炼可续播已完整生成的剩余部分。真问题、换物和停词仍可中断。若旁人问了一个完整问题或两个人同时讲话，仍可能误判。这个功能不识别声纹。百炼仍持续接收音频。手机发图前由 Mac 和百炼分别检测开口。两者的语音起点相差不超过半秒，且还在同一句内，才会尝试发送最初选定的画面。超过开口后一秒或语音已提交就放弃这张图。没有发图仍可能产生音频和回复费用。
 
@@ -750,6 +750,8 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 - 本地打开转写时，标识短答走 MiniCPM 原生合成。百炼在精确追问时等语音字幕和当前标识核对后再播，可能多等一会儿。原回答与标识冲突、缺少语音字幕或夹带猜测时，听到的是本机固定中文提示。百炼不再生成第二遍，其他合格回复仍使用原选音色。
 - 若缺少识别器或识别超时，按没有可用标识处理。百炼明确的视觉问题缺图时，客户端会拦下原回答，提示重问。若报告出现 `phone_label_cue_missing` 或 `phone_no_frame_cue_missing`，相应提示只能显示文字。检查“系统设置 → 辅助功能 → 朗读内容或阅读与朗读 → 系统声音”里的普通话 Tingting，并重新运行本节手机安装。确认看到“手机标识识别器与本机提示音已准备”。不用重编译 MiniCPM。
 - 本地报告用 `task_phone_interrupt_queued` 检查是否有连续两句等待判定，用 `task_phone_interrupt_ignored` 和 `task_phone_interrupt_confirmed` 对照保留与换题，用 `task_phone_label_read` 和 `task_phone_label_uncertain` 对照标识。百炼看 `phone_interrupt_resumed`、`phone_background_ignored`、`phone_background_images_sent` 和 `phone_label_blocked`。另用 `phone_images_no_onset` 统计等待本机确认后未发的候选图，用 `phone_visual_no_frame` 统计明确问了视觉问题但缺图的次数。`phone_images_delayed` 记录延后发送的图片数，`phone_image_wait_ms` 是这些图片从收到开口事件到发图累计多等的音频毫秒数。该数不含网络传输和回答时间。以上计数反映程序判定，仍需对照耳机听感和说话人意图。
+
+**检查暂停后是否真的续播**。结束会话后，在终端报告中看 `phone_pause_events` 和 `phone_resume_events`。前者统计已出声的回答因插话暂停的次数，后者要求同一回答重新交付采样。换题或主动喊停也会让前者更大。仅当续播次数大于零时，用 `phone_resume_ms` 除以续播次数得平均毫秒数，最长一次看 `phone_resume_max_ms`。这些时间不含蓝牙传输。百炼的 `phone_interrupt_resumed` 只记录客户端放行，实际交付可能更晚。详见[离线对照](PLAN.md#phone-resume)。
 
 **分析本地漏答**。终端统计中的 `task_phone_visual_questions` 记录已确认的物品、品牌、全景和标识问句数。`task_phone_visual_answered` 只表示取得可用字幕，是否合成完成另看 `task_speech_visual_completed`。没有得到字幕时，`task_phone_visual_superseded_*` 记录被新话轮覆盖的数量，`task_phone_visual_closed_*` 记录会话结束时的数量。后缀表示最后观察到的阶段，可能与实际根因不同。阶段含义见[技术契约](ARCHITECTURE.md)。
 

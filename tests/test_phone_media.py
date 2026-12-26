@@ -9,10 +9,39 @@ import pytest
 
 from src.omni import bailian_protocol
 from src.omni.gateway_client import GatewayCallbacks
+from src.omni.phone_dialogue import PhoneGuard
 from src.omni.phone_media import PhoneDevices
 from src.omni.realtime_protocol import build_input
 from src.omni.task_pipeline import TaskPipeline, VadSegmenter, visual_question_key
 from src.omni.visual_reply import VisualReply
+from src.omni.voice_client import VoiceClient
+
+
+def test_phone_resume_stats_across_audio_blocks_and_sessions():
+    """跨 PCM 块暂停只计一次，重连合并次数、累计等待和最长等待，不复用原音频。"""
+    client = VoiceClient(phone_usb=True)
+    for delay in (.45, .2):
+        now = [2.]
+        device = PhoneDevices(**client.device_kwargs, clock=lambda: now[0])
+        guard = PhoneGuard()
+        guard.protect()
+        frame = np.empty((1200, 1), np.float32)
+        for value in (.1, .2):
+            device.enqueue_complete_reply(np.full(1200, value, np.float32), guard)
+        device.speaker_callback(frame, 1200, None, False)
+        now[0] += .05
+        guard.paused = True
+        device.speaker_callback(frame, 1200, None, False)
+        assert not frame.any() and guard.consumed == 1200
+        now[0] += delay
+        guard.paused = False
+        device.speaker_callback(frame, 1200, None, False)
+        np.testing.assert_array_equal(frame, np.float32(.2))
+        asyncio.run(client._stop_devices(device))
+    stats = client.stats()
+    assert stats["phone_pause_events"] == stats["phone_resume_events"] == 2
+    assert stats["phone_resume_ms"] == 650 and stats["phone_resume_max_ms"] == 450
+    assert stats["played_audio_samples"] == 4800
 
 
 def test_phone_question_uses_frame_at_speech_onset():

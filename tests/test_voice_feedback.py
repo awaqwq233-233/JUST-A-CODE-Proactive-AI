@@ -73,10 +73,11 @@ def test_vocabulary_only_guides_acoustic_decode_and_does_not_rewrite_words():
 
 
 @pytest.mark.parametrize("cores,mobile,expected", [
-    (None, True, 2), (4, True, 2), (7, True, 2), (8, True, 4), (18, True, 4), (18, False, 2),
+    (None, True, 2), (4, True, 2), (7, True, 2), (8, True, 4), (15, True, 4),
+    (16, True, 8), (18, True, 8), (64, True, 8), (18, False, 2),
 ])
 def test_whisper_thread_budget_is_limited_to_mobile(monkeypatch, cores, mobile, expected):
-    """只有满足核数要求的手机会话使用四线程，未知机器回到原预算。"""
+    """手机模式跨过 8 和 16 核时才提高并行度，桌面和未知配置沿用原预算。"""
     monkeypatch.setattr("os.cpu_count", lambda: cores)
     assert worker_threads(mobile) == expected
 

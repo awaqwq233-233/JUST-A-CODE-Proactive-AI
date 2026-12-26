@@ -35,7 +35,8 @@ def test_label_grammar_only_whole_questions(text, fields):
 @pytest.mark.parametrize("text", ["这是什么", "请描述整个画面", "这个是什么牌子的", "停一下",
                                   "具体型号和官方配色呢", "再说一遍", "它怎么用", "慢一点", "你在吗",
                                   "不要说了", "能不能停一下", "请你停一下", "你能不能别说了",
-                                  "你说的是停一下吗", "请问你是不是说了停一下"])
+                                  "你说的是停一下吗", "请问你是不是说了停一下",
+                                  "停一下这个是什么牌子", "你看这个词怎么读", "停止播报这是什么型号"])
 def test_interrupt_questions_and_controls(text):
     """明确插话、停播与改变语速优先。"""
     assert directed_turn(text)
@@ -172,6 +173,48 @@ def test_mobile_ambient_speech_cannot_erase_answer(mobile, during):
     devices.speaker_callback(block, 1200, None, False)
     np.testing.assert_array_equal(block[:, 0], samples[-1200:] if during == "playback" else samples[:1200])
     assert pipe.stats()["phone_interrupt_ignored"] == 1
+    assert devices.phone_pause_events == devices.phone_resume_events == int(during == "playback")
+
+
+@pytest.mark.parametrize("duration_ms", [350, 1750, 6200])
+def test_phone_playback_resumes_without_skipping_then_switches_cleanly(mobile, duration_ms):
+    """短、长旁白都保留采样游标，下一次换题和停播不会把原声放出来或算作续播。"""
+    now = [1.]
+    devices = LiveDevices(None, None, 0, clock=lambda: now[0])
+    pipe = mobile.pipe
+    block = np.empty((1200, 1), dtype=np.float32)
+
+    def tick():
+        """按真实回调大小取声，模拟时钟每次前进 50 ms。"""
+        devices.speaker_callback(block, 1200, None, False)
+        now[0] += .05
+        return block[:, 0]
+
+    mobile.start(b"first")
+    mobile.finish("这是什么")
+    original = pipe.response_guard
+    wave = np.linspace(.1, .9, 6000, dtype=np.float32)
+    devices.enqueue_complete_reply(wave, original)
+    np.testing.assert_array_equal(tick(), wave[:1200])
+    mobile.start(b"background")
+    for _ in range(duration_ms // 50):
+        assert not tick().any()
+    assert original.consumed == 1200 and devices.phone_pause_events == 1
+    mobile.finish("角落里有人走过去", overlap=True)
+    np.testing.assert_array_equal(tick(), wave[1200:2400])
+    mobile.start(b"second")
+    assert not tick().any()
+    mobile.finish("这是什么牌子", overlap=True)
+    assert pipe.turn_jpeg == b"second" and original.is_set()
+    devices.enqueue_complete_reply(-wave, pipe.response_guard)
+    np.testing.assert_array_equal(tick(), -wave[:1200])
+    mobile.start(b"stop")
+    assert not tick().any()
+    mobile.finish("停一下", overlap=True)
+    assert not tick().any() and devices.played_samples == 3600
+    assert devices.phone_pause_events == 3 and devices.phone_resume_events == 1
+    assert devices.phone_resume_ms == devices.phone_resume_max_ms == duration_ms
+    assert not devices.playback_resume_gap_events
 
 
 def test_mobile_new_question_controls_and_invalidation(mobile):
@@ -290,6 +333,7 @@ def test_phone_local_stop_homophone_requires_playing(mobile, overlap):
 
 @pytest.mark.parametrize("text", [
     "停一下这个词怎么写？", "停止播报这四个字怎么读", "“別說了”這三個字怎麼寫？",
+    "听一下这个词什么些", "停一下这个词什么含义", "「停一下」这几个字如何读",
     "听一下这段音乐", "请你不要停一下", "他问你是不是说了停一下", "请你别停，继续说",
     "他问你是不是说了停了一下", "她问我是不是喊过请问一下", "請你別停，繼續講",
     "停一下不是让你停", "别停一下又走啊", "车停一下就走", "停一下" * 5,
