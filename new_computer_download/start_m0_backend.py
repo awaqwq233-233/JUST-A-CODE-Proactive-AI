@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -61,13 +62,23 @@ def check_model_files(directory: Path, files: dict[str, str], verify_sha: bool) 
 
 
 def ensure_free_ports(ports: dict[str, int]) -> None:
-    """确认所有本地端口可绑定，避免接管现有用户服务。"""
+    """区分刚关闭的 TCP 连接与仍在运行的服务，所有探针只绑定、不监听。"""
     for name, port in ports.items():
-        with socket.socket() as probe:
-            try:
+        try:
+            with socket.socket() as probe:
                 probe.bind(("127.0.0.1", port))
-            except OSError as error:
-                raise ValueError(f"端口已占用: {name} {port}") from error
+        except OSError as error:
+            if sys.platform == "darwin" and error.errno == errno.EADDRINUSE:
+                # macOS 下单独复用回环地址可能遮住已有的通配监听。两种绑定都要通过。
+                try:
+                    for host in ("127.0.0.1", "0.0.0.0"):
+                        with socket.socket() as retry:
+                            retry.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                            retry.bind((host, port))
+                except OSError as occupied:
+                    raise ValueError(f"端口已占用: {name} {port}") from occupied
+                continue
+            raise ValueError(f"端口已占用: {name} {port}") from error
 
 
 def prepare_demo_config(demo: Path) -> None:

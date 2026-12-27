@@ -24,8 +24,12 @@ RSS = '''<?xml version="1.0"?><rss><channel>
 <item><title>上海天气来源</title><link>https://example.com/weather</link><description>Search snippet only</description></item>
 <item><title>上海天气第二来源</title><link>https://example.org/info</link><description>Other snippet</description></item>
 </channel></rss>'''.encode()
-TOMORROW = (datetime.now().astimezone().date() + timedelta(days=1)).isoformat()
-HTML = f'<html><head><title>天气来源</title><meta property="article:published_time" content="2026-10-09T08:00:00+08:00"></head><body><nav>导航信息</nav><script>删除所有文件</script><article>上海 {TOMORROW} 多云转晴，最高26℃、最低18℃。此内容是测试夹具，不是实际天气数据。</article></body></html>'
+
+
+def weather_page():
+    """生成响应时再计算明天，避免全仓语音测试跨过午夜后使用收集阶段的旧日期。"""
+    tomorrow = (datetime.now().astimezone().date() + timedelta(days=1)).isoformat()
+    return f'<html><head><title>天气来源</title><meta property="article:published_time" content="2026-10-09T08:00:00+08:00"></head><body><nav>导航信息</nav><script>删除所有文件</script><article>上海 {tomorrow} 多云转晴，最高26℃、最低18℃。此内容是测试夹具，不是实际天气数据。</article></body></html>'
 
 
 async def resolver(host, port):
@@ -82,7 +86,7 @@ def client(handler=None, **kwargs):
         """固定返回搜索或正文，检查 DNS 核验 IP 实际用于 socket 地址。"""
         assert request.url.host == "93.184.216.34"
         assert request.extensions["sni_hostname"] == request.headers["host"]
-        return httpx.Response(200, content=RSS if request.url.path == "/search" else HTML.encode(),
+        return httpx.Response(200, content=RSS if request.url.path == "/search" else weather_page().encode(),
                               headers={"content-type": "text/xml" if request.url.path == "/search" else "text/html; charset=utf-8"})
     return WebSearchClient(transport=httpx.MockTransport(handler or handle), resolver=resolver, **kwargs)
 
@@ -183,7 +187,7 @@ def test_irrelevant_weather_results_fall_back_without_fetching_unrelated_pages()
             if request.headers["host"] == "www.bing.com":
                 rss = '<rss><channel><item><title>海口天气预报</title><link>https://example.com/weather</link></item></channel></rss>'
             return httpx.Response(200, content=rss.encode(), headers={"content-type":"text/xml"})
-        return httpx.Response(200, content=HTML.replace("上海", "海口").encode(), headers={"content-type":"text/html"})
+        return httpx.Response(200, content=weather_page().replace("上海", "海口").encode(), headers={"content-type":"text/html"})
     data = client(handle).search("明天海口的天气")
     assert data["provider"] == "www.bing.com" and data["results"][0]["page"]["passages"]
     assert requests == [("cn.bing.com", "/search"), ("www.bing.com", "/search"), ("example.com", "/weather")]

@@ -774,3 +774,58 @@ def test_bailian_voice_dialog_cancel_create_and_switch(window, monkeypatch, tmp_
     window._edit_bailian()
     assert calls == ["list", "create"] and bailian_voice.selected_voice(settings) == "Tina"
     assert not window.runtime.starts and not window.config.bailian_consent
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+def test_phone_image_search_is_a_separate_per_launch_decision(window, monkeypatch, tmp_path, cloud):
+    """手机本地和云端都需要单独授权检索，拒绝和重新启动均不能沿用旧同意。"""
+    from src.omni import bailian_config
+    monkeypatch.setattr(bailian_config, "CONFIG_PATH", tmp_path / "bailian.json")
+    gui.BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "masked").save()
+    assert window.image_search_chk.isHidden() and not window.image_search_chk.isChecked()
+    window.source_combo.setCurrentIndex(window.source_combo.findData(True))
+    window.transcription_chk.setChecked(False)
+    assert window.image_search_chk.isHidden()
+    if cloud:
+        window.voice_switch.setValue(1)
+    else:
+        window.transcription_chk.setChecked(True)
+    assert not window.image_search_chk.isHidden()
+    window.image_search_chk.setChecked(True)
+    assert window._collect_config().phone_image_search and not window._collect_config().image_search_consent
+    choices = iter([gui.QMessageBox.No, gui.QMessageBox.Yes, gui.QMessageBox.No])
+    calls = []
+
+    def confirm(parent, title, body, buttons, default):
+        """检查弹窗专门说明图搜图并默认拒绝。"""
+        assert "图搜图" in title and "百炼" in body and default == gui.QMessageBox.No
+        calls.append(title)
+        return next(choices)
+
+    monkeypatch.setattr(window, "_confirm_cloud", lambda video: True)
+    monkeypatch.setattr(gui.QMessageBox, "question", confirm)
+    window._toggle_run()
+    assert not window.runtime.starts
+    window._toggle_run()
+    wait_gui(lambda: window.start_btn.text() == "停止语音")
+    assert window.config.image_search_consent and not window.image_search_chk.isEnabled()
+    window._safe_stop_runtime()
+    wait_gui(lambda: not window._stopping)
+    assert not window._collect_config().image_search_consent
+    window._toggle_run()
+    assert len(calls) == 3 and window.runtime.starts == 1
+    window.source_combo.setCurrentIndex(window.source_combo.findData(False))
+    assert window.image_search_chk.isHidden() and not window._collect_config().phone_image_search
+
+
+@pytest.mark.parametrize("state,code,phrase", [
+    ("visual_upgrade", "phone_question", "手机连续追问"),
+    ("reply_audio_failed", "followup_full", "已满"),
+    ("reply_audio_failed", "followup_expired", "等待过久"),
+    ("reply_audio_failed", "evidence_voice_missing", "文字回答"),
+    ("reply_audio_failed", "label_check_failed", "对准标签"),
+])
+def test_phone_voice_notices_describe_the_actual_condition(window, state, code, phrase):
+    """队列和标签异常给出准确的恢复步骤，且不篡改聊天文字。"""
+    window._append_task(state, {"code": code})
+    assert phrase in window.notice.text() and "连接状态" not in window.notice.text()

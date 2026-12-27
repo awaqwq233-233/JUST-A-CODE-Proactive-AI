@@ -127,7 +127,8 @@ class LiveDevices:
                 return
             now = self._clock()
             if now < self._playback_ready_at:
-                if self.pending_output_cancel is None or self.pending_output_cancel is not self._prebuffered_guard:
+                if self.pending_output_cancel is None or (self.pending_output_cancel is not self._prebuffered_guard
+                        and not getattr(self.pending_output_cancel, "prebuffered", False)):
                     self.playback_prebuffer_waits += beginning
                     return
                 self._playback_ready_at = 0
@@ -294,6 +295,8 @@ class LiveDevices:
 
     def release_prebuffer(self, cancellation) -> None:
         """允许已备足音频的当前回复提前起播，旧回复的标记不会放行下一轮。"""
+        if isinstance(cancellation, PhoneGuard):
+            cancellation.prebuffered = True
         self._prebuffered_guard = cancellation
 
     def enqueue_complete_reply(self, samples, cancellation) -> None:

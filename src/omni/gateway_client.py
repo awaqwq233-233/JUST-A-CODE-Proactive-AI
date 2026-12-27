@@ -47,13 +47,16 @@ class GatewayClient(VoiceClient):
                  context_provider=None, device_factory=LiveDevices, retry_limit=3, drain_seconds=8,
                  transcription_enabled=False, whisper_model_dir=None,
                  brain_url="http://127.0.0.1:12345", pipeline_factory=None, task_submitter=None,
-                 memory_provider=None, phone_usb=False, brain_model=MODEL):
+                 memory_provider=None, phone_usb=False, brain_model=MODEL, consent_image_search=False):
         """仅配置客户端，不打开设备；默认在视频会话上限前 60 秒主动重建。"""
         self.url = protocol.gateway_url(url, "video")
         super().__init__(callbacks=callbacks, consent_devices=consent_devices, input_device=input_device,
                          output_device=output_device, camera=camera, video_fps=video_fps,
                          video_enabled=video_enabled, mic_gain=mic_gain, phone_usb=phone_usb,
-                         device_factory=device_factory, session_seconds=session_seconds, retry_limit=retry_limit)
+                         device_factory=device_factory, session_seconds=session_seconds, retry_limit=retry_limit,
+                         consent_image_search=consent_image_search)
+        if consent_image_search and not transcription_enabled:
+            raise ValueError("手机图搜图需要本地转写与视觉问答")
         if not 0 <= drain_seconds <= 10:
             raise ValueError("尾部接收窗口须为 0–10 秒")
         self.ref_audio_path = Path(ref_audio_path or ROOT / "voices/silverwalf_voice.wav")
@@ -67,6 +70,8 @@ class GatewayClient(VoiceClient):
         self._pipeline = None
         self.task_submitter = task_submitter
         self._speech = None
+        self._phone_check = self._phone_guard = None
+        self._remaining_inputs = session_seconds
         self._listening = False
         self._last_assistant_output = 0.0
         self.drain_seconds = drain_seconds
@@ -152,18 +157,138 @@ class GatewayClient(VoiceClient):
                 self._stats["native_audio_samples"] += len(value)
             self.callbacks.on_audio_chunk(value.tobytes())
 
+    async def _identify(self, request, devices):
+        """只核对已确认的开口画面。转写、音画上行和已入队的声音都不等此协程。"""
+        from .phone_labels import CUE, SEARCH_CUE, cue_samples, needs_code_speech
+        from .phone_search import Evidence, identify
+        _, guard, fields, jpeg = request
+        signal = asyncio.Event()
+
+        def cancelled():
+            """每个外发和播报边界检查是否已经停播或断线。"""
+            return self._stop.is_set() or guard.is_set()
+
+        async def notice():
+            """只在查询较慢时播一次固定提示，和最终回答一起响应停播。"""
+            await signal.wait()
+            pcm = await asyncio.to_thread(cue_samples, searching=True)
+            if pcm is not None and not cancelled():
+                self._deliver_output("text", SEARCH_CUE, devices, guard)
+                self._deliver_output("audio", pcm, devices, guard, complete=True)
+                self.count(phone_search_notices=1)
+
+        prompt = asyncio.create_task(notice())
+        try:
+            answer = await identify(fields, jpeg, self.search_settings, self.count, cancelled, signal.set)
+        except Exception:
+            self.count(phone_label_errors=1)
+            answer = Evidence(CUE, {})
+        finally:
+            prompt.cancel()
+            await asyncio.gather(prompt, return_exceptions=True)
+        if not cancelled():
+            self._pipeline.finish_label(request, answer)
+            # 正常短句使用原声。长数字代号需分读，轮换尾部则不再派发原生合成。
+            if self._remaining_inputs < 5 or needs_code_speech(answer.text):
+                label = self._pipeline.take_prepared_reply()
+                if label:
+                    await self._finish_label_audio(label, devices)
+
+    async def _finish_label_audio(self, label, devices):
+        """特殊代号或轮换尾部用本机朗读已核验的结果，和原声共用唯一声卡队列。"""
+        from .phone_labels import CUE, NO_FRAME_CUE, cue_samples, spoken_evidence
+        sequence, text, guard = label
+        if guard.is_set() or self._stop.is_set():
+            return
+        self._deliver_output("text", text, devices, guard)
+        if text in (CUE, NO_FRAME_CUE):
+            pcm = await asyncio.to_thread(cue_samples, missing_frame=text == NO_FRAME_CUE)
+        else:
+            pcm = await asyncio.to_thread(spoken_evidence, text)
+        if guard.is_set() or self._stop.is_set():
+            return
+        tail = self._remaining_inputs < 5
+        if pcm is not None:
+            self._deliver_output("audio", pcm, devices, guard, complete=True)
+            self.count(**{"phone_label_tail_replies" if tail else "phone_code_replies": 1})
+        elif not tail:
+            self.count(phone_code_voice_failed=1)
+            self._speech.offer_reply(f"visual:{sequence}:short", text, guard)
+            return
+        else:
+            self.callbacks.on_task_event("reply_audio_failed", {"code": "evidence_voice_missing"})
+        guard.generating = False
+
+    async def _speak_count(self, prepared, devices):
+        """在后台生成有界长数列，失败时保留本地原声路径，不阻塞收发和停播。"""
+        from .phone_labels import spoken_count
+        sequence, text, guard = prepared
+        pcm = await asyncio.to_thread(spoken_count, text)
+        if guard.is_set() or self._stop.is_set():
+            return
+        if pcm is None:
+            self.count(phone_count_voice_failed=1)
+            self._speech.offer_reply(f"visual:{sequence}:short", text, guard)
+            return
+        self._deliver_output("audio", pcm, devices, guard, complete=True)
+        self.count(phone_count_samples=len(pcm))
+        guard.generating = False
+
+    def _offer_caption(self, identifier, caption, devices, guard):
+        """同一回答只展示并派发一次，停播或断线后的识别结果不再使用。"""
+        if guard.is_set() or self._stop.is_set():
+            return
+        self._deliver_output("text", caption, devices, guard)
+        self._speech.offer_reply(identifier, caption, guard)
+        self.count(visual_captions=1)
+
+    async def _check_brand(self, identifier, caption, jpeg, devices, guard):
+        """本地原答未读出品牌时只复查原图。两处一致才报告印字，不调用联网检索。"""
+        from .phone_labels import read_labels
+        reading = await asyncio.to_thread(read_labels, jpeg)
+        if guard.is_set() or self._stop.is_set():
+            return
+        if brand := getattr(reading, "brand", ""):
+            caption = f"看到了{brand}的标识。"
+            self.count(phone_brand_read=1)
+        self._offer_caption(identifier, caption, devices, guard)
+
+    def _poll_phone(self, devices):
+        """按顺序分派型号核对或数字朗读。每次只有一个在途任务，取消旧答后不得继续发图。"""
+        self._pipeline.advance_phone()
+        if self._phone_check is not None:
+            if self._phone_check.done():
+                if not self._phone_check.cancelled():
+                    self._phone_check.result()
+                self._phone_check = self._phone_guard = None
+            elif self._phone_guard.is_set():
+                self._phone_check.cancel()
+        if self._phone_check is not None:
+            return
+        request = self._pipeline.take_label_request()
+        if request:
+            self._phone_guard = request[1]
+            self._phone_check = asyncio.create_task(self._identify(request, devices))
+            return
+        prepared = self._pipeline.take_prepared_reply()
+        if prepared:
+            from .phone_labels import is_long_count
+            sequence, text, guard = prepared
+            self._deliver_output("text", text, devices, guard)
+            if is_long_count(text):
+                self._phone_guard = guard
+                self._phone_check = asyncio.create_task(self._speak_count(prepared, devices))
+            else:
+                self._speech.offer_reply(f"visual:{sequence}:short", text, guard)
+
     async def _receive(self, ws, devices, costs, gate=None, visual=None) -> str:
         """独立收取文本和原生音频；忽略视频双工中非可靠的 response.done。"""
         from .response_gate import ResponseGate
         gate = gate or ResponseGate(self._pipeline, self.callbacks, request_listen=self._listen_requested.set)
         gate_counts = Counter()
         while True:
-            if self.phone_usb and self._speech is not None and self._pipeline is not None:
-                label = self._pipeline.take_label_reply()
-                if label:
-                    sequence, text, guard = label
-                    self._deliver_output("text", text, devices, guard)
-                    self._speech.offer_reply(f"visual:{sequence}:label", text, guard)
+            if self.phone_usb and self._remaining_inputs and self._speech is not None and self._pipeline is not None:
+                self._poll_phone(devices)
             if self._speech is not None and hasattr(self._pipeline, "take_greeting"):
                 greeting = self._pipeline.take_greeting()
                 if greeting:
@@ -190,6 +315,8 @@ class GatewayClient(VoiceClient):
                     if job:
                         self._deliver_output("audio", np.concatenate(job.pcm), devices,
                                              job.cancellation, complete=True)
+                        if self.phone_usb:
+                            job.cancellation.generating = False
                 continue
             if event["type"] == "visual.reply" and visual is not None:
                 empty = (event.get('state') == 'empty' and visual.pending == event.get('id')
@@ -197,11 +324,16 @@ class GatewayClient(VoiceClient):
                          and time.monotonic() - visual.last_request <= 12)
                 caption = visual.caption(event)
                 if caption and not self._stop.is_set():
-                    self._deliver_output("text", caption, devices, visual.guard)
                     gate.responded = True
-                    self._speech.offer_reply(event["id"], caption, visual.guard)
-                    with self._lock:
-                        self._stats["visual_captions"] += 1
+                    if (self.phone_usb and caption == "看不清品牌。" and visual.kind == "brand"
+                            and not visual.subject and visual.request_jpeg and self._remaining_inputs >= 10
+                            and self._phone_check is None and not visual.guard.is_set()):
+                        self._phone_guard = visual.guard
+                        self._phone_guard.protect()
+                        self._phone_check = asyncio.create_task(self._check_brand(
+                            event["id"], caption, visual.request_jpeg, devices, visual.guard))
+                    else:
+                        self._offer_caption(event["id"], caption, devices, visual.guard)
                 elif empty and not self._stop.is_set() and not visual.guard.is_set():
                     if not visual.retry_empty and not gate.notified:
                         gate.notified = True
@@ -290,6 +422,10 @@ class GatewayClient(VoiceClient):
                         self._pipeline.begin_session()
                         if self.phone_usb:
                             self._pipeline.frame_at = devices.frame_at
+                            support = (created.get("capabilities") or {}).get("phone_question")
+                            self._pipeline.phone_question_enabled = type(support) is int and support == 1
+                            if not self._pipeline.phone_question_enabled:
+                                self.callbacks.on_task_event("visual_upgrade", {"code": "phone_question"})
                         devices.audio_tap = self._pipeline.offer_audio
                     await self._start_devices(devices)
                     with self._lock:
@@ -308,6 +444,7 @@ class GatewayClient(VoiceClient):
                     self.callbacks.on_state("ready")
                     self._ready.set()
                     stream_start = None
+                    self._remaining_inputs = self.session_seconds
                     for index in range(self.session_seconds):
                         if self._memory_refresh.is_set():
                             break
@@ -341,9 +478,10 @@ class GatewayClient(VoiceClient):
                             self._listen_requested.clear()
                             fields["force_listen"] = True
                         elif self._speech is not None:
+                            playback_idle = (devices.playback.empty() and not len(devices.pending_output)
+                                             and time.monotonic() >= getattr(devices, "playback_active_until", 0))
                             idle = (self._listening and time.monotonic() - self._last_assistant_output >= .3
-                                    and devices.playback.empty() and not len(devices.pending_output)
-                                    and time.monotonic() >= getattr(devices, "playback_active_until", 0))
+                                    and (self.phone_usb or playback_idle))
                             speech = self._speech.next_input(idle, self.session_seconds - index)
                             if speech is not None and not self._stop.is_set():
                                 fields["task_speech"] = speech
@@ -360,6 +498,7 @@ class GatewayClient(VoiceClient):
                                     or self._pipeline.response_state()[1] == "block"):
                                 # 已接管的话轮和未确认输入只需聆听，不生成第二条环境旁白。
                                 fields["force_listen"] = True
+                        self._remaining_inputs = self.session_seconds - index - 1
                         message = protocol.build_input(chunk, jpeg)
                         message["input"].update(fields)
                         await ws.send(json.dumps(message))
@@ -368,7 +507,9 @@ class GatewayClient(VoiceClient):
                             self._stats["send_lateness_max_ms"] = max(
                                 self._stats["send_lateness_max_ms"],
                                 (time.monotonic() - stream_start - index) * 1000)
-                    if self._pipeline is not None:
+                    self._remaining_inputs = 0
+                    # 自然轮换保留手机已入队的尾音。用户按停止或连接失败仍由失效路径立即撤销。
+                    if self._pipeline is not None and not self.phone_usb:
                         self._pipeline.invalidate()
                     self.callbacks.on_state("reconnecting", {"capture_paused": True})
                     await asyncio.to_thread(devices.finish_input)
@@ -379,9 +520,16 @@ class GatewayClient(VoiceClient):
                             raise RuntimeError("Gateway 在主动关闭前意外结束")
                     await self._close_session(ws, receiver, "session_rotation")
                     closed = True
-                    deadline = time.monotonic() + 5
-                    while (not devices.playback.empty() or len(devices.pending_output)) and time.monotonic() < deadline:
-                        await asyncio.sleep(0.1)
+                    if self._phone_check is not None and not self._phone_guard.is_set():
+                        await asyncio.wait({self._phone_check}, timeout=40)
+                        if self._phone_check.done() and not self._phone_check.cancelled():
+                            self._phone_check.result()
+                    deadline = time.monotonic() + (28 if self.phone_usb else 5)
+                    while time.monotonic() < deadline and not self._stop.is_set():
+                        if (devices.playback.empty() and not len(devices.pending_output)
+                                and not self.playing_now()):
+                            break
+                        await asyncio.sleep(.05)
                     with self._lock:
                         self._stats["sessions_completed"] += 1
                 finally:
@@ -407,6 +555,10 @@ class GatewayClient(VoiceClient):
                             if not receiver.done():
                                 receiver.cancel()
                             await asyncio.gather(receiver, return_exceptions=True)
+                        if self._phone_check is not None:
+                            self._phone_check.cancel()
+                            await asyncio.gather(self._phone_check, return_exceptions=True)
+                            self._phone_check = self._phone_guard = None
         finally:
             if self._pipeline is not None:
                 self._pipeline.invalidate()
@@ -419,6 +571,10 @@ class GatewayClient(VoiceClient):
         """拥有旁路完整生命周期；CPU 就绪后才允许开启生产采集。"""
         if not self.consent_devices:
             raise ValueError("须明确同意使用摄像头、麦克风并戴好耳机")
+        if self.consent_image_search:
+            from .bailian_config import BailianConfig
+            self.search_settings = BailianConfig.load()
+            self.search_settings.validate()
         pending = None
         try:
             if self.transcription_enabled:

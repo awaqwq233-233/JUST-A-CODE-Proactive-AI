@@ -16,17 +16,26 @@ from .backend_control import BackendController, load_profile, save_profile
 from .bailian_config import BailianConfig
 from .desktop_runtime import DesktopRuntime
 from .gateway_client import ROOT
-from .dialogue import voice_event
+from .dialogue import voice_event, voice_notice
 
 
-def settings_for_start(config, changes, selected, consent):
+def settings_for_start(config, changes, selected, consent, image_consent=False):
     """以运行时实际授权的型号为准，拒绝使用过期界面状态启动云端会话。"""
-    allowed = set(asdict(config)) - {'brain_model', 'gateway_consent_devices', 'bailian_consent', 'omni_enabled'}
+    allowed = set(asdict(config)) - {'brain_model', 'gateway_consent_devices', 'bailian_consent',
+                                     'image_search_consent', 'omni_enabled'}
     values = {key: value for key, value in changes.items() if key in allowed}
-    cfg = replace(config, **values, brain_model=selected, gateway_consent_devices=True, bailian_consent=False)
+    cfg = replace(config, **values, brain_model=selected, gateway_consent_devices=True, bailian_consent=False,
+                  image_search_consent=False)
     if cfg.gateway_phone_usb:
         cfg.gateway_input_device = None
         cfg.omni_video_enabled = True
+    if cfg.phone_image_search:
+        if cfg.phone_image_search is not True or not cfg.gateway_phone_usb or image_consent is not True:
+            raise ValueError('需单独确认本次手机图搜图授权')
+        if cfg.omni_backend == "gateway" and not cfg.gateway_transcription_enabled:
+            raise ValueError('图搜图需要开启本地转写与视觉问答')
+        BailianConfig.load().validate()
+        cfg.image_search_consent = True
     if cfg.omni_backend == 'bailian':
         if consent is not True:
             raise ValueError('需确认本次音画传输')
@@ -98,7 +107,7 @@ class MacHost(QObject):
     def __init__(self, config, *, auto_probe=True):
         """只建立本机管线，不读密钥、不申请设备权限。"""
         super().__init__()
-        self.config = replace(config, brain_model=MODEL, bailian_consent=False)
+        self.config = replace(config, brain_model=MODEL, bailian_consent=False, image_search_consent=False)
         self.profile = load_profile()
         self.runtime = DesktopRuntime(on_state_change=lambda running: self.event.emit('_running', running))
         self.runtime.brain_url = config.gateway_brain_url
@@ -207,7 +216,8 @@ class MacHost(QObject):
         if detail.get('website'):
             self.event.emit('websites', detail['website'])
         if voice_event(state, detail) or state.startswith('speech_'):
-            self.event.emit('log', '语音 · ' + state + ' ' + str(detail.get('code', '')))
+            message = voice_notice(state, detail) or state + ' ' + str(detail.get('code', ''))
+            self.event.emit('log', '语音 · ' + message)
             return
         if state.startswith('memory_') and not detail.get('answer'):
             return
@@ -292,7 +302,8 @@ class MacHost(QObject):
             from src.brain.lm_studio import LMStudioClient
             self.runtime.brain_url = LMStudioClient(msg['url'].strip()).base_url
         elif cmd == 'start':
-            cfg = settings_for_start(self.config, msg['config'], self.runtime.brain_model, msg.get('consent'))
+            cfg = settings_for_start(self.config, msg['config'], self.runtime.brain_model, msg.get('consent'),
+                                     msg.get('imageConsent'))
             if cfg.omni_backend == 'gateway' and self.backend.state not in {'ready', 'external'}:
                 raise ValueError('请先启动本地后端并等待就绪')
             if cfg.omni_video_enabled and not cfg.gateway_phone_usb:
@@ -423,8 +434,10 @@ class MacHost(QObject):
             self.encoder.submit(self.encode, client)
         stats = client.stats() if client else {}
         seconds = stats.get('audio_blocks_sent', 0) // 10 if self.config.omni_backend == 'bailian' else stats.get('chunks_sent', 0)
+        phone = bool(live and self.config.gateway_phone_usb and callable(getattr(client, "playing_now", None)))
         state = dict(phase=self.phase, state=runtime.state, backend=self.backend.state, owned=self.backend.owned,
-                     speaking=ctx.is_speaking, thinking=ctx.is_thinking, listening=ctx.is_listening,
+                     speaking=client.playing_now() if phone else ctx.is_speaking, thinking=ctx.is_thinking,
+                     listening=phone or ctx.is_listening,
                      level=min(1, max(0, client.get_latest_mic_level() / .15)) if live else 0, seconds=seconds)
         if self.last_state != state:
             self.send('state', state)

@@ -24,7 +24,7 @@ from src.omni.bailian_config import BailianConfig, MODEL
 from src.omni import bailian_voice
 from src.utils.context import SharedContext
 
-from src.omni.dialogue import voice_event
+from src.omni.dialogue import voice_event, voice_notice
 from src.omni.workbench import (LIGHT_QSS, ConversationLog, ModelSlider, Reveal, RoundedVideoLabel,
                                 glyph, panel, set_icon)
 
@@ -689,6 +689,11 @@ class MainWindow(QMainWindow):
         voice_page.addWidget(self.local_voice_panel)
         self.transcription_chk = QCheckBox("本地转写与电脑任务")
         self.transcription_chk.setChecked(self.config.gateway_transcription_enabled)
+        self.image_search_chk = QCheckBox("型号看不清时用百炼图搜图")
+        self.image_search_chk.setToolTip("本次启动单独授权，额外上传开口画面中央区域，可能计费。")
+        self.transcription_chk.toggled.connect(self._sync_source_controls)
+        self._controls.append(self.image_search_chk)
+        voice_page.insertWidget(0, self.image_search_chk)
         self._controls.append(self.transcription_chk)
         speech.addWidget(self.transcription_chk)
         speech.addWidget(self._label("开启转写后，问候和物品问题使用单句回答。", "hint", True))
@@ -737,6 +742,7 @@ class MainWindow(QMainWindow):
         for widget in (self.input_device_combo, self.camera_spin, self.video_enabled_chk):
             widget.setEnabled(self.source_combo.isEnabled() and not phone)
         self.video_enabled_chk.setVisible(not phone)
+        self.image_search_chk.setVisible(bool(phone and (cloud or self.transcription_chk.isChecked())))
         self.transcription_chk.setText("本地转写与视觉问答" if phone else "本地转写与电脑任务")
         self.transcription_chk.setToolTip("按开口时的手机画面回答视觉问题" if phone else "开启本地转写及受限电脑任务")
         if hasattr(self, "backend"):
@@ -1000,11 +1006,6 @@ class MainWindow(QMainWindow):
         labels.update(action_dispatched="启动请求已提交，正在核验结果", submitted="请求已提交，执行记录已保存",
                       partial="部分搜索结果已保存", failed="任务未完成，执行记录已保存")
         labels["transcription_rejected"] = "未确认"
-        labels["conversation_waiting"] = "已识别，暂未收到回复"
-        labels["playback_stopped"] = "已停止当前播报"
-        labels["visual_upgrade"] = "当前后端缺少物品聚焦能力，请更新并重编译后端"
-        labels["visual_unclear"] = "这一帧没有取得清楚的描述"
-        labels["reply_audio_failed"] = "本句未能播报，文字回答仍可查看"
         labels.update(no_answer="未取得答案，查询记录已保存", needs_input="需要补充信息", deferred="等待云端接入，尚未提交")
         if detail.get("purpose") == "clarification":
             labels.update(speech_queued="追问等待播报", speech_sent="正在准备追问语音", speech_started="原生追问语音处理中",
@@ -1031,8 +1032,9 @@ class MainWindow(QMainWindow):
                        response_wait_timeout="等待转写超时，普通回复未播放",
                        conversation_no_response="感知模型尚未返回内容；追问时可补充上一句主题",
                        response_buffer_full="等待转写时回复超限，普通回复未播放")
-        message = labels.get(state, state)
-        if detail.get("code"):
+        notice = voice_notice(state, detail)
+        message = notice or labels.get(state, state)
+        if not notice and detail.get("code"):
             message += "：" + reasons.get(detail["code"], "请查看连接状态")
         if state == "transcription_rejected" and detail.get("reason"):
             quality = {"low_confidence":"识别置信度不足", "no_speech":"有效人声不足",
@@ -1265,6 +1267,8 @@ class MainWindow(QMainWindow):
         """用单个状态胶囊表达启停、重连和听说阶段。"""
         cloud = self.voice_switch.currentData() == "bailian"
         state = getattr(self.runtime, "state", "ready" if self.runtime.running else "stopped")
+        client = self.runtime.omni_client
+        phone = bool(getattr(client, "phone_usb", False) and callable(getattr(client, "playing_now", None)))
         labels = {"connecting": "连接中", "reconnecting": "重连中 · 采集暂停", "ready": "聆听中",
                   "closed": "会话已关闭", "error": "连接异常", "stopped": "已停止"}
         if self._stopping:
@@ -1275,8 +1279,8 @@ class MainWindow(QMainWindow):
             text = "启动中"
         elif self.runtime.running:
             text = labels.get(state, "聆听中")
-            if state == "ready" and self.context.is_speaking:
-                text = "正在回应"
+            if state == "ready" and (client.playing_now() if phone else self.context.is_speaking):
+                text = "正在回应 · 也在听" if phone else "正在回应"
             if state == "ready" and self.context.is_thinking:
                 text = "大脑正在处理"
         else:
@@ -1301,7 +1305,6 @@ class MainWindow(QMainWindow):
         if hint != self.console.hint:
             self.console.hint = hint
             self.console.viewport().update()
-        client = self.runtime.omni_client
         level = client.get_latest_mic_level() if client and active else 0
         percent = int(min(1., max(0., level)/.15)*100)
         if self.mic_bar.value() != percent:
@@ -1320,7 +1323,10 @@ class MainWindow(QMainWindow):
             self.video_label.clear()
         video = self.source_combo.currentData() or self.video_enabled_chk.isChecked()
         cloud_label = "百炼 · 语音和开口帧" if video else "百炼 · 仅发送语音"
-        self.privacy_label.setText(cloud_label if cloud else "原始音视频不保存")
+        private = cloud_label if cloud else "原始音视频不保存"
+        if self.runtime.running and getattr(client, "consent_image_search", False):
+            private = "百炼 · 语音、开口帧和图搜图" if cloud else "本地语音 · 百炼图搜图"
+        self.privacy_label.setText(private)
         self.camera_hint.setText("640 × 480" if video else "仅语音")
         if self.video_label.pixmap().isNull():
             self.video_label.setText("启动语音后显示画面" if video else "摄像头已关闭")
@@ -1356,6 +1362,13 @@ class MainWindow(QMainWindow):
                 voice = Path(config.omni_ref_audio)
                 if not (voice if voice.is_absolute() else ROOT/voice).is_file():
                     raise ValueError("参考音频文件不存在")
+            if config.phone_image_search:
+                from src.omni.phone_search import CONSENT
+                BailianConfig.load().validate()
+                if QMessageBox.question(self, "本次允许百炼图搜图？", CONSENT,
+                                       QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return
+                config.image_search_consent = True
             if config.omni_video_enabled and not config.gateway_phone_usb:
                 from src.omni.media import request_camera_permission
                 request_camera_permission(config.gateway_camera)
@@ -1498,6 +1511,9 @@ class MainWindow(QMainWindow):
         return replace(self.config, omni_enabled=True, omni_backend=self.voice_switch.currentData(),
             brain_model=self.brain_switch.currentData(),
             bailian_consent=False,
+            phone_image_search=bool(self.source_combo.currentData() and self.image_search_chk.isChecked()
+                                    and (self.transcription_chk.isChecked() or self.voice_switch.currentData() == "bailian")),
+            image_search_consent=False,
             gateway_consent_devices=True, gateway_phone_usb=self.source_combo.currentData(),
             gateway_input_device=self.input_device_combo.currentData(),
             gateway_output_device=self.output_device_combo.currentData(),

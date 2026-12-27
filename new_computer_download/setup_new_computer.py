@@ -571,6 +571,10 @@ def step_m0(args):
          "preview.note(dict(event_id='b', content_index=0, text='不用停', stash='这是什么'), 400); "
          "assert not preview.possible and not preview.confirmed; "
          "assert session_options()['audio']['output']['format']['sample_rate'] == 24000; "
+         "vad = session_options()['turn_detection']; "
+         "assert vad['create_response'] is True and vad['interrupt_response'] is False; "
+         "from src.omni.phone_search import result_from_response, search_note; "
+         "assert result_from_response({}) == ('', 'invalid') and '图搜图' in search_note({}); "
          "from src.omni.bailian_voice import reference_wav; "
          "assert session_options()['audio']['output']['voice'] == 'Tina'; "
          "from PySide6.QtWidgets import QApplication; from PySide6.QtSvg import QSvgRenderer; import gui, main; "
@@ -611,7 +615,10 @@ def step_m0(args):
          "from src.omni.response_gate import ResponseGate; "
          "from src.omni.task_pipeline import conversation_retry_key, phone_stop_review_target; "
          "from src.omni.dialogue import focused_question, greeting_answer, playback_stop; "
-         "from src.omni.phone_dialogue import directed_turn, visual_turn; "
+         "from src.omni.phone_dialogue import directed_turn, visual_turn, label_fields, spoken_question, PhoneGuard; "
+         "assert label_fields('请帮我上网查一下型号') == ('model',) and not label_fields('这是什么牌子'); "
+         "assert spoken_question('你几岁了呢') and not spoken_question('请你打开计算器'); "
+         "g = PhoneGuard(); g.protect(); g.reviewing = True; assert g.preparing() and not g.paused; "
          "assert visual_turn('你看到的是什么') and focused_question('这是个什么东西') == ('object',''); "
          "assert playback_stop('別說了') and not directed_turn('停一下这个词怎么写'); "
          "assert focused_question('这是什么牌子的杯子') == ('brand','杯子') and greeting_answer('你在吗'); "
@@ -651,7 +658,7 @@ def step_m0(args):
     log(f"GUI 启动：{m0_python} {os.path.join(PROJECT_ROOT, 'main.py')} --gateway --gui")
     log("在「百炼配置」保存凭据后可管理实时音色，默认 Tina。安装器只在本机校验银狼参考音。启用本地语音须按 docs/INSTALL.md 配置模型并启动固定后端。")
     log("音色前端资源安装：prepare_native_voice.py --model-dir <GGUF目录>/voice-frontend --download-models --self-test")
-    log("物品及品牌问答需要 visual_focus=1。旧机器停止后端后，用项目 Python 运行 new_computer_download/update_native_backend.py --build。")
+    log("手机物品、品牌及连续短问答需要 visual_focus=1、phone_question=1。旧机器停止后端后，用项目 Python 运行 new_computer_download/update_native_backend.py --build。")
     log(f"Qwen 独立只读验证：{m0_python} {os.path.join(PROJECT_ROOT, 'verify_toolcall.py')}")
     if not args.skip_transcription_model:
         prepared = run_cmd([m0_python, os.path.join(SCRIPT_DIR, "prepare_transcription.py"),

@@ -22,10 +22,10 @@ DEST = ROOT / ".cache/phone" / BUNDLE
 
 
 def prepare_labels():
-    """从仓库的固定源码构建 Vision 小工具和两条系统提示，不下载资源、不打开设备。"""
+    """构建 Vision 小工具，用已知的合成型号确认识别路径真实可用。"""
     sys.path.insert(0, str(ROOT))
     try:
-        from src.omni.phone_labels import SOURCE, CUE, NO_FRAME_CUE, asset_dir
+        from src.omni.phone_labels import SOURCE, CUE, NO_FRAME_CUE, SEARCH_CUE, asset_dir
     finally:
         sys.path.pop(0)
     if hashlib.sha256(SOURCE.read_bytes()).hexdigest() != LOCK["label_reader_sha256"]:
@@ -34,13 +34,21 @@ def prepare_labels():
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as work:
         binary = Path(work) / "read-labels"
-        cues = {Path(work) / "cue.caf": CUE, Path(work) / "no-frame.caf": NO_FRAME_CUE}
+        cues = {Path(work) / "cue.caf": CUE, Path(work) / "no-frame.caf": NO_FRAME_CUE,
+                Path(work) / "search.caf": SEARCH_CUE}
         subprocess.run(["/usr/bin/xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "5",
                         "-module-cache-path", target.parent / "modules", SOURCE, "-o", binary],
                        check=True, timeout=120)
         probe = subprocess.run([binary], input=b"", capture_output=True, timeout=8)
         if probe.returncode != 2 or probe.stdout:
             raise ValueError("手机标识识别器自检失败")
+        try:
+            positive = subprocess.run([binary, "--self-test"], stdin=subprocess.DEVNULL,
+                                      capture_output=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            raise ValueError("Vision 合成型号识别超时，请检查 macOS 图像服务后重试手机安装") from None
+        if positive.returncode or not positive.stdout:
+            raise ValueError(f"Vision 未读对内置测试型号，识别器退出码 {positive.returncode}")
         for cue, phrase in cues.items():
             subprocess.run(["/usr/bin/say", "-v", "Tingting", "-o", cue, "--data-format=LEI16@24000", phrase],
                            check=True, timeout=15)
@@ -66,7 +74,7 @@ def install(dry_run=False):
     """校验官方或离线归档，在同一文件系统内一次性发布完整安装。"""
     if dry_run:
         print(f"手机桥接 5.0.1（macOS arm64）→ {DEST}；SHA256 {ARCHIVE_SHA}")
-        print("本机 swiftc 构建 Vision 标识识别器，say 生成标识和缺图两条固定中文提示音，不录音或播放。")
+        print("本机 swiftc 构建 Vision 识别器并核对合成型号，say 生成标识、缺图与检索提示音，不录音或播放。")
         return
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise SystemExit("手机桥接当前支持 macOS Apple Silicon")

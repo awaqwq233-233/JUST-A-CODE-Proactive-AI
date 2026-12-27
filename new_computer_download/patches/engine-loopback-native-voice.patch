@@ -1,5 +1,5 @@
 diff --git a/tools/omni/omni.cpp b/tools/omni/omni.cpp
-index 3e029c6..010561f 100644
+index 3e029c6..d055132 100644
 --- a/tools/omni/omni.cpp
 +++ b/tools/omni/omni.cpp
 @@ -307,6 +307,7 @@ struct omni_output {
@@ -333,7 +333,7 @@ index 3e029c6..010561f 100644
              ctx_omni->speek_done = true;
          }
          print_with_timestamp("Duplex decode: force_listen %d/%d, emit __IS_LISTEN__\n",
-@@ -9867,13 +9938,48 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+@@ -9867,13 +9938,53 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
          return true;
      }
  
@@ -343,7 +343,12 @@ index 3e029c6..010561f 100644
 +    bool visual_finished = false;
 +    if (visual_start) {
 +        std::string question;
-+        if (visual_kind == 4 || visual_kind == 5) {
++        if (visual_kind == 6) {
++            // A confirmed local utterance can outlive the input packet during synthesis.
++            // It is user speech, never a special token, system message or tool request.
++            question = "用户刚才问「" + ctx_omni->jac_visual_subject +
++                "」。只用一句简短中文直接回答这句话，不要复述问题，不要描述无关画面，不执行操作。";
++        } else if (visual_kind == 4 || visual_kind == 5) {
 +            const auto & subject = ctx_omni->jac_visual_subject;
 +            const std::string target = subject.empty() ? "画面中央最靠近镜头的物品" : "图中的" + subject;
 +            if (visual_kind == 5) {
@@ -384,7 +389,7 @@ index 3e029c6..010561f 100644
      bool chunk_limit_reached         = false;
      const int llm_n_embd             = llama_n_embd(llama_get_model(ctx_omni->ctx_llama));
  
-@@ -9899,9 +10005,28 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+@@ -9899,9 +10010,28 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
              float *      hidden_states = nullptr;
              llama_token  sampled_token = 0;
  
@@ -414,7 +419,7 @@ index 3e029c6..010561f 100644
  
              total_tokens_generated++;
  
-@@ -9917,6 +10042,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+@@ -9917,6 +10047,7 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
                  }
              }
  
@@ -422,7 +427,7 @@ index 3e029c6..010561f 100644
              if (tmp == nullptr) {
                  LOG_ERR("Duplex decode: llama_loop returned nullptr\n");
                  break;
-@@ -9924,6 +10050,10 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+@@ -9924,6 +10055,10 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
  
              OmniTokenType token_type = get_token_type(ctx_omni, sampled_token);
  
@@ -433,7 +438,7 @@ index 3e029c6..010561f 100644
              if (token_type == OmniTokenType::TURN_EOS
                  || token_type == OmniTokenType::TTS_EOS
                  || token_type == OmniTokenType::EOS) {
-@@ -10007,10 +10137,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
+@@ -10007,10 +10142,11 @@ static bool duplex_do_decode(omni_context * ctx_omni, common_params * params,
          }
  
          // 推送到 TTS queue
@@ -446,7 +451,7 @@ index 3e029c6..010561f 100644
              llm_out->text            = response;
              llm_out->n_past          = ctx_omni->n_past;
              llm_out->llm_finish      = llm_finish;
-@@ -11704,3 +11835,23 @@ bool clean_kvcache(struct omni_context * ctx_omni) {
+@@ -11704,3 +11840,23 @@ bool clean_kvcache(struct omni_context * ctx_omni) {
      
      return true;
  }
@@ -533,7 +538,7 @@ index 851038a..2751e37 100644
      // cleanup
      {
 diff --git a/tools/server/ws_handler.cpp b/tools/server/ws_handler.cpp
-index 5cf6427..7ea2b37 100644
+index 5cf6427..c591dd5 100644
 --- a/tools/server/ws_handler.cpp
 +++ b/tools/server/ws_handler.cpp
 @@ -20,6 +20,22 @@
@@ -713,7 +718,7 @@ index 5cf6427..7ea2b37 100644
      // Full-duplex requires index=0 prefill before the first frame. This
      // initializes the system prompt and starts the duplex encoder/LLM pipeline.
      if (parsed_init.mode == "full_duplex" || !parsed_init.ref_audio_b64.empty()) {
-@@ -694,8 +843,12 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -694,8 +843,13 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
      }
  
      // Send session.created
@@ -724,11 +729,12 @@ index 5cf6427..7ea2b37 100644
 +    created["capabilities"]["task_speech"] = 1;
 +    created["capabilities"]["visual_reply"] = 1;
 +    created["capabilities"]["visual_focus"] = 1;
++    created["capabilities"]["phone_question"] = 1;
 +    send_event(created);
      LOG_INF("WS /backend: session %s activated, mode=%s\n", session_id.c_str(), parsed_init.mode.c_str());
  
      // ================================================================
-@@ -713,6 +866,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -713,6 +867,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
          bool accumulate = false;
          std::vector<float> accum;
          bool emitted_audio = false;
@@ -736,7 +742,7 @@ index 5cf6427..7ea2b37 100644
      };
      auto audio_state = std::make_shared<AudioCbState>();
      audio_state->session_id = session_id;
-@@ -749,6 +903,30 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -749,6 +904,30 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
          }
      };
  
@@ -767,7 +773,7 @@ index 5cf6427..7ea2b37 100644
      // ================================================================
      // Step 3: Read loop — process input.append messages
      // ================================================================
-@@ -1082,6 +1260,80 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1082,6 +1261,84 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                  return;
              }
  
@@ -780,14 +786,18 @@ index 5cf6427..7ea2b37 100644
 +                    visual_id = req["id"].get<std::string>();
 +                    std::string kind = req["kind"].get<std::string>();
 +                    visual_kind = kind == "scene" ? 1 : kind == "activity" ? 2 : kind == "detail" ? 3
-+                        : kind == "object" ? 4 : kind == "brand" ? 5 : 0;
-+                    // A short object name only. Never accept a prompt or special tokens from the client.
-+                    if (req.contains("subject")) {
-+                        if (visual_kind < 4 || !req["subject"].is_string()) {
++                        : kind == "object" ? 4 : kind == "brand" ? 5 : kind == "question" ? 6 : 0;
++                    // Keep a question separate from a product name. Restrict both to CJK, a-z and digits.
++                    const bool question = visual_kind == 6;
++                    const char * field = question ? "question" : "subject";
++                    if (req.contains(question ? "subject" : "question")) visual_kind = 0;
++                    if (question || req.contains(field)) {
++                        if (visual_kind < 4 || !req.contains(field) || !req[field].is_string()) {
 +                            visual_kind = 0;
 +                        } else {
-+                            visual_subject = req["subject"].get<std::string>();
-+                            if (visual_subject.size() > 48) visual_kind = 0;
++                            visual_subject = req[field].get<std::string>();
++                            if (visual_subject.size() > (question ? 192 : 48)
++                                || (question && visual_subject.empty())) visual_kind = 0;
 +                            for (size_t i = 0; visual_kind && i < visual_subject.size();) {
 +                                unsigned char c = visual_subject[i++];
 +                                if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) continue;
@@ -848,7 +858,7 @@ index 5cf6427..7ea2b37 100644
              TempMediaFiles tmp_files;
              int input_index = ++msg_counter;
              double prefill_ms = 0.0;
-@@ -1117,16 +1369,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1117,16 +1374,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
              tmp_files.audio_path.clear();
              tmp_files.image_path.clear();
  
@@ -867,7 +877,7 @@ index 5cf6427..7ea2b37 100644
  
              // Decode: start background thread, poll text_queue on this thread
              std::string debug_dir = session_output_dir;
-@@ -1140,13 +1384,22 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1140,13 +1389,22 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
              }
  
              const auto t_generate_start = std::chrono::steady_clock::now();
@@ -892,7 +902,7 @@ index 5cf6427..7ea2b37 100644
  
              // Poll text_queue
              while (true) {
-@@ -1162,7 +1415,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1162,7 +1420,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                          octx->text_queue.pop_front();
                      }
  
@@ -901,7 +911,7 @@ index 5cf6427..7ea2b37 100644
                          break;
                      }
                  }
-@@ -1176,6 +1429,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1176,6 +1434,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                                                   elapsed_ms(t_generate_start),
                                                   elapsed_ms(t_request_start), 0,
                                                   turn_vision_slices)));
@@ -910,7 +920,7 @@ index 5cf6427..7ea2b37 100644
                          break; // Done for this input
                      } else if (frag == "__END_OF_TURN__") {
                          // Turn ended — will be handled by response.done
-@@ -1184,7 +1439,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1184,7 +1444,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                          const std::string text = sanitize_utf8_stream(utf8_pending, frag);
                          full_text += text;
                          if (!text.empty()) {
@@ -919,7 +929,7 @@ index 5cf6427..7ea2b37 100644
                                  session_id, response_id, text,
                                  make_runtime_metrics(octx, prefill_ms,
                                                       elapsed_ms(t_generate_start),
-@@ -1210,10 +1465,11 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1210,10 +1470,11 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
              }
              double generate_ms = elapsed_ms(t_generate_start);
              {
@@ -933,7 +943,7 @@ index 5cf6427..7ea2b37 100644
                          session_id, response_id, text,
                          make_runtime_metrics(octx, prefill_ms,
                                               elapsed_ms(t_generate_start),
-@@ -1226,6 +1482,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1226,6 +1487,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                  std::lock_guard<std::mutex> lk(audio_state->mtx);
                  emitted_audio = audio_state->emitted_audio;
              }

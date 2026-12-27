@@ -12,6 +12,8 @@ class Config:
     omni_enabled: bool = True
     omni_backend: str = "gateway"
     bailian_consent: bool = False
+    phone_image_search: bool = False
+    image_search_consent: bool = False
     gateway_url: str = "ws://127.0.0.1:8006"
     gateway_session_seconds: int = 240
     gateway_retry_limit: int = 3

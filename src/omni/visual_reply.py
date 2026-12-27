@@ -5,7 +5,7 @@ import time
 
 import numpy as np
 
-from .dialogue import short_caption
+from .dialogue import short_caption, visual_key
 from .phone_dialogue import preparing_visual
 
 
@@ -103,7 +103,9 @@ class VisualReply:
         self.request_jpeg = jpeg
         kind = self.kind
         request = {'id': self.pending, 'kind': kind}
-        if kind in {'object', 'brand'}:
+        if kind == "question":
+            request["question"] = subject
+        elif kind in {'object', 'brand'}:
             if not self.focus:
                 request['kind'] = 'scene'
             elif subject:
@@ -111,17 +113,17 @@ class VisualReply:
         return request
 
     def suppress_ordinary(self):
-        """当前视觉请求接管该轮补答，下一句的 VAD 立即撤销接管。"""
+        """显式请求只接管所属问句。已经在播的前一句不影响新问题的判断。"""
         with self.pipeline.lock:
             intent = self.pipeline.visual_intent
             if self.pipeline.response_guard.is_set() or self.pipeline.response_policy != 'allow':
                 return False
-            if intent and intent[0] == self.pipeline.response_sequence and intent[1] in {'object', 'brand'}:
+            if intent and intent[0] == self.pipeline.response_sequence and intent[1] in {'object', 'brand', 'question'}:
                 return True
             if (self.can_request and intent and intent[0] == self.pipeline.response_sequence and intent[1] != 'detail'
                     and (self.sequence != intent[0] or not self.requests)):
                 return True
-            return self.owns and not self.guard.is_set()
+            return self.owns and self.guard is self.pipeline.response_guard and not self.guard.is_set()
 
     def caption(self, event):
         """只接收在途请求的最终结果，丢弃重复、迟到和不安全的播报文字。"""
@@ -135,7 +137,7 @@ class VisualReply:
         if event.get('state') != 'caption':
             # 插话已经撤销客户端播放时，上一句仍可能在后端收尾。仅原帧原目标重试一次。
             retryable = event.get('state') == 'empty' or (
-                event.get('state') == 'rejected' and self.kind in {"object", "brand"})
+                event.get('state') == 'rejected' and self.kind in {"object", "brand", "question"})
             self.retry_empty = retryable and not self.retried and self.requests < 10
             self.owns = self.retry_empty
             return None
@@ -144,6 +146,16 @@ class VisualReply:
             self.owns = False
             return None
         sentence = short_caption(text, self.kind, self.subject)
+        if self.kind == "question" and visual_key(sentence) == self.subject:
+            # 有些短答会先复述问句。只保留其后的回答，纯复读则使用原问题重试一次。
+            rest = text.strip()[len(sentence):].strip()
+            if rest:
+                sentence = short_caption(rest, self.kind)
+            if not rest or visual_key(sentence) == self.subject:
+                if not self.retried and self.requests < 10:
+                    self.retry_empty = True
+                    return None
+                sentence = "这次没能回答，请换个说法。"
         if (self.focus and self.kind == "object" and not self.retried
                 and sentence in {"看不清具体是哪一种。", "没看清这件物品。"}
                 and re.search(r"鼠标|键盘|耳机|手表|手机|相机|电脑|显示器|音箱|电器|充电器|咖啡豆", self.subject)):

@@ -38,11 +38,15 @@ class VoiceClient:
 
     def __init__(self, *, callbacks=None, consent_devices=False, input_device=None, output_device=None,
                  camera=0, video_fps=5, video_enabled=True, mic_gain=1.0, phone_usb=False,
-                 device_factory=LiveDevices, session_seconds=240, retry_limit=3):
+                 device_factory=LiveDevices, session_seconds=240, retry_limit=3, consent_image_search=False):
         """绑定音画来源与回调，构造时不访问设备和服务。"""
         if not 5 <= session_seconds <= 240 or retry_limit < 0:
             raise ValueError("会话轮换须为 5–240 秒，重试次数不能为负数")
         self.phone_usb = phone_usb
+        if consent_image_search is not False and (consent_image_search is not True or not phone_usb):
+            raise ValueError("仅手机输入可在本次启动单独授权图搜图")
+        self.consent_image_search = consent_image_search
+        self.search_settings = self._warmup = None
         if phone_usb:
             from .phone_media import PhoneDevices
             if not video_enabled:
@@ -65,8 +69,21 @@ class VoiceClient:
         self._stats = Counter()
         self.last_error = None
 
+    def count(self, **counts):
+        """合并由客户端定义的匿名计数，统计中不写入标识或媒体内容。"""
+        with self._lock:
+            self._stats.update(counts)
+
+    async def _warm_labels(self):
+        """在连接建立时并行预热，普通问答和输入设备不等待 Vision。"""
+        from .phone_labels import warm_labels
+        status = await warm_labels()
+        self.count(**{"phone_warmup_" + status: 1})
+
     async def _start_devices(self, devices):
         """等待后台启动与首帧，取消时也必须等不可抢占的设备操作返回。"""
+        if self.phone_usb and getattr(self, "transcription_enabled", True):
+            self._warmup = asyncio.create_task(self._warm_labels())
         startup = asyncio.create_task(asyncio.to_thread(devices.start))
         try:
             await asyncio.shield(startup)
@@ -82,6 +99,10 @@ class VoiceClient:
 
     async def _stop_devices(self, devices):
         """释放设备并汇总播放与采集指标，线程未退出时阻止建立下一会话。"""
+        if self._warmup is not None:
+            self._warmup.cancel()
+            await asyncio.gather(self._warmup, return_exceptions=True)
+            self._warmup = None
         cleaned = await asyncio.to_thread(devices.stop)
         with self._lock:
             self._stats["played_audio_samples"] += devices.played_samples
@@ -109,6 +130,10 @@ class VoiceClient:
 
     def _request_stop(self):
         """为持有额外后台任务的语音路径提供停止钩子。"""
+
+    def playing_now(self):
+        """读取声卡已交付区间，流式生成结束和新开口均不能提前熄灭播放状态。"""
+        return not self._stop.is_set() and time.monotonic() < getattr(self._devices, "playback_active_until", 0.)
 
     def stats(self) -> dict:
         """仅导出计数，不含音画、文字和连接凭据。"""

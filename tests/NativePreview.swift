@@ -54,6 +54,15 @@ import ScreenCaptureKit
                     model.add("我", "帮我把今天的计划整理成三件事。")
                     model.add("J.A.C.", "可以，先完成最重要的一件，再安排资料整理和复盘。")
                 }
+                if index == 4 {
+                    model.config["gateway_phone_usb"] = true
+                    guard model.phone && !model.config.flag("phone_image_search") else { exit(12) }
+                    let snapshot = model.state
+                    model.state = ["phase":"live", "state":"ready", "speaking":true, "listening":true]
+                    guard model.status == "正在回应 · 也在听" else { exit(13) }
+                    model.state = snapshot
+                }
+                if index == 5 { model.config["gateway_phone_usb"] = false }
                 model.page = page
                 if index == 6 { model.panel = .task }
                 if index == 7 {

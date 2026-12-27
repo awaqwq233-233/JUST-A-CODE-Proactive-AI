@@ -166,3 +166,53 @@ def test_local_terminal_status_releases_brain_busy(state):
     assert runtime.context.is_thinking
     callbacks.on_task_event(state, {})
     assert not runtime.context.is_thinking
+
+
+@pytest.mark.skipif(sys.version_info[:2] != (3, 11), reason="生产 Gateway GUI 使用 Python 3.11")
+def test_phone_session_keeps_files_memory_and_desktop_voice_separate(monkeypatch):
+    """手机问答不消费桌面待交的文件或接收桌面记忆，语音用量单独进入原生日志。"""
+    captured, logs, words = {}, [], []
+
+    class Phone:
+        """手机只有问答能力，若复用了桌面管线，object 上的调用会立即失败。"""
+        phone_usb = consent_image_search = True
+        _pipeline = object()
+
+        def __init__(self, **kwargs):
+            """仅记录授权和各入口，不打开设备。"""
+            captured.update(kwargs)
+
+        def start(self, timeout):
+            """模拟已就绪的本地会话。"""
+            return True
+
+        def stop(self):
+            """此客户端不持有任何设备。"""
+
+        def memory_changed(self, *args):
+            """即使桌面删除记忆也不应中断独立的手机会话。"""
+            pytest.fail("手机不应接收桌面记忆")
+
+        def stats(self):
+            """只允许用量字段出现在日志。"""
+            return {"phone_search_requests": 2, "phone_search_tokens": 90, "transcript": "不可进入日志"}
+
+    monkeypatch.setattr(desktop, "GatewayClient", Phone)
+    runtime = desktop.DesktopRuntime()
+    runtime.diagnostic_callback = logs.append
+    runtime.transcript_callback = words.append
+    runtime.set_task_inputs({"file": "保留"})
+    cfg = Config(gateway_consent_devices=True, gateway_phone_usb=True, gateway_transcription_enabled=True,
+                 phone_image_search=True, image_search_consent=True)
+    runtime.start(cfg)
+    assert captured["consent_image_search"] is True
+    assert all(captured[key] is None for key in ("context_provider", "task_submitter", "memory_provider"))
+    assert runtime.task_inputs == {"file": "保留"}
+    runtime.set_task_inputs({"file": "待交"})
+    assert not runtime.choose_website("unused", 1) and not runtime.forget_websites()
+    captured["callbacks"].on_user_transcript("识别这张卡")
+    assert words == ["识别这张卡"] and not runtime.context.get_recent_transcriptions()
+    runtime._memory_changed(12, True)
+    runtime.stop()
+    assert runtime.task_inputs == {"file": "待交"} and not runtime.running
+    assert len(logs) == 1 and "2 次请求" in logs[0] and "90 Token" in logs[0] and "不可进入日志" not in logs[0]

@@ -107,7 +107,7 @@ final class Workbench: ObservableObject {
         case "retry": return "停止未完成"
         case "live":
             if state.text("state") == "reconnecting" { return "重新连接中" }
-            if state.flag("speaking") { return "正在回应" }
+            if state.flag("speaking") { return phone ? "正在回应 · 也在听" : "正在回应" }
             if state.flag("thinking") { return "正在处理" }
             return state.flag("listening") ? "聆听中" : "已连接"
         default: return "语音已停止"
@@ -244,8 +244,13 @@ final class Workbench: ObservableObject {
         if cloudVoice && !confirm("启动百炼实时语音？",
             "麦克风音频将持续发送到百炼，可能产生费用。" + picture + "请戴好耳机。停止语音后结束传输。", "同意并启动") { return }
         var values = config
+        let search = phone && (cloudVoice || values.flag("gateway_transcription_enabled"))
+            && values.flag("phone_image_search")
+        if search && !confirm("本次允许百炼图搜图？",
+            "仅在明确问型号且本机没有读到可靠型号时，把开口画面的中央区域额外发给百炼 Qwen4 检索。可能包含旁人或私人物品，可能计费。本地语音开启后也会联网。", "允许本次检索") { return }
+        values["phone_image_search"] = search
         for name in ["gateway_input_device", "gateway_output_device"] where values[name] as? Int == -1 { values[name] = NSNull() }
-        send("start", ["config":values, "consent":cloudVoice])
+        send("start", ["config":values, "consent":cloudVoice, "imageConsent":search])
     }
 
     /// 在没有本机目录配置时引导用户选择安装位置。

@@ -46,7 +46,8 @@ def session_options(voice=VOICE, *, vad_mode=DEFAULT_VAD):
             "output": {"format": {"type": "pcm", "sample_rate": 24000}, "voice": voice},
         },
         "input_audio_transcription": {"model": "qwen3-asr-flash-realtime"},
-        "turn_detection": {"type": vad_mode, "silence_duration_ms": 600},
+        "turn_detection": {"type": vad_mode, "silence_duration_ms": 600,
+                           "create_response": True, "interrupt_response": False},
         "instructions": INSTRUCTIONS,
         "enable_search": False,
     }
@@ -101,8 +102,8 @@ async def initialize(ws, voice=VOICE, *, vad_mode=DEFAULT_VAD):
         detection = options.get("turn_detection") or {}
         if not isinstance(detection, dict) or detection.get("type") != vad_mode:
             raise BailianError("百炼未确认所选的语音检测模式")
-        if detection.get("create_response") is False or detection.get("interrupt_response") is False:
-            raise BailianError("百炼未启用自动对话或语音打断")
+        if detection.get("create_response") is not True or detection.get("interrupt_response") is not False:
+            raise BailianError("百炼未确认边说边听，请核对实时语音会话配置")
         for channel, rate in (("input", 16000), ("output", 24000)):
             fmt = audio.get(channel, {}).get("format", {})
             if (not isinstance(fmt, dict) or fmt.get("type", options.get(channel + "_audio_format", "pcm")) != "pcm"

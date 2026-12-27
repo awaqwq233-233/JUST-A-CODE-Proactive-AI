@@ -12,6 +12,26 @@ def voice_event(state, detail):
         "response_buffer_full", "whisper_error", "vad_error", "audio_overflow", "utterance_overflow"}
 
 
+def voice_notice(state, detail):
+    """两个桌面入口使用同一组语音状态，不为尚未生成的回答承诺可读文字。"""
+    code = detail.get("code")
+    if state == "visual_upgrade":
+        if code == "phone_question":
+            return "当前后端不支持手机连续追问，请更新并重编译本地后端"
+        return "当前后端缺少物品聚焦能力，请更新并重编译后端"
+    if state == "reply_audio_failed":
+        return {
+            "speech_busy": "上一句仍在合成，这句未能播报",
+            "followup_full": "待答问题已满，请等播完后再问这一句",
+            "followup_expired": "这句追问等待过久，请再问一次",
+            "response_buffer_full": "这句回答超出播放缓冲区，请简短重问",
+            "evidence_voice_missing": "已核对标识，语音合成失败，请查看文字回答",
+            "label_check_failed": "未能核对标识，请对准标签再问",
+        }.get(code, "这句回答未能播报")
+    return {"playback_stopped": "已停止当前播报", "visual_unclear": "这一帧没有取得清楚的描述",
+            "conversation_waiting": "已识别，暂未收到回复"}.get(state, "")
+
+
 def normalize_transcript(text):
     """统一全角字符和常用繁简变体，保留实际展示的转写原文。"""
     text = unicodedata.normalize("NFKC", text).lower()
@@ -24,7 +44,9 @@ def playback_stop(text, *, interrupting=False):
     if not text:
         return False
     key = normalize_transcript(text).translate(str.maketrans("別說聽", "别说听"))
-    return bool(re.fullmatch(r"停{1,4}|(?:停一下){1,4}|先停一下|停止播报|别说了", key)
+    return bool(re.fullmatch(r"停{1,4}|(?:停一下){1,4}|(?:请你|请|麻烦你|你能不能|能不能|你)?(?:先)?"
+                             r"(?:停一下|停一停|停下|暂停|暂停一下|停止|停止播报|停止播放|停止说话|暂停播报|"
+                             r"(?:别|不用|不要)再?(?:说|讲|念|查)了|打住|停止查询)[吧啊]?", key)
                 or (interrupting and key == "听一下"))
 
 
@@ -96,8 +118,17 @@ def visual_question_key(text):
 # 英文商标单独朗读时容易错音。只有完整可见的品牌名才换成对应的中文读法。
 _BRAND_READINGS = {
     "luckin coffee": "瑞幸咖啡", "logitech": "罗技", "starbucks": "星巴克",
-    "nescafé": "雀巢咖啡", "nescafe": "雀巢咖啡", "razer": "雷蛇",
+    "nescafé": "雀巢咖啡", "nescafe": "雀巢咖啡", "razer": "雷蛇", "sandisk": "闪迪",
+    "sony": "索尼", "samsung": "三星", "huawei": "华为", "xiaomi": "小米",
+    "kingston": "金士顿", "canon": "佳能", "lenovo": "联想",
 }
+
+
+def printed_brand(line):
+    """整行匹配已有商标读法，排除广告句、适配对象、单个图案与自由文字。"""
+    key = " ".join(unicodedata.normalize("NFKC", line).casefold().split())
+    key = re.sub(r"^(?:品牌|brand)\s*:\s*", "", key)
+    return _BRAND_READINGS.get(key, key if key in _BRAND_READINGS.values() else "")
 
 
 def short_caption(text, kind, subject=""):
@@ -117,7 +148,8 @@ def short_caption(text, kind, subject=""):
         part = re.sub(r"^.*?(?:品牌|牌子)(?:为|叫做|叫|是|[:：])", "", part)
         part = re.sub(r"^(?:这是|它是|是)?(?:一[个袋包只盒杯瓶台款])?", "", part).strip(" “”。")
         part = re.sub(r"(?:品牌|牌子|牌)(?:的)?$", "", part).strip()
-        if (not part or len(part) > 32 or re.search(r"颜色|上面|印着|字母|图案|白色|黑色|显示器|桌子|一[只个台]|^这|^(?:电脑|键盘|咖啡机|手机)$|鼠标$|咖啡豆$", part)
+        if (not part or len(part) > 32 or re.search(r"颜色|上面|印着|字母|图案|白色|黑色|显示器|桌子|一[只个台张条块]|^这|"
+                r"^(?:电脑|键盘|咖啡机|手机|耳机|电池|内存卡|存储卡|SD卡|相机)$|鼠标$|咖啡豆$|包装[袋盒]?$", part)
                 or re.search(r"[\u4e00-\u9fff]", part) and len(part) > 12):
             return unknown
         part = _BRAND_READINGS.get(" ".join(part.casefold().split()), part)

@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import socket
+import sys
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -87,11 +88,30 @@ def test_config_disables_recording_and_preserves_existing_settings(tmp_path):
         launcher.prepare_demo_config(tmp_path)
 
 
-def test_occupied_port_is_not_taken_over():
+@pytest.mark.parametrize("host", ["127.0.0.1", "0.0.0.0"])
+def test_occupied_port_is_not_taken_over(host):
     """本机端口已被其他服务占用时，启动器明确失败且不干预该服务。"""
     with socket.socket() as occupied:
-        occupied.bind(("127.0.0.1", 0))
+        occupied.bind((host, 0))
         port = occupied.getsockname()[1]
+        with pytest.raises(ValueError, match="端口已占用"):
+            launcher.ensure_free_ports({"gateway": port})
+    launcher.ensure_free_ports({"gateway": port})
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS 本地后端快速重启")
+def test_closed_loopback_connection_allows_immediate_restart():
+    """主动关闭已建立的回环连接，保留 TIME_WAIT 即刻执行一次真实端口自检。"""
+    with socket.socket() as server, socket.socket() as client:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        port = server.getsockname()[1]
+        server.listen(1)
+        client.settimeout(2)
+        client.connect(server.getsockname())
+        accepted, _ = server.accept()
+        accepted.close()
+        assert client.recv(1) == b""
         with pytest.raises(ValueError, match="端口已占用"):
             launcher.ensure_free_ports({"gateway": port})
     launcher.ensure_free_ports({"gateway": port})

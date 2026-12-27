@@ -70,6 +70,11 @@ struct Preferences: View {
                     TextField("本机 Gateway", text: model.binding("gateway_url", ""))
                     Button("后端路径设置") { model.panel = .backend }.disabled(model.state.flag("owned"))
                 }
+                if model.phone && (model.cloudVoice || model.config.flag("gateway_transcription_enabled")) {
+                    Toggle("型号看不清时用百炼图搜图", isOn: model.binding("phone_image_search", false))
+                    Text("按次启动确认。将额外上传开口画面中央区域，可能计费。关闭后不额外发图。")
+                        .foregroundStyle(.secondary)
+                }
                 number("会话轮换（秒）", "gateway_session_seconds", 5...240)
                 number("异常重连次数", "gateway_retry_limit", 0...10)
             }
@@ -80,7 +85,7 @@ struct Preferences: View {
                         .onSubmit { applyURL() }
                 }
                 Button("百炼配置", systemImage: "key") { model.send("credentials") }
-                Text("语音和大脑使用同一业务空间。两项云端授权各自独立。").foregroundStyle(.secondary)
+                Text("语音、任务和图搜图共用业务空间，分别授权。").foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped).disabled(!model.unlocked)

@@ -6,7 +6,7 @@ import re
 import threading
 import time
 
-from .phone_dialogue import preparing_visual
+from .phone_dialogue import PhoneGuard, preparing_visual
 
 
 def speech_summary(result, fields):
@@ -146,9 +146,14 @@ class TaskSpeechQueue:
                     or guard.is_set() or not self.pipeline.current(self.pipeline.generation)):
                 return False
             if self.pending or (self.active and not self.active.cancellation.is_set()):
+                if isinstance(guard, PhoneGuard) and all(
+                        job is None or job.cancellation is not guard for job in (self.pending, self.active)):
+                    guard.generating = False
                 self.callbacks.on_task_event("reply_audio_failed", {"code": "speech_busy"})
                 return False
             purpose = "greeting" if identifier.startswith("greet:") else "visual"
+            if isinstance(guard, PhoneGuard):
+                guard.protect(seconds=12, visual=purpose == "visual")
             self.pending = SpeechJob(identifier, self.pipeline.generation, caption, self.clock() + 12,
                                      purpose=purpose, cancellation=guard)
             self.guards.append(guard)
@@ -191,6 +196,8 @@ class TaskSpeechQueue:
                 raise ValueError("任务播报标识不合法")
             self.pending, self.active = None, job
             job.deadline = now + 30
+            if isinstance(job.cancellation, PhoneGuard):
+                job.cancellation.protect(seconds=30, visual=job.purpose == "visual")
             self._notify("sent", job)
             return {"id": job.identifier, "text": job.text}
 

@@ -13,8 +13,8 @@ import numpy as np
 
 from .dialogue import (focused_question, greeting_answer, noise_transcript,
                        normalize_transcript, playback_stop, visual_key, visual_question_key)
-from .phone_dialogue import PhoneGuard, directed_turn, label_fields, scene_question
-from .phone_labels import label_answer, read_labels
+from .phone_dialogue import (PhoneGuard, directed_turn, followup_text, label_fields, number_answer,
+                             scene_question, spoken_question, visual_turn)
 from .voice_activity import VadSegmenter
 from .transcription_worker import WhisperProcess, DEFAULT_MODEL_DIR
 from src.tools.search_query import web_instruction
@@ -149,6 +149,16 @@ def phone_stop_review_target(segments, reason):
     return None
 
 
+def ambiguous_playback(segments, reason):
+    """仅选出很短、质量存疑且容易混淆的播报用语。近音本身没有停播权限。"""
+    if reason not in {None, "low_confidence"} or len(segments) != 1:
+        return False
+    segment = segments[0]
+    return (-1.25 <= segment["avg_logprob"] <= -.55 and segment["no_speech_prob"] <= MAX_NO_SPEECH_PROB
+            and segment["compression_ratio"] <= MAX_COMPRESSION_RATIO
+            and normalize_transcript(segment["text"]) in {"停水播报", "请回播报", "请回播吧"})
+
+
 def conversation_retry_key(text):
     """只复核无工具语义的视觉问句和展开追问，不补写主题、动作或目标。"""
     visual = visual_question_key(text)
@@ -175,6 +185,7 @@ class TaskPipeline:
         self.brain_model = MODEL
         self.decoder = decoder_factory(model_dir)
         self.perception_only = False
+        self.phone_question_enabled = False
         self.frame_at = None
         self.turn_jpeg = None
         self.runner_factory = runner_factory
@@ -198,7 +209,9 @@ class TaskPipeline:
         # 在途解码一条、完整句队列两条、VAD 正在切一条。按各自编号保留开口帧。
         self._phone_candidates = {}
         self._candidate_serial = 0
-        self._label_reply = None
+        self._label_request = self._prepared_reply = None
+        self._phone_questions = deque()
+        self._phone_playing = deque()
         self._last_recognition_notice = float("-inf")
         self.website_pending = None
         self.task_inputs = {}
@@ -268,7 +281,7 @@ class TaskPipeline:
         with self.lock:
             self._finish_phone_visual("closed")
             self._phone_candidates.clear()
-            self._label_reply = None
+            self._clear_phone()
             self.memory_invalidated = False
             self.visual_intent = self.greeting = None
             self.visual_subject = ""
@@ -290,7 +303,7 @@ class TaskPipeline:
         with self.lock:
             self._finish_phone_visual("closed")
             self._phone_candidates.clear()
-            self._label_reply = None
+            self._clear_phone()
             cancelled = self.active and self.busy
             self.generation += 1
             self.active = False
@@ -334,13 +347,26 @@ class TaskPipeline:
             else:
                 self._phone_visual_stage = stage
 
+    def _clear_phone(self):
+        """持锁撤销已交付但尚未播完的整句、排队问题与正在核对的画面。"""
+        for guard in self._phone_playing:
+            guard.set()
+        self._phone_playing.clear()
+        self._phone_questions.clear()
+        self._label_request = self._prepared_reply = None
+        self.response_guard.set()
+
     def _phone_started(self):
-        """已确认的视觉问题先暂停，给候选独立的负号编号，绝不覆盖原问题的开口画面。"""
+        """给插话独立的负号编号和开口帧，声卡继续读原答，识别结果由转写线程判断。"""
         with self.lock:
             guard = self.response_guard
-            if not isinstance(guard, PhoneGuard) or not guard.visual or not guard.recoverable():
+            while self._phone_playing and not self._phone_playing[0].recoverable():
+                self._phone_playing.popleft()
+            if not isinstance(guard, PhoneGuard) or not (
+                    guard.recoverable() or self._phone_playing or self._phone_candidates
+                    or self._phone_questions or self.response_policy == "pending"):
                 return self._response_started()
-            guard.paused = True
+            guard.reviewing = True
             self._candidate_serial -= 1
             self._phone_candidates[self._candidate_serial] = (
                 self.frame_at(self.segmenter.speech_started_at) if self.frame_at else None)
@@ -350,33 +376,163 @@ class TaskPipeline:
             return self._candidate_serial
 
     def _resolve_candidate(self, sequence, accept):
-        """按句结算。还有其他插话待判时，后到的候选继续暂停当前回答。"""
+        """只结算该次插话，背景和低置信度候选不能推进或撤销原有回答。"""
         jpeg = self._phone_candidates.pop(sequence)
+        self.response_guard.reviewing = bool(self._phone_candidates)
         if accept:
             self.counters["phone_interrupt_confirmed"] += 1
-            return self._response_started(candidate_frame=jpeg)
-        self.response_guard.paused = bool(self._phone_candidates)
+            return jpeg
         self.counters["phone_interrupt_ignored"] += 1
         return None
 
     def _response_started(self, *, candidate_frame=...):
-        """累计 300ms 有声后撤销旧普通播放；短噪声不取消正在排队的回复。"""
+        """手机保留先前交付的原声，桌面沿用按代次撤销的任务策略。"""
         with self.lock:
             self._finish_phone_visual("superseded")
-            self._label_reply = None
+            self._label_request = self._prepared_reply = None
             self.response_sequence += 1
-            self.response_guard.set()
+            if self.perception_only and isinstance(self.response_guard, PhoneGuard) and self.response_guard.recoverable():
+                self._phone_playing.append(self.response_guard)
+            else:
+                self.response_guard.set()
             self.response_guard = PhoneGuard() if self.perception_only else threading.Event()
             self.response_policy = "pending"
             self.greeting = None
             if candidate_frame is not ...:
                 self.turn_jpeg = candidate_frame
-                self.response_guard.paused = bool(self._phone_candidates)
+                self.response_guard.reviewing = bool(self._phone_candidates)
             else:
                 self._phone_candidates.clear()
                 if self.frame_at is not None:
                     self.turn_jpeg = self.frame_at(self.segmenter.speech_started_at)
             return self.response_sequence
+
+    def _activate_phone(self, text):
+        """持锁分派已确认的手机问题，不向工具、任务或记忆提交任何话语。"""
+        sequence, guard = self.response_sequence, self.response_guard
+        fields, greeting = label_fields(text), greeting_answer(text)
+        previous = self.visual_intent
+        self.visual_intent, self.visual_subject = None, ""
+        self.response_policy = "block"
+        self.confirmed_ordinary_sequence = None
+        if greeting:
+            guard.protect(visual=False)
+            self.greeting = (sequence, greeting, guard)
+            return
+        if answer := number_answer(text):
+            guard.protect()
+            self._prepared_reply = (sequence, answer, guard)
+            self.counters["phone_number_answers"] += 1
+            return
+        if fields:
+            guard.protect(seconds=50)
+            self.counters["phone_visual_questions"] += 1
+            self._phone_visual_stage = "label"
+            self._label_request = (sequence, guard, fields, self.turn_jpeg)
+            return
+        if scene_question(text) or perception_request(text):
+            watch = bool(re.search("实时|时时|持续", normalize_transcript(text)))
+            if scene_question(text) or visual_question_key(text):
+                kind, self.visual_subject = focused_question(text) or ("scene", "")
+            elif not conversation_retry_key(text):
+                kind = "activity"
+            elif previous and previous[0] == sequence - 1:
+                kind = "detail"
+            else:
+                kind = None
+            if kind:
+                self.visual_intent = (sequence, kind, watch)
+                guard.protect()
+                self.counters["phone_visual_questions"] += 1
+                self._phone_visual_stage = "unpolled" if self.turn_jpeg else "no_frame"
+                if self.turn_jpeg is None:
+                    self._label_request = (sequence, guard, (), None)
+                    self._notify("visual_unclear", {})
+                    return
+        if self.visual_intent is None and self.phone_question_enabled and self.turn_jpeg:
+            # 模型可能在原音频包到达时仍忙于合成旧答。用已确认的问题和开口图独立生成。
+            question = spoken_question(text)
+            if question and not (is_system_request(text) or is_local_request(text) or is_online_request(text)):
+                self.visual_intent = (sequence, "question", False)
+                self.visual_subject = question
+                self.counters["phone_spoken_questions"] += 1
+                guard.protect(seconds=30)
+        self.response_policy = "allow"
+        self.confirmed_ordinary_sequence = sequence
+
+    def advance_phone(self):
+        """唯一 Gateway 接收器领取下一问。等待上句整段入队，允许下一问在播放时提前推理。"""
+        with self.lock:
+            if not self.current(self.generation) or not self._phone_questions:
+                return
+            guard = self.response_guard
+            if isinstance(guard, PhoneGuard) and guard.preparing():
+                return
+            while self._phone_questions:
+                text, jpeg, added = self._phone_questions.popleft()
+                if time.monotonic() - added > 45:
+                    self.counters["phone_followups_expired"] += 1
+                    self._notify("reply_audio_failed", {"code": "followup_expired"})
+                    continue
+                self._response_started(candidate_frame=jpeg)
+                self._activate_phone(text)
+                return
+
+    def _decide_phone(self, utterance, text, reason):
+        """转写线程只排入文本与开口图。明确喊停优先清场，普通问题按确认顺序接话。"""
+        candidate = utterance.response_sequence in self._phone_candidates
+        stop = playback_stop(text, interrupting=candidate and utterance.overlap)
+        changed = followup_text(text) if text else ""
+        stale = time.monotonic() - utterance.ended_at > 15
+        if candidate:
+            if stale or not (stop or directed_turn(text)):
+                self._resolve_candidate(utterance.response_sequence, False)
+                return
+            jpeg = self._resolve_candidate(utterance.response_sequence, True)
+        else:
+            jpeg = self.turn_jpeg
+        if stale or not text or (utterance.overlap and not stop and not candidate and not visual_turn(text)):
+            self._response_decided(utterance, "block")
+            if stale:
+                self.counters["stale_rejected"] += 1
+                self._notify("rejected", {"code": "stale_speech"})
+            elif not text:
+                self.counters["quality_rejected"] += 1
+                self.counters["quality_" + reason] += 1
+                if not utterance.overlap and reason not in {"noise_transcription", "no_speech", "no_transcription",
+                                                           "repetitive_transcription"}:
+                    self._notify_unclear_speech(utterance, reason)
+            else:
+                self.counters["playback_rejected"] += 1
+            return
+        if stop or changed:
+            self._clear_phone()
+            self._finish_phone_visual("stopped")
+            self.response_policy = "block"
+            self.visual_intent = self.greeting = None
+            if self.on_playback_stop:
+                self.on_playback_stop()
+            self.counters["phone_playback_stops"] += 1
+            self._notify("playback_stopped", {})
+            if stop:
+                self.callbacks.on_user_transcript(text)
+                return
+        self.callbacks.on_user_transcript(text)
+        self.counters["transcriptions"] += 1
+        self._last_recognition_notice = float("-inf")
+        question = changed or text
+        if candidate and (self._phone_questions or self.response_guard.preparing()):
+            if len(self._phone_questions) >= 6:
+                self.counters["phone_followups_full"] += 1
+                self._notify("reply_audio_failed", {"code": "followup_full"})
+                return
+            self._phone_questions.append((question, jpeg, time.monotonic()))
+            self.counters["phone_followups_queued"] += 1
+            return
+        if candidate or changed:
+            self._response_started(candidate_frame=jpeg)
+            self.counters["phone_followups_queued"] += 1
+        self._activate_phone(question)
 
     def _response_discarded(self, sequence, code):
         """短候选只统计；长句保持禁猜并明确拒绝，不取消已有大脑任务。"""
@@ -422,31 +578,38 @@ class TaskPipeline:
         return (self.current(utterance.generation) and time.monotonic() - utterance.ended_at <= 15
                 and utterance.response_sequence in self._phone_candidates
                 and utterance.response_sequence == self._candidate_serial
-                and self.response_guard is guard and isinstance(guard, PhoneGuard)
+                and (self.response_guard is guard or guard in self._phone_playing) and isinstance(guard, PhoneGuard)
                 and guard.visual and not guard.is_set() and 0 < guard.consumed < guard.submitted)
 
     def _review_phone_stop(self, utterance, segments, reason):
-        """只为与受保护视觉播报重叠的候选重听一次原声，绝不采用复核中的其他意图。"""
+        """对播放中的独立短句做有限重听。近音歧义需两次同文确认，旧答播完或换代即放弃。"""
         if not self.perception_only or not utterance.overlap or len(utterance.samples) > 3 * 16000:
             return None
         target = phone_stop_review_target(segments, reason)
-        if not target:
+        ambiguous = ambiguous_playback(segments, reason)
+        if not target and not ambiguous:
             return None
         with self.lock:
-            guard = self.response_guard
+            # 后一句可能正在生成，实际出声的仍是上一个已交付的回答。
+            guard = next((g for g in self._phone_playing if 0 < g.consumed < g.submitted), self.response_guard)
             if not self._can_review_phone_stop(utterance, guard):
                 return None
             self.counters["phone_stop_reviews"] += 1
-        second = self.decoder.transcribe(utterance.samples, playback_review=True)
-        text = confirmed_text(second)
-        with self.lock:
-            if (text and len(second) == 1 and normalize_transcript(text) == target
-                    and second[0]["avg_logprob"] > segments[0]["avg_logprob"]
-                    and self._can_review_phone_stop(utterance, guard)):
-                self.counters["phone_stop_review_confirmed"] += 1
-                return text
-            self.counters["phone_stop_review_rejected"] += 1
-        return None
+            if ambiguous:
+                target = "停止播报"
+                self.counters["phone_stop_ambiguous_reviews"] += 1
+        for padding in ((0, 9600) if ambiguous else (0,)):
+            samples = np.pad(utterance.samples, (padding, 0)) if padding else utterance.samples
+            second = self.decoder.transcribe(samples, playback_review=True)
+            text = confirmed_text(second)
+            with self.lock:
+                if (not text or len(second) != 1 or normalize_transcript(text) != target
+                        or ((not ambiguous or padding) and second[0]["avg_logprob"] <= segments[0]["avg_logprob"])
+                        or not self._can_review_phone_stop(utterance, guard)):
+                    self.counters["phone_stop_review_rejected"] += 1
+                    return None
+        # 正式提交前还要在同一把锁下检查，不能因重听结束后的线程切换误停下一个问题。
+        return text, guard
 
     def _retry_visual_question(self, utterance, segments, reason):
         """短视觉/展开追问仅加前导静音；两次原阈值合格且同类逐字一致才恢复。"""
@@ -490,25 +653,32 @@ class TaskPipeline:
                 return result
             return None
 
-    def take_label_reply(self):
-        """向唯一的 Gateway 接收线程交付一次受当前话轮保护的标识短答。"""
+    def take_prepared_reply(self):
+        """向唯一的 Gateway 接收线程交付本机已核对的标识或数字短答。"""
         with self.lock:
-            result, self._label_reply = self._label_reply, None
+            result, self._prepared_reply = self._prepared_reply, None
             if result and self.current(self.generation) and result[2] is self.response_guard and not result[2].is_set():
                 return result
             return None
 
-    def _answer_label(self, utterance, fields, jpeg):
-        """只在 Whisper 后台线程核对开口帧，不占用会话锁或事件循环，不走自由生成。"""
-        labels = read_labels(jpeg)
-        answer = label_answer(fields, labels)
+    def take_label_request(self):
+        """供独立识别协程取走一次请求，不占用 Whisper 或 VAD 线程。"""
         with self.lock:
-            if not self._current_utterance(utterance) or self.response_guard.is_set():
+            request, self._label_request = self._label_request, None
+            if (request and self.current(self.generation) and request[1] is self.response_guard
+                    and not request[1].is_set()):
+                return request
+
+    def finish_label(self, request, evidence):
+        """后台识别完成后再次核对代次和停止标记，迟到的网络结果不能跨话轮播放。"""
+        sequence, guard, fields, _ = request
+        with self.lock:
+            if not self.current(self.generation) or self.response_guard is not guard or guard.is_set():
                 return
-            known = all(field in labels for field in fields)
+            known = bool(fields) and all(field in evidence.labels for field in fields)
             self.counters["phone_label_read" if known else "phone_label_uncertain"] += 1
-            self._label_reply = (utterance.response_sequence, answer, self.response_guard)
-            self.note_phone_visual(utterance.response_sequence, "caption")
+            self._prepared_reply = (sequence, evidence.text, guard)
+            self.note_phone_visual(sequence, "caption")
 
     def response_state(self):
         """给 WS 返回普通回复权限；任务标记音频仍由独立证据队列核验。"""
@@ -551,7 +721,7 @@ class TaskPipeline:
         self.fault.set()
         with self.lock:
             self.response_policy = "block"
-            self.response_guard.set()
+            self._clear_phone()
             self.counters[code] += 1
             if self.on_invalidate is not None:
                 self.on_invalidate()
@@ -622,22 +792,24 @@ class TaskPipeline:
                 segments = self.decoder.transcribe(utterance.samples)
                 text, reason = transcription_quality(segments)
                 reviewed = self._review_phone_stop(utterance, segments, reason)
-                if reviewed:
-                    text = reviewed
-                elif text:
+                if not reviewed and text:
                     text = self._verify_homophone(utterance, text)
-                if text is None:
+                if not reviewed and text is None:
                     text = self._retry_visual_question(utterance, segments, reason)
                 with self.lock:
                     if not self._current_utterance(utterance):
                         continue
-                    candidate = utterance.response_sequence in self._phone_candidates
-                    stop = playback_stop(text, interrupting=candidate and utterance.overlap)
-                    if candidate:
-                        if time.monotonic() - utterance.ended_at > 15 or not (stop or directed_turn(text)):
-                            self._resolve_candidate(utterance.response_sequence, False)
-                            continue
-                        utterance.response_sequence = self._resolve_candidate(utterance.response_sequence, True)
+                    if self.perception_only:
+                        if reviewed:
+                            confirmed, guard = reviewed
+                            if self._can_review_phone_stop(utterance, guard):
+                                self.counters["phone_stop_review_confirmed"] += 1
+                                text = confirmed
+                            else:
+                                self.counters["phone_stop_review_rejected"] += 1
+                        self._decide_phone(utterance, text, reason)
+                        continue
+                    stop = playback_stop(text)
                     if time.monotonic() - utterance.ended_at > 15:
                         self.counters["stale_rejected"] += 1
                         self._response_decided(utterance, "block")
@@ -658,13 +830,11 @@ class TaskPipeline:
                         self._response_decided(utterance, "block")
                         continue
                     # 只接收可独立回答的视觉插话，绝不把重叠的音频交给工具或记忆。
-                    fields = label_fields(text) if self.perception_only else ()
-                    scene = self.perception_only and scene_question(text)
-                    visual_key_text = visual_question_key(text) or fields or scene
+                    visual_key_text = visual_question_key(text)
                     if utterance.overlap and not visual_key_text:
                         self.counters["playback_rejected"] += 1
                         self._response_decided(utterance, "block")
-                        if not self.perception_only and route_task(text):
+                        if route_task(text):
                             self._notify("rejected", {"code": "playback_overlap"})
                         continue
                     self.counters["transcriptions"] += 1
@@ -676,14 +846,7 @@ class TaskPipeline:
                         self.response_policy = "block"
                         self.visual_intent = None
                         continue
-                    if fields:
-                        self.response_policy = "block"
-                        self.visual_intent = None
-                        self.response_guard.protect()
-                        self.counters["phone_visual_questions"] += 1
-                        self._phone_visual_stage = "label"
-                        jpeg = self.turn_jpeg
-                    elif scene or perception_request(text):
+                    if perception_request(text):
                         watch = bool(re.search('实时|时时|持续', normalize_transcript(text)))
                         self.visual_subject = ""
                         if visual_key_text:
@@ -695,20 +858,8 @@ class TaskPipeline:
                         else:
                             kind = None
                         self.visual_intent = (utterance.response_sequence, kind, watch) if kind else None
-                        if self.perception_only and kind in {"object", "brand", "scene"}:
-                            self.response_guard.protect()
-                            self.counters["phone_visual_questions"] += 1
-                            self._phone_visual_stage = "unpolled" if self.turn_jpeg else "no_frame"
-                if fields:
-                    self._answer_label(utterance, fields, jpeg)
-                    continue
-                if self.perception_only or utterance.overlap:
-                    with self.lock:
-                        missing = bool(self.perception_only and self.visual_intent and self.visual_intent[0] == utterance.response_sequence
-                                       and self.turn_jpeg is None)
-                        self._response_decided(utterance, "block" if missing else "allow")
-                        if missing:
-                            self._notify("visual_unclear", {})
+                if utterance.overlap:
+                    self._response_decided(utterance, "allow")
                     continue
                 if self.memory is not None:
                     if perception_request(text) and not route_instruction(text):

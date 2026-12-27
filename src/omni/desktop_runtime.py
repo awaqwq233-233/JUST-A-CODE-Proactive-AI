@@ -62,7 +62,7 @@ class DesktopCallbacks(GatewayCallbacks):
 
     def on_user_transcript(self, text):
         """仅缓存确认的用户原话，独立投递至 GUI，不混入助手增量。"""
-        if self.runtime.voice_name == "Gateway":
+        if self.runtime.voice_name == "Gateway" and not getattr(self.runtime.omni_client, "phone_usb", False):
             self.runtime.context.push_transcription(text)
         if self.runtime.transcript_callback:
             self.runtime.transcript_callback(text)
@@ -128,7 +128,7 @@ class GatewayRuntime:
             with self.context._lock:
                 self.context._transcriptions.clear()
         client = self.omni_client
-        if client is not None and hasattr(client, "memory_changed"):
+        if not getattr(client, "phone_usb", False) and hasattr(client, "memory_changed"):
             client.memory_changed(revision, invalidated)
 
     def _memory_context(self):
@@ -156,10 +156,13 @@ class GatewayRuntime:
         cloud = config.omni_backend == "bailian"
         if cloud and not config.bailian_consent:
             raise ValueError("请先明确同意向百炼发送本次会话的音画")
+        if config.phone_image_search and (not config.gateway_phone_usb or config.image_search_consent is not True):
+            raise ValueError("请单独确认本次手机图搜图授权")
         if config.brain_model != self.brain_model:
             raise ValueError("大脑选择已变化，请在工作台重新确认")
         self.voice_name = "百炼" if cloud else "Gateway"
         media = dict(callbacks=DesktopCallbacks(self), phone_usb=config.gateway_phone_usb,
+                     consent_image_search=config.phone_image_search and config.image_search_consent,
                      consent_devices=True, input_device=config.gateway_input_device,
                      output_device=config.gateway_output_device, camera=config.gateway_camera,
                      video_fps=config.omni_fps, video_enabled=config.omni_video_enabled,
@@ -172,16 +175,17 @@ class GatewayRuntime:
                 self.brain_url = config.gateway_brain_url
                 self.omni_client = GatewayClient(
                     url=config.gateway_url, ref_audio_path=ROOT / Path(config.omni_ref_audio),
-                    context_provider=self._memory_context,
+                    context_provider=None if config.gateway_phone_usb else self._memory_context,
                     transcription_enabled=config.gateway_transcription_enabled,
                     whisper_model_dir=config.whisper_model_dir, brain_url=config.gateway_brain_url,
                     brain_model=self.brain_model,
-                    task_submitter=self.accept_voice_task, memory_provider=self.start_memory, **media)
+                    task_submitter=None if config.gateway_phone_usb else self.accept_voice_task,
+                    memory_provider=None if config.gateway_phone_usb else self.start_memory, **media)
             self.running = self.omni_mode = True
             if not self.omni_client.start(timeout=180):
                 self.stop()
                 return
-            pipeline = getattr(self.omni_client, '_pipeline', None)
+            pipeline = self._desktop_pipeline()
             if pipeline:
                 pipeline.set_task_inputs(self.task_inputs)
                 self.task_inputs = {}
@@ -200,28 +204,37 @@ class GatewayRuntime:
             if self.omni_client is client:
                 self.omni_client = None
                 if self.voice_name == "百炼" and (note := cost_note(client.stats())):
-                    print(f"[百炼] {note}")
+                    (self.diagnostic_callback or print)(f"[百炼] {note}")
+                if getattr(client, "consent_image_search", False) is True:
+                    from .phone_search import search_note
+                    (self.diagnostic_callback or print)(search_note(client.stats()))
         self.state = "stopped"
         self.context.is_listening = self.context.is_speaking = self.context.is_thinking = False
         self.notify(False)
+
     def finish_reply(self):
         """结束一段模型文本，GUI 回调负责排队到主线程。"""
         if self.reply_finished_callback:
             self.reply_finished_callback()
 
+    def _desktop_pipeline(self):
+        """保留桌面待用资料。手机对话不接收电脑任务、文件或其他窗口的任务播报。"""
+        client = self.omni_client
+        return None if getattr(client, "phone_usb", False) else getattr(client, "_pipeline", None)
+
     def choose_website(self, token, index):
         """把 GUI 选择交回当前管线验证，不在桌面线程打开候选 URL。"""
-        pipeline = getattr(self.omni_client, '_pipeline', None)
+        pipeline = self._desktop_pipeline()
         return bool(pipeline and pipeline.choose_website(token, index))
 
     def forget_websites(self):
         """缓存清理由后台任务完成，不在 Qt 主线程读取缓存。"""
-        pipeline = getattr(self.omni_client, '_pipeline', None)
+        pipeline = self._desktop_pipeline()
         return bool(pipeline and pipeline.forget_websites())
 
     def set_task_inputs(self, inputs):
         """仅为下一项任务保留资料，切换模型时清除，避免带入另一条路径。"""
-        pipeline = getattr(self.omni_client, '_pipeline', None)
+        pipeline = self._desktop_pipeline()
         if pipeline:
             pipeline.set_task_inputs(inputs)
         else:
@@ -257,7 +270,7 @@ class GatewayRuntime:
     def _managed_event(self, state, detail):
         """完成通知始终到GUI；原生播报只交给当前仍有效的语音管线。"""
         DesktopCallbacks(self).on_task_event(state, detail)
-        pipeline = getattr(self.omni_client, '_pipeline', None)
+        pipeline = self._desktop_pipeline()
         if pipeline:
             pipeline.deliver_managed(state, detail)
 
@@ -305,7 +318,7 @@ class GatewayRuntime:
         """显式取消当前长任务，并撤销当前语音单步动作及待播报音频。"""
         if self.tasks and self.tasks.active:
             self.tasks.control(self.tasks.active, 'cancel')
-        pipeline = getattr(self.omni_client, '_pipeline', None)
+        pipeline = self._desktop_pipeline()
         if pipeline:
             if pipeline.on_invalidate:
                 pipeline.on_invalidate()
