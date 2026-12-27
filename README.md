@@ -6,7 +6,7 @@ J.A.C. 的目标是随身主动 AI 管家。你看向一件展品时可以直接
 
 | 开发阶段 | 目标及当前进度 |
 |---|---|
-| 一 · 胸前手机 | MIX 2S 后摄与麦克风、Mac 耳机输出已做[第二轮真人复测](docs/PLAN.md#phone-retest)。本地 MiniCPM 与百炼同等优先开发。两路已有[插话判定和型号核对](docs/PLAN.md#phone-interruption)及[续播计时](docs/PLAN.md#phone-resume)。本地可[复核疑似停词](docs/PLAN.md#phone-stop-review)，百炼在镜头稳定时可[少发部分干扰图](docs/PLAN.md#phone-image-preview)。这两项仅做过离线验证，仍有漏停和误停。[双人分离实验](docs/PLAN.md#phone-separation)尚未接入实时语音。胸前走动和主动讲解待验证。 |
+| 一 · 胸前手机 | MIX 2S 后摄与麦克风、Mac 耳机输出已完成[第三轮真人测试](docs/PLAN.md#phone-round3)，尚未通过阶段验收。本地 MiniCPM 与百炼同等优先开发。两路已有[插话判定和型号核对](docs/PLAN.md#phone-interruption)及[续播计时](docs/PLAN.md#phone-resume)。已加入[本地停词复核](docs/PLAN.md#phone-stop-review)和[百炼发图筛选](docs/PLAN.md#phone-image-preview)。本地响应等待、型号识别与背景干扰仍待排查。[双人分离实验](docs/PLAN.md#phone-separation)仅离线评估。胸前走动和主动讲解待验证。 |
 | 二 · DIY 眼镜 | 待第一阶段基本可用后，将镜架摄像头通过镜腿线缆接到 Mac，在景点、博物馆和街道反复实测准确性、速度与开口时机。 |
 | 三 · 长期 DLC | 以后按需扩展看到 Mac 屏幕后定位窗口、读取实际数据和执行任务等能力。前两阶段集中完成视觉与主动交互。 |
 
