@@ -19,6 +19,8 @@ from .search_query import weather_query
 from .province_forecast import PROVINCES, forecast_rows
 
 DNS_SLOTS = threading.BoundedSemaphore(4)
+BING_HOSTS = ("cn.bing.com", "www.bing.com")
+
 
 class SearchError(RuntimeError):
     """联网不可用、来源不安全或返回格式失效，不能冒充成功查询。"""
@@ -213,13 +215,13 @@ def format_query(query):
     return re.sub(r"\s+", " ", effective).strip()
 
 
-def parse_results(content, limit):
-    """只解析有界 RSS 条目；空结果、验证页和实体声明均明确失败。"""
+def parse_results(content, limit, *, titles_only=False):
+    """只解析有界 RSS 条目，型号核对跳过整个摘要处理流程。"""
     if b"<!doctype" in content.lower() or b"<!entity" in content.lower():
         raise SearchError("搜索返回了验证页或不支持的格式")
     try:
         root = ElementTree.fromstring(content)
-    except ElementTree.ParseError as error:
+    except (ElementTree.ParseError, LookupError, ValueError) as error:
         raise SearchError("搜索接口格式失效或需要验证") from error
     if root.tag != "rss":
         raise SearchError("搜索接口没有返回 RSS 结果")
@@ -233,10 +235,12 @@ def parse_results(content, limit):
         if not title or url in seen:
             continue
         seen.add(url)
-        snippet = PageText()
-        snippet.feed((item.findtext("description") or "")[:8000])
-        results.append(dict(id=len(results) + 1, title=title, url=url,
-                            snippet=" ".join(snippet.parts)[:700]))
+        entry = dict(id=len(results) + 1, title=title, url=url)
+        if not titles_only:
+            snippet = PageText()
+            snippet.feed((item.findtext("description") or "")[:8000])
+            entry["snippet"] = " ".join(snippet.parts)[:700]
+        results.append(entry)
         if len(results) >= limit:
             break
     if not results:
@@ -253,14 +257,18 @@ class WebSearchClient:
         """固定搜索入口与资源上限；测试可替换网络传输和公网 DNS。"""
         self.transport, self.resolver, self.timeout = transport, resolver, timeout
 
-    async def _get(self, url, seconds, limit=512 * 1024, rss=False):
+    async def _get(self, url, seconds, limit=512 * 1024, rss=False, should_stop=None):
         """逐跳校验并连接固定公网 IP，流式限制解压后大小和整次读取时限。"""
         async def request():
             """独立连接不携带 Cookie/代理/凭据；最多接受三次安全跳转。"""
             current = public_url(url)
             for _ in range(4):
                 parsed = urlsplit(current)
+                if rss and (parsed.scheme != "https" or parsed.hostname not in BING_HOSTS or parsed.path != "/search"):
+                    raise SearchError("搜索入口跳转到验证或陌生站点")
+                check_search_cancelled(should_stop)
                 addresses = await self.resolver(parsed.hostname, 443 if parsed.scheme == "https" else 80)
+                check_search_cancelled(should_stop)
                 # Host 与 TLS SNI 保持原始主机，socket 只连接核验后的公网地址。
                 target = httpx.URL(current).copy_with(host=addresses[0])
                 async with httpx.AsyncClient(trust_env=False, transport=self.transport, timeout=seconds,
@@ -273,8 +281,6 @@ class WebSearchClient:
                             if not location:
                                 raise SearchError("来源跳转缺少网址")
                             current = public_url(urljoin(current, location))
-                            if rss and urlsplit(current).hostname not in {"cn.bing.com", "www.bing.com"}:
-                                raise SearchError("搜索入口跳转到验证或陌生站点")
                             continue
                         response.raise_for_status()
                         kind = response.headers.get("content-type", "").lower()
@@ -293,6 +299,15 @@ class WebSearchClient:
         except (httpx.HTTPError, TimeoutError) as error:
             raise SearchError("网络超时或来源拒绝访问") from error
 
+    async def rss_results(self, query, host, *, seconds=8, should_stop=None, titles_only=False):
+        """只取指定必应入口的有界搜索列表，不访问结果网址，不进入任务或记忆管线。"""
+        if host not in BING_HOSTS:
+            raise SearchError("搜索入口无效")
+        url = str(httpx.URL(f"https://{host}/search", params={"q": query, "format": "rss"}))
+        _, body, _ = await self._get(url, seconds, rss=True, should_stop=should_stop)
+        check_search_cancelled(should_stop)
+        return await asyncio.to_thread(parse_results, body, 20, titles_only=titles_only)
+
     async def _search(self, query):
         """先国内必应入口，再固定全球入口；验证码和无结果不会作为正文交付。"""
         results = None
@@ -301,11 +316,9 @@ class WebSearchClient:
         weather = weather_query(query)
         if weather and weather.offset is not None and weather.location in PROVINCES:
             return await self._province_forecast(query, weather)
-        for host in ("cn.bing.com", "www.bing.com"):
+        for host in BING_HOSTS:
             try:
-                url = str(httpx.URL(f"https://{host}/search", params={"q": effective, "format": "rss"}))
-                _, body, _ = await self._get(url, 8, rss=True)
-                candidates = parse_results(body, 20)
+                candidates = await self.rss_results(effective, host)
                 if weather is not None:
                     candidates = [item for item in candidates
                         if weather.location.rstrip("市") in item["title"] + item["snippet"]

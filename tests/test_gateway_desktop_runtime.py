@@ -169,13 +169,16 @@ def test_local_terminal_status_releases_brain_busy(state):
 
 
 @pytest.mark.skipif(sys.version_info[:2] != (3, 11), reason="生产 Gateway GUI 使用 Python 3.11")
-def test_phone_session_keeps_files_memory_and_desktop_voice_separate(monkeypatch):
+@pytest.mark.parametrize("cloud", [False, True])
+def test_phone_session_keeps_files_memory_and_desktop_voice_separate(monkeypatch, cloud):
     """手机问答不消费桌面待交的文件或接收桌面记忆，语音用量单独进入原生日志。"""
     captured, logs, words = {}, [], []
 
     class Phone:
         """手机只有问答能力，若复用了桌面管线，object 上的调用会立即失败。"""
-        phone_usb = consent_image_search = True
+        phone_usb = True
+        consent_image_search = cloud
+        consent_web_search = not cloud
         _pipeline = object()
 
         def __init__(self, **kwargs):
@@ -195,18 +198,23 @@ def test_phone_session_keeps_files_memory_and_desktop_voice_separate(monkeypatch
 
         def stats(self):
             """只允许用量字段出现在日志。"""
-            return {"phone_search_requests": 2, "phone_search_tokens": 90, "transcript": "不可进入日志"}
+            return {"phone_search_requests": 2, "phone_search_tokens": 90, "transcript": "不可进入日志",
+                    "phone_web_queries": 3, "phone_web_model": 1, "phone_web_series": 1}
 
-    monkeypatch.setattr(desktop, "GatewayClient", Phone)
+    monkeypatch.setattr(desktop, "BailianClient" if cloud else "GatewayClient", Phone)
+    monkeypatch.setattr(desktop.BailianConfig, "load", lambda: object() if cloud else pytest.fail("禁止读取密钥"))
     runtime = desktop.DesktopRuntime()
     runtime.diagnostic_callback = logs.append
     runtime.transcript_callback = words.append
     runtime.set_task_inputs({"file": "保留"})
     cfg = Config(gateway_consent_devices=True, gateway_phone_usb=True, gateway_transcription_enabled=True,
-                 phone_image_search=True, image_search_consent=True)
+                 omni_backend="bailian" if cloud else "gateway", bailian_consent=cloud,
+                 phone_image_search=cloud, image_search_consent=cloud,
+                 phone_web_search=not cloud, web_search_consent=not cloud)
     runtime.start(cfg)
-    assert captured["consent_image_search"] is True
-    assert all(captured[key] is None for key in ("context_provider", "task_submitter", "memory_provider"))
+    assert captured["consent_image_search" if cloud else "consent_web_search"] is True
+    assert ("consent_web_search" if cloud else "consent_image_search") not in captured
+    assert all(captured.get(key) is None for key in ("context_provider", "task_submitter", "memory_provider"))
     assert runtime.task_inputs == {"file": "保留"}
     runtime.set_task_inputs({"file": "待交"})
     assert not runtime.choose_website("unused", 1) and not runtime.forget_websites()
@@ -215,4 +223,8 @@ def test_phone_session_keeps_files_memory_and_desktop_voice_separate(monkeypatch
     runtime._memory_changed(12, True)
     runtime.stop()
     assert runtime.task_inputs == {"file": "待交"} and not runtime.running
-    assert len(logs) == 1 and "2 次请求" in logs[0] and "90 Token" in logs[0] and "不可进入日志" not in logs[0]
+    assert len(logs) == 1 and "不可进入日志" not in logs[0]
+    if cloud:
+        assert "2 次请求" in logs[0] and "90 Token" in logs[0] and "免费网页" not in logs[0]
+    else:
+        assert "查询 3 次" in logs[0] and "匹配 2 次" in logs[0] and "Token" not in logs[0]

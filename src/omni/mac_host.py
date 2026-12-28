@@ -19,23 +19,18 @@ from .gateway_client import ROOT
 from .dialogue import voice_event, voice_notice
 
 
-def settings_for_start(config, changes, selected, consent, image_consent=False):
+def settings_for_start(config, changes, selected, consent, image_consent=False, web_consent=False):
     """以运行时实际授权的型号为准，拒绝使用过期界面状态启动云端会话。"""
     allowed = set(asdict(config)) - {'brain_model', 'gateway_consent_devices', 'bailian_consent',
-                                     'image_search_consent', 'omni_enabled'}
+                                     'image_search_consent', 'web_search_consent', 'omni_enabled'}
     values = {key: value for key, value in changes.items() if key in allowed}
-    cfg = replace(config, **values, brain_model=selected, gateway_consent_devices=True, bailian_consent=False,
-                  image_search_consent=False)
+    cfg = replace(config, **values, brain_model=selected, gateway_consent_devices=True, bailian_consent=False)
     if cfg.gateway_phone_usb:
         cfg.gateway_input_device = None
         cfg.omni_video_enabled = True
-    if cfg.phone_image_search:
-        if cfg.phone_image_search is not True or not cfg.gateway_phone_usb or image_consent is not True:
-            raise ValueError('需单独确认本次手机图搜图授权')
-        if cfg.omni_backend == "gateway" and not cfg.gateway_transcription_enabled:
-            raise ValueError('图搜图需要开启本地转写与视觉问答')
-        BailianConfig.load().validate()
-        cfg.image_search_consent = True
+    cfg.image_search_consent = cfg.phone_image_search is True and image_consent is True
+    cfg.web_search_consent = cfg.phone_web_search is True and web_consent is True
+    cfg.validate_phone_search()
     if cfg.omni_backend == 'bailian':
         if consent is not True:
             raise ValueError('需确认本次音画传输')
@@ -107,7 +102,8 @@ class MacHost(QObject):
     def __init__(self, config, *, auto_probe=True):
         """只建立本机管线，不读密钥、不申请设备权限。"""
         super().__init__()
-        self.config = replace(config, brain_model=MODEL, bailian_consent=False, image_search_consent=False)
+        self.config = replace(config, brain_model=MODEL, bailian_consent=False,
+                              image_search_consent=False, web_search_consent=False)
         self.profile = load_profile()
         self.runtime = DesktopRuntime(on_state_change=lambda running: self.event.emit('_running', running))
         self.runtime.brain_url = config.gateway_brain_url
@@ -303,7 +299,7 @@ class MacHost(QObject):
             self.runtime.brain_url = LMStudioClient(msg['url'].strip()).base_url
         elif cmd == 'start':
             cfg = settings_for_start(self.config, msg['config'], self.runtime.brain_model, msg.get('consent'),
-                                     msg.get('imageConsent'))
+                                     msg.get('imageConsent'), msg.get('webConsent'))
             if cfg.omni_backend == 'gateway' and self.backend.state not in {'ready', 'external'}:
                 raise ValueError('请先启动本地后端并等待就绪')
             if cfg.omni_video_enabled and not cfg.gateway_phone_usb:

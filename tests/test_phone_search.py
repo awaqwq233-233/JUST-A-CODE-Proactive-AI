@@ -277,26 +277,38 @@ def test_native_and_client_consent_is_scoped(monkeypatch, tmp_path):
     CONFIG.save()
     cfg = Config()
     values = dict(gateway_phone_usb=True, phone_image_search=True, image_search_consent=True)
-    for backend in ("gateway", "bailian"):
-        with pytest.raises(ValueError, match="单独"):
-            settings_for_start(cfg, dict(values, omni_backend=backend), cfg.brain_model, True)
-        approved = settings_for_start(cfg, dict(values, omni_backend=backend), cfg.brain_model, True, True)
-        assert approved.image_search_consent and approved.phone_image_search
-        assert not cfg.image_search_consent and not cfg.phone_image_search
-        with pytest.raises(ValueError):
-            settings_for_start(approved, {}, cfg.brain_model, True)
+    cloud = dict(values, omni_backend="bailian")
+    with pytest.raises(ValueError, match="单独"):
+        settings_for_start(cfg, cloud, cfg.brain_model, True)
+    approved = settings_for_start(cfg, cloud, cfg.brain_model, True, True)
+    assert approved.image_search_consent and approved.phone_image_search and not approved.web_search_consent
+    assert not cfg.image_search_consent and not cfg.phone_image_search
+    with pytest.raises(ValueError):
+        settings_for_start(approved, {}, cfg.brain_model, True)
+    monkeypatch.setattr(BailianConfig, "load", lambda: pytest.fail("本地不得读取百炼配置"))
+    with pytest.raises(ValueError, match="百炼"):
+        settings_for_start(cfg, values, cfg.brain_model, False, True)
+    web = dict(gateway_phone_usb=True, phone_web_search=True, web_search_consent=True)
+    with pytest.raises(ValueError, match="单独"):
+        settings_for_start(cfg, web, cfg.brain_model, True, True)
+    local = settings_for_start(cfg, web, cfg.brain_model, False, web_consent=True)
+    assert local.web_search_consent and local.phone_web_search and not local.image_search_consent
+    with pytest.raises(ValueError, match="单独"):
+        settings_for_start(local, {}, cfg.brain_model, False)
     with pytest.raises(ValueError, match="转写"):
-        settings_for_start(cfg, dict(values, gateway_transcription_enabled=False), cfg.brain_model, False, True)
+        settings_for_start(cfg, dict(web, gateway_transcription_enabled=False), cfg.brain_model, False, web_consent=True)
     with pytest.raises(ValueError):
         BailianClient(settings=CONFIG, consent_image_search=True)
     with pytest.raises(ValueError):
         GatewayClient(phone_usb=True, consent_image_search=True)
     with pytest.raises(ValueError):
         GatewayClient(phone_usb=True, transcription_enabled=True, consent_image_search=1)
+    with pytest.raises(ValueError, match="云端"):
+        GatewayClient(phone_usb=True, transcription_enabled=True, consent_image_search=True)
 
 
 @pytest.mark.parametrize("extra", [[], ["--gui"], ["--phone-usb"], ["--backend", "bailian"],
-                                   ["--phone-usb", "--no-transcription"]])
+                                   ["--phone-usb", "--no-transcription"], ["--phone-usb", "--transcription"]])
 def test_cli_image_search_must_be_deliberately_selected(extra, monkeypatch):
     """命令行不能在授权不完整的模式下启用检索或开启设备。"""
     monkeypatch.setattr(BailianConfig, "load", lambda: pytest.fail("不应读取密钥"))
@@ -378,6 +390,7 @@ def test_blocked_frame_can_still_answer_explicit_local_label(monkeypatch):
 @pytest.mark.parametrize("code,expected", [
     ("CR2032", True), ("M123", True), ("USB23456", True), ("AB32", False), ("PX-27", False),
     ("WH-1000XM5", True), ("WF1000XM4", True), ("GT-38B", False), ("Z123Pro", False), ("versionA120", False),
+    ("MIX 2S", True), ("MIX2S", True), ("RTX 5090 Ti", True), ("SM-S9280", True), ("iPhone 16 Pro", False),
     ("V202.1", False), ("ABC123456", False), ("SanDisk Extreme", False),
 ])
 def test_local_code_pronunciation_keeps_compound_suffixes(code, expected):
@@ -414,7 +427,7 @@ def test_local_code_verification_chooses_exactly_one_voice(monkeypatch, case):
             guard.set()
         return None if case in {"failure", "tail_failed"} else pcm
 
-    monkeypatch.setattr(search, "read_labels", lambda _: labels.LabelReading("matched", {"model": code}))
+    monkeypatch.setattr(labels, "read_labels", lambda _: labels.LabelReading("matched", {"model": code}))
     monkeypatch.setattr(labels, "spoken_evidence", synthesize)
     asyncio.run(client._identify((9, guard, ("model",), frame()), devices))
     assert written == ([] if case == "offline" else [phrase])

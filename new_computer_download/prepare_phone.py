@@ -22,7 +22,7 @@ DEST = ROOT / ".cache/phone" / BUNDLE
 
 
 def prepare_labels():
-    """构建 Vision 小工具，用已知的合成型号确认识别路径真实可用。"""
+    """构建 Vision 小工具，用内置合成型号核对中英文及英文复读路径。"""
     sys.path.insert(0, str(ROOT))
     try:
         from src.omni.phone_labels import SOURCE, CUE, NO_FRAME_CUE, SEARCH_CUE, asset_dir
@@ -74,7 +74,7 @@ def install(dry_run=False):
     """校验官方或离线归档，在同一文件系统内一次性发布完整安装。"""
     if dry_run:
         print(f"手机桥接 5.0.1（macOS arm64）→ {DEST}；SHA256 {ARCHIVE_SHA}")
-        print("本机 swiftc 构建 Vision 识别器并核对合成型号，say 生成标识、缺图与检索提示音，不录音或播放。")
+        print("本机 swiftc 构建 Vision 识别器，用混合和英文两种识别方式核对合成型号，say 生成标识、缺图与检索提示音，不录音或播放。")
         return
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise SystemExit("手机桥接当前支持 macOS Apple Silicon")

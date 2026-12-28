@@ -57,11 +57,12 @@ func privateLine(_ text: String) -> Bool {
 }
 
 /// 倾斜标签按文字左边缘估计字高。只有首个全图请求同时检查人脸和二维码的存在。
-func readLines(_ image: Data, region: CGRect, enlarged: CGImage? = nil, reading: inout Reading) throws -> Bool {
+func readLines(_ image: Data, region: CGRect, enlarged: CGImage? = nil,
+               latin: Bool, reading: inout Reading) throws -> Bool {
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.usesLanguageCorrection = false
-    request.recognitionLanguages = ["zh-Hans", "en-US"]
+    request.recognitionLanguages = latin ? ["en-US"] : ["zh-Hans", "en-US"]
     request.minimumTextHeight = enlarged == nil ? 0.025 : 0.014
     request.regionOfInterest = region
     if reading.views.isEmpty {
@@ -100,25 +101,37 @@ func readLines(_ image: Data, region: CGRect, enlarged: CGImage? = nil, reading:
     return small
 }
 
-// 安装和预热都走和实际请求相同的双区域识别路径。
-let probe = CommandLine.arguments.dropFirst().elementsEqual(["--self-test"])
-let input = probe ? (referenceImage() ?? Data()) : FileHandle.standardInput.readDataToEndOfFile()
-guard input.count <= 512 * 1024, input.starts(with: [0xff, 0xd8]) else { exit(2) }
-do {
+/// 同一隐私门槛和双区域核对用于两种语言设置。任一语言发现风险都不得继续搜索。
+func inspect(_ input: Data, latin: Bool) throws -> Reading {
     let outer = CGRect(x: 0, y: 0, width: 1, height: 1)
     let inner = CGRect(x: 0.1, y: 0.1, width: 0.8, height: 0.8)
     var reading = Reading()
-    let smallFull = try readLines(input, region: outer, reading: &reading)
-    let smallCenter = try readLines(input, region: inner, reading: &reading)
+    let smallFull = try readLines(input, region: outer, latin: latin, reading: &reading)
+    let smallCenter = try readLines(input, region: inner, latin: latin, reading: &reading)
     if (smallFull || smallCenter || reading.views.contains(where: { $0.isEmpty })),
        let zoom = enlargedCenter(input) {
-        _ = try readLines(input, region: outer, enlarged: zoom, reading: &reading)
-        _ = try readLines(input, region: inner, enlarged: zoom, reading: &reading)
+        _ = try readLines(input, region: outer, enlarged: zoom, latin: latin, reading: &reading)
+        _ = try readLines(input, region: inner, enlarged: zoom, latin: latin, reading: &reading)
     }
+    return reading
+}
+
+// 安装和预热分别核对两种语言。只有本地网页搜索可在全部视图无字时补读英文代号。
+let probe = CommandLine.arguments.dropFirst().elementsEqual(["--self-test"])
+let products = CommandLine.arguments.dropFirst().elementsEqual(["--web-products"])
+let input = probe ? (referenceImage() ?? Data()) : FileHandle.standardInput.readDataToEndOfFile()
+guard input.count <= 512 * 1024, input.starts(with: [0xff, 0xd8]) else { exit(2) }
+do {
+    var reading = try inspect(input, latin: false)
     if probe {
-        guard !reading.blocked, reading.views.allSatisfy({ lines in
-            lines.count == 1 && lines[0].replacingOccurrences(of: " ", with: "") == "MODEL:PX-27"
-        }) else { exit(4) }
+        let english = try inspect(input, latin: true)
+        for check in [reading, english] {
+            guard !check.blocked, check.views.allSatisfy({ lines in
+                lines.count == 1 && lines[0].replacingOccurrences(of: " ", with: "") == "MODEL:PX-27"
+            }) else { exit(4) }
+        }
+    } else if products && !reading.blocked && reading.views.allSatisfy({ $0.isEmpty }) {
+        reading = try inspect(input, latin: true)
     }
     let data = try JSONEncoder().encode(reading)
     FileHandle.standardOutput.write(data)

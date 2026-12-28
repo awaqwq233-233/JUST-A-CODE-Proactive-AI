@@ -44,7 +44,8 @@ import ScreenCaptureKit
             }
             guard let window = NSApp.windows.first(where: { $0.isVisible && $0.contentView != nil }) else { exit(2) }
             window.setContentSize(NSSize(width: 1100, height: 700))
-            for (index, page) in [Page.home, .home, .tasks, .memory, .settings, .logs, .home, .home, .home].enumerated() {
+            let pages = [Page.home, .home, .tasks, .memory, .settings, .settings, .logs, .home, .home, .home]
+            for (index, page) in pages.enumerated() {
                 model.previewScheme = index == 1 ? .dark : .light
                 NSApp.appearance = NSAppearance(named: index == 1 ? .darkAqua : .aqua)
                 if index == 1 {
@@ -56,16 +57,32 @@ import ScreenCaptureKit
                 }
                 if index == 4 {
                     model.config["gateway_phone_usb"] = true
-                    guard model.phone && !model.config.flag("phone_image_search") else { exit(12) }
+                    guard model.cloudVoice && model.phone && !model.imageSearch && !model.webSearch else { exit(12) }
+                    let options = model.config
+                    model.config["omni_backend"] = "gateway"
+                    model.config["phone_web_search"] = true
+                    guard model.webSearch && model.mediaNotice.contains("必应") else { exit(14) }
+                    model.config["omni_backend"] = "bailian"
+                    guard !model.webSearch && !model.imageSearch else { exit(15) }
+                    model.config["phone_image_search"] = true
+                    guard model.imageSearch && model.mediaNotice.contains("图搜图") else { exit(16) }
+                    model.config["omni_backend"] = "gateway"
+                    model.config["gateway_transcription_enabled"] = false
+                    guard !model.imageSearch && !model.webSearch else { exit(17) }
+                    model.config = options
                     let snapshot = model.state
                     model.state = ["phase":"live", "state":"ready", "speaking":true, "listening":true]
                     guard model.status == "正在回应 · 也在听" else { exit(13) }
                     model.state = snapshot
                 }
-                if index == 5 { model.config["gateway_phone_usb"] = false }
+                if index == 5 { model.config["omni_backend"] = "gateway" }
+                if index == 6 {
+                    model.config["gateway_phone_usb"] = false
+                    model.config["omni_backend"] = "bailian"
+                }
                 model.page = page
-                if index == 6 { model.panel = .task }
-                if index == 7 {
+                if index == 7 { model.panel = .task }
+                if index == 8 {
                     if bridged {
                         model.send("credentials")
                         try? await Task.sleep(for: .seconds(0.3))
@@ -74,10 +91,10 @@ import ScreenCaptureKit
                         model.send("voiceSelection", ["action":"enable", "host":model.credentials.text("host")])
                     } else { model.panel = .credentials }
                 }
-                if index == 8 { model.panel = .backend }
+                if index == 9 { model.panel = .backend }
                 try? await Task.sleep(for: .seconds(0.52))
                 if index == 1 && (model.brain != 2 || !model.cloudVoice) { exit(8) }
-                if index == 7 && bridged && (model.voiceBusy || model.credentials.object("voice").text("action") != "default") {
+                if index == 8 && bridged && (model.voiceBusy || model.credentials.object("voice").text("action") != "default") {
                     exit(11)
                 }
                 do {
@@ -97,7 +114,7 @@ import ScreenCaptureKit
                     print("无法读取当前测试窗口", error.localizedDescription)
                     exit(4)
                 }
-                if index >= 6 {
+                if index >= 7 {
                     model.panel = nil
                     try? await Task.sleep(for: .seconds(0.35))
                 }

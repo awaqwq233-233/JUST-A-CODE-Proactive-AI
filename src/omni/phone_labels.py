@@ -16,6 +16,7 @@ NO_FRAME_CUE = "没收到画面，请再问一次。"
 SEARCH_CUE = "我查一下相似款。"
 SEARCH_MISS = "没查到可靠型号，请对准机身或包装上的型号标识。"
 SEARCH_FAILED = "查图暂时不可用，请对准机身或包装上的型号标识。"
+WEB_FAILED = "网页搜索暂时不可用，请对准机身或包装上的型号标识。"
 _NAMES = {"model": "型号", "finish": "配色"}
 _FIELD = re.compile(r"(型号|机型|model(?: name| no\.?)?|官方配色|配色|官方颜色|colou?r)\s*[:：]?\s*(.+)", re.I)
 _MODEL = re.compile(r"(?=.*[0-9])(?:[a-z]{1,12} )?[a-z0-9][a-z0-9.-]{0,14}(?: (?:pro|max|plus|mini|ultra|se|lite|air)){0,2}", re.I)
@@ -58,6 +59,7 @@ class LabelReading(dict):
         """状态供本机统计，文字只在本轮使用。"""
         super().__init__(labels or {})
         self.status, self.hint, self.brand = status, hint, ""
+        self.product = None
 
 
 def _printed_codes(lines):
@@ -101,6 +103,9 @@ def _reading(stdout):
         brands = [[name for line in lines if (name := printed_brand(line))] for lines in views]
         if all(len(names) <= 1 for names in brands):
             reading.brand = _agreed([names[0] if names else "" for names in brands])
+        if "model" not in reading:
+            from .phone_products import printed_product
+            reading.product = printed_product(views, _agreed)
     return reading
 
 
@@ -135,12 +140,15 @@ def _fields(views, sensitive):
     return LabelReading("unclear")
 
 
-def read_labels(jpeg):
-    """后台限时读取本轮开口图，区分正常无字、工具故障和冷启动超时。"""
+def read_labels(jpeg, *, web_products=False):
+    """后台限时读取开口图。仅本地网页核对允许无字时补读拉丁代号，总时限保持不变。"""
     if not jpeg or len(jpeg) > 512 * 1024 or not jpeg.startswith(b"\xff\xd8"):
         return LabelReading("no_frame")
     try:
-        result = subprocess.run([asset_dir() / "read-labels"], input=jpeg, stdout=subprocess.PIPE,
+        command = [asset_dir() / "read-labels"]
+        if web_products is True:
+            command.append("--web-products")
+        result = subprocess.run(command, input=jpeg, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, timeout=4, check=True)
         return _reading(result.stdout)
     except FileNotFoundError:
@@ -244,8 +252,9 @@ def _synthesize(text, *, seconds=12, faster=False):
 
 
 def needs_code_speech(text):
-    """独立长数字代号用系统分读，长数字又带版本尾码时用同一声音保留复合拼写。"""
-    return bool(re.search(r"(?<![A-Za-z0-9.-])[A-Z]{1,4}(?:[0-9]{3,5}|-?[0-9]{4,5}[A-Z]{1,3}[0-9])"
+    """系统音色保留独立长代号和大写系列的版本尾码，避免把短代际与字母连成英文单词。"""
+    return bool(re.search(r"(?<![A-Za-z0-9.-])[A-Z]{1,4}(?: ?[0-9]{3,5}|-?[0-9]{4,5}[A-Z]{1,3}[0-9]"
+                          r"| ?[0-9]{1,3}[A-Z]|-[A-Z][0-9]{3,5})"
                           r"(?![A-Za-z0-9.-])", text))
 
 
@@ -263,8 +272,8 @@ def readout_text(text):
 def spoken_evidence(text):
     """百炼原声与证据不符或本地原声来不及派发时，只合成程序组好的短句。"""
     if (not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 .，。-]{1,100}", text)
-            or (text not in (SEARCH_MISS, SEARCH_FAILED)
-                and not text.startswith(("标识上写着", "画面上读到", "搜到的相似款", "相似图指向")))):
+            or (text not in (SEARCH_MISS, SEARCH_FAILED, WEB_FAILED)
+                and not text.startswith(("标识上写着", "画面上读到", "搜到的相似款", "相似图指向", "网页资料指向")))):
         return None
     return _synthesize(readout_text(text))
 

@@ -777,28 +777,41 @@ def test_bailian_voice_dialog_cancel_create_and_switch(window, monkeypatch, tmp_
 
 
 @pytest.mark.parametrize("cloud", [False, True])
-def test_phone_image_search_is_a_separate_per_launch_decision(window, monkeypatch, tmp_path, cloud):
+def test_phone_search_is_a_separate_per_launch_decision(window, monkeypatch, tmp_path, cloud):
     """手机本地和云端都需要单独授权检索，拒绝和重新启动均不能沿用旧同意。"""
     from src.omni import bailian_config
     monkeypatch.setattr(bailian_config, "CONFIG_PATH", tmp_path / "bailian.json")
-    gui.BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "masked").save()
+    if cloud:
+        gui.BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "masked").save()
+    else:
+        monkeypatch.setattr(gui.BailianConfig, "load", lambda: pytest.fail("本地网页搜索不能读百炼凭据"))
+    assert window.web_search_chk.isHidden() and not window.web_search_chk.isChecked()
     assert window.image_search_chk.isHidden() and not window.image_search_chk.isChecked()
     window.source_combo.setCurrentIndex(window.source_combo.findData(True))
     window.transcription_chk.setChecked(False)
-    assert window.image_search_chk.isHidden()
+    assert window.web_search_chk.isHidden() and window.image_search_chk.isHidden()
     if cloud:
         window.voice_switch.setValue(1)
     else:
         window.transcription_chk.setChecked(True)
-    assert not window.image_search_chk.isHidden()
-    window.image_search_chk.setChecked(True)
-    assert window._collect_config().phone_image_search and not window._collect_config().image_search_consent
+    active, hidden = (window.image_search_chk, window.web_search_chk) if cloud else (
+        window.web_search_chk, window.image_search_chk)
+    assert not active.isHidden() and hidden.isHidden()
+    active.setChecked(True)
+    hidden.setChecked(True)
+    config = window._collect_config()
+    assert config.phone_image_search == cloud and config.phone_web_search != cloud
+    assert not config.web_search_consent and not config.image_search_consent
     choices = iter([gui.QMessageBox.No, gui.QMessageBox.Yes, gui.QMessageBox.No])
     calls = []
 
     def confirm(parent, title, body, buttons, default):
-        """检查弹窗专门说明图搜图并默认拒绝。"""
-        assert "图搜图" in title and "百炼" in body and default == gui.QMessageBox.No
+        """检查弹窗只解释当前的传输、费用并默认拒绝。"""
+        assert default == gui.QMessageBox.No
+        if cloud:
+            assert "图搜图" in title and "百炼" in body and "计费" in body and "必应" not in body
+        else:
+            assert "免费" in title and "必应" in body and "不上传图片" in body and "百炼" not in body
         calls.append(title)
         return next(choices)
 
@@ -808,14 +821,16 @@ def test_phone_image_search_is_a_separate_per_launch_decision(window, monkeypatc
     assert not window.runtime.starts
     window._toggle_run()
     wait_gui(lambda: window.start_btn.text() == "停止语音")
-    assert window.config.image_search_consent and not window.image_search_chk.isEnabled()
+    assert window.config.image_search_consent == cloud and window.config.web_search_consent != cloud
+    assert not active.isEnabled()
     window._safe_stop_runtime()
     wait_gui(lambda: not window._stopping)
-    assert not window._collect_config().image_search_consent
+    assert not window._collect_config().image_search_consent and not window._collect_config().web_search_consent
     window._toggle_run()
     assert len(calls) == 3 and window.runtime.starts == 1
     window.source_combo.setCurrentIndex(window.source_combo.findData(False))
     assert window.image_search_chk.isHidden() and not window._collect_config().phone_image_search
+    assert window.web_search_chk.isHidden() and not window._collect_config().phone_web_search
 
 
 @pytest.mark.parametrize("state,code,phrase", [

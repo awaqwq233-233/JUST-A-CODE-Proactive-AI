@@ -253,7 +253,7 @@ struct CapturePane: View {
             }.pickerStyle(.menu).controlSize(.large).disabled(!model.unlocked)
             Divider()
             HStack {
-                Label(model.cloudVoice ? (model.video ? "百炼 · 语音与开口帧" : "百炼 · 仅语音") : "音视频不落盘", systemImage: "lock")
+                Label(model.mediaNotice, systemImage: "lock")
                     .font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 Button("设备设置", systemImage: "slider.horizontal.3") { model.page = .settings }.buttonStyle(.borderless)

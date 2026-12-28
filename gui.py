@@ -689,10 +689,13 @@ class MainWindow(QMainWindow):
         voice_page.addWidget(self.local_voice_panel)
         self.transcription_chk = QCheckBox("本地转写与电脑任务")
         self.transcription_chk.setChecked(self.config.gateway_transcription_enabled)
+        self.web_search_chk = QCheckBox("型号看不清时用免费网页搜索")
+        self.web_search_chk.setToolTip("本次启动单独授权，仅把产品关键词发给必应，不发图片或语音，不调用付费模型。")
         self.image_search_chk = QCheckBox("型号看不清时用百炼图搜图")
         self.image_search_chk.setToolTip("本次启动单独授权，额外上传开口画面中央区域，可能计费。")
         self.transcription_chk.toggled.connect(self._sync_source_controls)
-        self._controls.append(self.image_search_chk)
+        self._controls.extend((self.web_search_chk, self.image_search_chk))
+        voice_page.insertWidget(0, self.web_search_chk)
         voice_page.insertWidget(0, self.image_search_chk)
         self._controls.append(self.transcription_chk)
         speech.addWidget(self.transcription_chk)
@@ -742,7 +745,8 @@ class MainWindow(QMainWindow):
         for widget in (self.input_device_combo, self.camera_spin, self.video_enabled_chk):
             widget.setEnabled(self.source_combo.isEnabled() and not phone)
         self.video_enabled_chk.setVisible(not phone)
-        self.image_search_chk.setVisible(bool(phone and (cloud or self.transcription_chk.isChecked())))
+        self.web_search_chk.setVisible(bool(phone and not cloud and self.transcription_chk.isChecked()))
+        self.image_search_chk.setVisible(bool(phone and cloud))
         self.transcription_chk.setText("本地转写与视觉问答" if phone else "本地转写与电脑任务")
         self.transcription_chk.setToolTip("按开口时的手机画面回答视觉问题" if phone else "开启本地转写及受限电脑任务")
         if hasattr(self, "backend"):
@@ -1324,8 +1328,10 @@ class MainWindow(QMainWindow):
         video = self.source_combo.currentData() or self.video_enabled_chk.isChecked()
         cloud_label = "百炼 · 语音和开口帧" if video else "百炼 · 仅发送语音"
         private = cloud_label if cloud else "原始音视频不保存"
-        if self.runtime.running and getattr(client, "consent_image_search", False):
-            private = "百炼 · 语音、开口帧和图搜图" if cloud else "本地语音 · 百炼图搜图"
+        if self.runtime.running and getattr(client, "consent_web_search", False) is True:
+            private = "本地语音 · 必应仅收产品关键词"
+        elif self.runtime.running and getattr(client, "consent_image_search", False) is True:
+            private = "百炼 · 语音、开口帧和图搜图"
         self.privacy_label.setText(private)
         self.camera_hint.setText("640 × 480" if video else "仅语音")
         if self.video_label.pixmap().isNull():
@@ -1362,9 +1368,14 @@ class MainWindow(QMainWindow):
                 voice = Path(config.omni_ref_audio)
                 if not (voice if voice.is_absolute() else ROOT/voice).is_file():
                     raise ValueError("参考音频文件不存在")
-            if config.phone_image_search:
+            if config.phone_web_search:
+                from src.omni.phone_web import WEB_CONSENT
+                if QMessageBox.question(self, "本次允许免费网页搜索？", WEB_CONSENT,
+                                       QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return
+                config.web_search_consent = True
+            elif config.phone_image_search:
                 from src.omni.phone_search import CONSENT
-                BailianConfig.load().validate()
                 if QMessageBox.question(self, "本次允许百炼图搜图？", CONSENT,
                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
                     return
@@ -1511,9 +1522,11 @@ class MainWindow(QMainWindow):
         return replace(self.config, omni_enabled=True, omni_backend=self.voice_switch.currentData(),
             brain_model=self.brain_switch.currentData(),
             bailian_consent=False,
-            phone_image_search=bool(self.source_combo.currentData() and self.image_search_chk.isChecked()
-                                    and (self.transcription_chk.isChecked() or self.voice_switch.currentData() == "bailian")),
-            image_search_consent=False,
+            phone_web_search=bool(self.source_combo.currentData() and self.voice_switch.currentData() == "gateway"
+                                  and self.transcription_chk.isChecked() and self.web_search_chk.isChecked()),
+            phone_image_search=bool(self.source_combo.currentData() and self.voice_switch.currentData() == "bailian"
+                                    and self.image_search_chk.isChecked()),
+            web_search_consent=False, image_search_consent=False,
             gateway_consent_devices=True, gateway_phone_usb=self.source_combo.currentData(),
             gateway_input_device=self.input_device_combo.currentData(),
             gateway_output_device=self.output_device_combo.currentData(),

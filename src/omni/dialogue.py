@@ -116,7 +116,7 @@ def visual_question_key(text):
 
 
 # 英文商标单独朗读时容易错音。只有完整可见的品牌名才换成对应的中文读法。
-_BRAND_READINGS = {
+BRAND_READINGS = {
     "luckin coffee": "瑞幸咖啡", "logitech": "罗技", "starbucks": "星巴克",
     "nescafé": "雀巢咖啡", "nescafe": "雀巢咖啡", "razer": "雷蛇", "sandisk": "闪迪",
     "sony": "索尼", "samsung": "三星", "huawei": "华为", "xiaomi": "小米",
@@ -128,7 +128,7 @@ def printed_brand(line):
     """整行匹配已有商标读法，排除广告句、适配对象、单个图案与自由文字。"""
     key = " ".join(unicodedata.normalize("NFKC", line).casefold().split())
     key = re.sub(r"^(?:品牌|brand)\s*:\s*", "", key)
-    return _BRAND_READINGS.get(key, key if key in _BRAND_READINGS.values() else "")
+    return BRAND_READINGS.get(key, key if key in BRAND_READINGS.values() else "")
 
 
 def short_caption(text, kind, subject=""):
@@ -152,7 +152,7 @@ def short_caption(text, kind, subject=""):
                 r"^(?:电脑|键盘|咖啡机|手机|耳机|电池|内存卡|存储卡|SD卡|相机)$|鼠标$|咖啡豆$|包装[袋盒]?$", part)
                 or re.search(r"[\u4e00-\u9fff]", part) and len(part) > 12):
             return unknown
-        part = _BRAND_READINGS.get(" ".join(part.casefold().split()), part)
+        part = BRAND_READINGS.get(" ".join(part.casefold().split()), part)
     elif subject and re.sub(r"^(?:这是|是)?(?:一[只台个包瓶袋款])?", "", part) == subject:
         return "看不清具体是哪一种。"
     elif not part or len(part) > 42 or (subject and re.search(r"看不清|没有看到|无法辨认", part)):

@@ -120,8 +120,11 @@ def main(argv=None) -> int:
     parser.add_argument("--input-device", type=int)
     parser.add_argument("--output-device", type=int)
     parser.add_argument("--phone-usb", action="store_true", help="使用 USB 手机后摄和麦克风，播放设备独立选择")
-    parser.add_argument("--consent-image-search", action="store_true",
-                        help="本次手机明确追问型号而标识不清时，额外上传开口画面中央区域给百炼图搜图，可能计费")
+    search = parser.add_mutually_exclusive_group()
+    search.add_argument("--consent-web-search", action="store_true",
+                        help="本地手机语音追问型号时，允许向必应发送产品关键词免费查网页，不上传图片或语音")
+    search.add_argument("--consent-image-search", action="store_true",
+                        help="百炼手机语音追问型号时，允许额外上传开口画面中央区域给百炼图搜图，可能计费")
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--no-video", action="store_true")
     parser.add_argument("--fps", type=int, default=5, choices=range(5, 11), help="相机预览帧率")
@@ -137,7 +140,7 @@ def main(argv=None) -> int:
     group.add_argument("--transcription", dest="transcription", action="store_true",
                        help="开启本地转写。手机用于视觉问答和连续接话，桌面可用受限电脑任务，文件验证需显式开启")
     group.add_argument("--no-transcription", dest="transcription", action="store_false",
-                       help="关闭本地转写，停用本地手机追问判断、标识核对和查图")
+                       help="关闭本地转写，停用本地手机追问判断、标识核对和网页搜索")
     parser.set_defaults(transcription=None)
     from .transcription_worker import DEFAULT_MODEL_DIR
     import os
@@ -147,13 +150,11 @@ def main(argv=None) -> int:
     parser.add_argument('--memory-dir', type=Path, help='显式隔离记忆目录；文件回放仅指定此项才接入记忆')
     args = parser.parse_args(argv)
     cloud = args.backend == "bailian"
-    if args.consent_image_search:
-        if args.gui or not args.phone_usb or (not cloud and args.transcription is not True):
-            parser.error("--consent-image-search 仅限 --phone-usb 终端会话，本地需同时明确 --transcription")
-        try:
-            BailianConfig.load().validate()
-        except ValueError as error:
-            parser.error(str(error))
+    if args.consent_web_search and (cloud or args.gui or not args.phone_usb or args.transcription is not True):
+        parser.error("--consent-web-search 仅限本地终端会话，需同时指定 --phone-usb --transcription")
+    if args.consent_image_search and (not cloud or args.gui or not args.phone_usb):
+        parser.error("--consent-image-search 仅限 --backend bailian --phone-usb 终端会话，"
+                     "本地请用 --phone-usb --transcription --consent-web-search")
     if cloud and (args.input_file or args.image_file or args.memory_dir or args.transcription is not None):
         parser.error("百炼使用实时设备与云端转写，不支持文件回放、本地转写开关或记忆目录")
     if args.consent_cloud and not cloud:
@@ -228,14 +229,14 @@ def main(argv=None) -> int:
             request_camera_permission(args.camera)
     name = "百炼" if cloud else "Gateway"
     kwargs.update(callbacks=ConsoleCallbacks(name), phone_usb=args.phone_usb, consent_devices=True,
-                  consent_image_search=args.consent_image_search,
                   input_device=args.input_device, output_device=args.output_device, camera=args.camera,
                   video_enabled=video_enabled, session_seconds=args.session_seconds, video_fps=args.fps,
                   mic_gain=args.mic_gain, retry_limit=args.retry_limit)
     if cloud:
-        client = BailianClient(settings=settings, consent_cloud=True, vad_mode=args.bailian_vad or DEFAULT_VAD, **kwargs)
+        client = BailianClient(settings=settings, consent_cloud=True, consent_image_search=args.consent_image_search,
+                               vad_mode=args.bailian_vad or DEFAULT_VAD, **kwargs)
     else:
-        client = GatewayClient(url=args.url, ref_audio_path=args.voice,
+        client = GatewayClient(url=args.url, ref_audio_path=args.voice, consent_web_search=args.consent_web_search,
                                transcription_enabled=args.transcription if args.transcription is not None else (
                                    args.input_file is None and os.environ.get("JAC_TRANSCRIPTION_ENABLED", "1").lower() not in {"0", "false", "no", "off"}),
                                whisper_model_dir=args.whisper_model_dir, brain_url=args.brain_url, **kwargs)
@@ -270,7 +271,10 @@ def main(argv=None) -> int:
             print(f"\n[{name}] {note}")
     else:
         report["m0_acceptance"] = "user_approved_30min_waived"
-    if args.consent_image_search:
+    if args.consent_web_search:
+        from .phone_web import web_search_note
+        print(web_search_note(report["stats"]))
+    elif args.consent_image_search:
         from .phone_search import search_note
         print(search_note(report["stats"]))
     args.report.parent.mkdir(parents=True, exist_ok=True)

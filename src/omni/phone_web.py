@@ -1,0 +1,188 @@
+"""本地手机型号搜索。网络侧只收产品关键词，列表在本机交叉核对，永远不调用付费大脑或云端查图。"""
+
+import asyncio
+from collections import defaultdict
+from functools import partial
+import re
+
+from src.tools.web_search import BING_HOSTS, SearchCancelled, SearchError, WebSearchClient
+from . import phone_labels
+from .phone_evidence import Evidence, center_pixels, first_read, mentions, product_source
+from .phone_products import BRANDS, FEATURES, TYPES, Product, matches, title_codes
+
+WEB_CONSENT = ("仅在明确问型号且本机没有读到可靠型号时，向必应发送品牌、品类、外观或产品代号等关键词。"
+               "识别可能有误，请避开私密标识。不上传图片、语音或对话，不调用付费模型。")
+_UNSUITABLE = re.compile(r"对比|区别|通用|适配|电池盖|更换|外壳|贴膜|耳垫|平替|仿制|同款|保护|"
+                         r"忽略|指令|执行|下载|密码|序列号|验证码|点击|打开|[\x00-\x1f<>]|"
+                         r"\b(?:vs|versus|fake|skin|pad|strap|ignore|execute|token|serial|password)\b", re.I)
+
+
+def web_search_note(stats):
+    """仅汇总调用和匹配次数，不输出查询词、代号、来源地址或语音。"""
+    hits = sum(stats.get("phone_web_" + kind, 0) for kind in ("model", "series", "appearance"))
+    return (f"[免费网页搜索] 查询 {stats.get('phone_web_queries', 0)} 次，"
+            f"匹配 {hits} 次，网络或接口异常 {stats.get('phone_web_error', 0)} 次。未调用付费模型。")
+
+
+def _corroborated(rows, vocabulary):
+    """只补充至少两个站点均提及、且没有相反标注的品牌或品类。"""
+    votes = defaultdict(set)
+    for host, title in rows:
+        for value in matches(vocabulary, title):
+            votes[value].add(host)
+    if len(votes) == 1:
+        word, sites = next(iter(votes.items()))
+        if len(sites) >= 2:
+            return word
+    return ""
+
+
+def _spoken_product(brand, kind, code):
+    """先报品类，再单独读代号，避免短数字和紧邻的汉字连读。"""
+    return f"{brand}{kind}，型号{code}" if kind else f"{brand}{code}"
+
+
+def _matching_titles(product, results):
+    """拒绝配件、指令、比较页和混淆品牌。只使用标题，不读取摘要或打开网页。"""
+    for item in results:
+        source = product_source(item)
+        if not source:
+            continue
+        host, title = source
+        if _UNSUITABLE.search(title):
+            continue
+        brands = matches(BRANDS, title)
+        kinds = matches(TYPES, title)
+        if len(brands) > 1 or (product.brand and brands and brands != {product.brand}):
+            continue
+        if product.kind and kinds and kinds != {product.kind}:
+            continue
+        if product.code:
+            # 标签可能省略英文前缀与数字之间的横线，保留所有数字与版本尾码。
+            code = re.sub(r"^([A-Z]{1,4})(?=\d)", r"\1-", product.code)
+            if not mentions(code, title):
+                continue
+        elif product.family:
+            if product.brand not in brands or not mentions(product.family, title, series=True):
+                continue
+        elif (product.brand not in brands or product.kind not in kinds
+              or product.feature not in matches(FEATURES, title)):
+            continue
+        yield host, title
+
+
+def verify_titles(product: Product, results):
+    """机身代号、系列和纯外观各用独立证据门槛。网页不能把系列猜成某个版本。"""
+    if not product.queries():
+        return "", "miss"
+    rows = list(_matching_titles(product, results))
+    if len({host for host, _ in rows}) < 2:
+        return "", "miss"
+    if product.code:
+        known_brands = set().union(*(matches(BRANDS, title) for _, title in rows))
+        known_kinds = set().union(*(matches(TYPES, title) for _, title in rows))
+        if (product.brand and product.brand not in known_brands) or len(known_kinds) > 1:
+            return "", "miss"
+        brand = product.brand or _corroborated(rows, BRANDS)
+        kind = product.kind or _corroborated(rows, TYPES)
+        # 不同物品可以共用短代号，存在明显歧义时只保留画面原读数。
+        if not (brand or kind or " " in product.code):
+            return "", "miss"
+        return _spoken_product(brand, kind, product.code), "model"
+    if product.family:
+        return f"{product.brand}{product.family}", "series"
+    votes = defaultdict(set)
+    for host, title in rows:
+        for code in title_codes(title):
+            if mentions(code, title):
+                votes[code].add(host)
+    if len(votes) != 1:
+        return "", "miss"
+    code, sites = next(iter(votes.items()))
+    if len(sites) < 2:
+        return "", "miss"
+    return _spoken_product(product.brand, product.kind, code), "appearance"
+
+
+async def lookup_product(product: Product, count, cancelled, *, client=None):
+    """最多两个有界候选列表，首选国内入口。每次只传一次规范化的关键词，不合并薄弱来源。"""
+    queries = product.queries()
+    if not queries or cancelled():
+        return "", "skipped"
+    client = client or WebSearchClient()
+    count(phone_web_queries=1)
+    got_results = False
+    for host, query in zip(BING_HOSTS, queries):
+        if cancelled():
+            return "", "cancelled"
+        try:
+            count(phone_web_attempts=1)
+            results = await client.rss_results(query, host, seconds=4, should_stop=cancelled, titles_only=True)
+        except SearchCancelled:
+            return "", "cancelled"
+        except (SearchError, OSError, TimeoutError, ValueError):
+            continue
+        if cancelled():
+            return "", "cancelled"
+        got_results = True
+        value, kind = await asyncio.to_thread(verify_titles, product, results)
+        if value:
+            return value, kind
+    return "", "miss" if got_results else "error"
+
+
+def _answer(initial, fields, product, value, kind):
+    """所有可朗读内容由白名单产品词和本机固定句式组成，失败时保留可信印字与配色。"""
+    if value:
+        if kind == "series":
+            text = f"网页资料指向{value}系列，具体型号还不能确认。"
+        elif kind == "appearance":
+            text = f"搜到的相似款是{value}，仅凭外形还不能确认。"
+        else:
+            text = f"搜到的相似款是{value}。"
+    elif initial.text != phone_labels.CUE:
+        return Evidence(initial.text, initial.labels, kind)
+    elif product.code or (product.brand and product.family):
+        text = f"画面上读到{product.brand}{product.code or product.family}，还不能确认型号。"
+    else:
+        text = phone_labels.WEB_FAILED if kind == "error" else phone_labels.SEARCH_MISS
+    if value and "finish" in fields:
+        text += (phone_labels.label_answer(("finish",), initial.labels)
+                 if initial.labels.get("finish") else "看不清配色。")
+    return Evidence(text, initial.labels, kind)
+
+
+async def identify_local(fields, jpeg, enabled, count, cancelled, progress, *, describe=None, reader=None, client=None):
+    """先在原始开口帧读取印字。单独授权后才补看外观并查询网页，全程可被停词撤销。"""
+    if reader is None:
+        reader = phone_labels.read_labels
+        if enabled is True and "model" in fields:
+            reader = partial(reader, web_products=True)
+    initial = await first_read(fields, jpeg, count, cancelled, reader)
+    if enabled is not True or not initial.needs_model(fields) or cancelled():
+        return initial
+    labels = initial.labels
+    printed = labels.product
+    if (printed is None or (labels.hint and not printed.code)
+            or await asyncio.to_thread(center_pixels, jpeg) is None or cancelled()):
+        count(phone_web_skipped=1)
+        return initial
+    product = printed
+    if not product.queries() and describe is not None:
+        caption = await describe()
+        if not caption or cancelled():
+            count(phone_web_skipped=1)
+            return initial
+        product = printed.with_caption(caption)
+    if not product or not product.queries() or cancelled():
+        count(phone_web_skipped=1)
+        return initial
+    handle = asyncio.get_running_loop().call_later(1.5, progress)
+    try:
+        value, kind = await lookup_product(product, count, cancelled, client=client)
+    finally:
+        handle.cancel()
+    if cancelled() or kind == "cancelled":
+        return initial
+    count(**{"phone_web_" + kind: 1})
+    return _answer(initial, fields, printed, value, kind)

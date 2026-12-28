@@ -12,6 +12,8 @@ class Config:
     omni_enabled: bool = True
     omni_backend: str = "gateway"
     bailian_consent: bool = False
+    phone_web_search: bool = False
+    web_search_consent: bool = False
     phone_image_search: bool = False
     image_search_consent: bool = False
     gateway_url: str = "ws://127.0.0.1:8006"
@@ -30,6 +32,19 @@ class Config:
     whisper_model_dir: str = os.path.expanduser("~/.cache/jac/models/whisper-small")
     gateway_brain_url: str = "http://127.0.0.1:12345"
     brain_model: str = MODEL
+
+    def validate_phone_search(self):
+        """每个后端只接受本次明确授权的检索方式，切换服务时禁止继承另一条路径。"""
+        if self.phone_web_search is not False:
+            if (self.phone_web_search is not True or self.web_search_consent is not True
+                    or self.gateway_phone_usb is not True or self.omni_backend != "gateway"):
+                raise ValueError("请仅在本地手机语音中单独确认本次免费网页搜索")
+            if self.gateway_transcription_enabled is not True:
+                raise ValueError("免费网页搜索需要开启本地转写与视觉问答")
+        if self.phone_image_search is not False and (
+                self.phone_image_search is not True or self.image_search_consent is not True
+                or self.gateway_phone_usb is not True or self.omni_backend != "bailian"):
+            raise ValueError("请仅在百炼手机语音中单独确认本次图搜图")
 
     @classmethod
     def load(cls):

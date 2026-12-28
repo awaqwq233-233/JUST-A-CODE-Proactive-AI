@@ -63,16 +63,16 @@ def main():
         QTimer.singleShot(28000, host.process.terminate)
         with patch.object(bailian_voice, "_post", side_effect=AssertionError("预览不允许联网")):
             status = host.run(executable)
-        assert bailian_voice.selected_voice(settings) == identifier
         assert not status and host.closed and host.requested_quit and host.process.exitCode() == 0, (
             status, host.closed, host.requested_quit, host.process.exitCode(), host.phase)
+        assert bailian_voice.selected_voice(settings) == identifier
         assert host.runtime.brain_model == 'qwen/qwen4-35b-a3b' and host.runtime.omni_client is None
         assert host.runtime.tasks is None and host.runtime.memory is None
-        captures = [Path(tmp) / f'mac-{i}.png' for i in range(9)]
+        captures = [Path(tmp) / f'mac-{i}.png' for i in range(10)]
         assert all(image.is_file() and image.stat().st_size > 0 for image in captures)
         for image in captures:
             image.replace(directory / image.name)
-        print("原生界面、本机双向管道、模型和音色切换、9 个视图和异步退出通过")
+        print("原生界面、本机双向管道、两路手机检索、模型和音色切换、10 个视图和异步退出通过")
     return 0
 
 

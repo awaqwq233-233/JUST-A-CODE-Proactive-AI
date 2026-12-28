@@ -156,13 +156,11 @@ class GatewayRuntime:
         cloud = config.omni_backend == "bailian"
         if cloud and not config.bailian_consent:
             raise ValueError("请先明确同意向百炼发送本次会话的音画")
-        if config.phone_image_search and (not config.gateway_phone_usb or config.image_search_consent is not True):
-            raise ValueError("请单独确认本次手机图搜图授权")
+        config.validate_phone_search()
         if config.brain_model != self.brain_model:
             raise ValueError("大脑选择已变化，请在工作台重新确认")
         self.voice_name = "百炼" if cloud else "Gateway"
         media = dict(callbacks=DesktopCallbacks(self), phone_usb=config.gateway_phone_usb,
-                     consent_image_search=config.phone_image_search and config.image_search_consent,
                      consent_devices=True, input_device=config.gateway_input_device,
                      output_device=config.gateway_output_device, camera=config.gateway_camera,
                      video_fps=config.omni_fps, video_enabled=config.omni_video_enabled,
@@ -170,11 +168,13 @@ class GatewayRuntime:
                      retry_limit=config.gateway_retry_limit)
         try:
             if cloud:
-                self.omni_client = BailianClient(settings=BailianConfig.load(), consent_cloud=True, **media)
+                self.omni_client = BailianClient(settings=BailianConfig.load(), consent_cloud=True,
+                                                 consent_image_search=config.phone_image_search, **media)
             else:
                 self.brain_url = config.gateway_brain_url
                 self.omni_client = GatewayClient(
                     url=config.gateway_url, ref_audio_path=ROOT / Path(config.omni_ref_audio),
+                    consent_web_search=config.phone_web_search,
                     context_provider=None if config.gateway_phone_usb else self._memory_context,
                     transcription_enabled=config.gateway_transcription_enabled,
                     whisper_model_dir=config.whisper_model_dir, brain_url=config.gateway_brain_url,
@@ -205,7 +205,10 @@ class GatewayRuntime:
                 self.omni_client = None
                 if self.voice_name == "百炼" and (note := cost_note(client.stats())):
                     (self.diagnostic_callback or print)(f"[百炼] {note}")
-                if getattr(client, "consent_image_search", False) is True:
+                if getattr(client, "consent_web_search", False) is True:
+                    from .phone_web import web_search_note
+                    (self.diagnostic_callback or print)(web_search_note(client.stats()))
+                elif getattr(client, "consent_image_search", False) is True:
                     from .phone_search import search_note
                     (self.diagnostic_callback or print)(search_note(client.stats()))
         self.state = "stopped"

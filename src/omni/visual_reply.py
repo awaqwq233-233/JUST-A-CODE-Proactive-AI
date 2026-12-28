@@ -9,6 +9,39 @@ from .dialogue import short_caption, visual_key
 from .phone_dialogue import preparing_visual
 
 
+class ProductProbe:
+    """仅让同一台 Mac 上的 MiniCPM 静默补看一次开口图。结果不进入字幕、播报或任务系统。"""
+
+    def __init__(self, sequence, jpeg, guard):
+        """单独使用产品请求编号，避免与普通视觉回答、迟到回执或下一问混淆。"""
+        self.identifier = f"product:{sequence}"
+        self.jpeg, self.guard = jpeg, guard
+        self.sent = False
+        self.result = asyncio.get_running_loop().create_future()
+
+    def next_input(self, busy, remaining):
+        """复用固定后端已支持的短问题接口。旧答合成中等待，轮换尾部不再请求。"""
+        if self.sent or self.result.done() or self.guard.is_set():
+            return None
+        if remaining < 8:
+            self.result.set_result("")
+            return None
+        if busy:
+            return None
+        self.sent = True
+        return {"id": self.identifier, "kind": "question",
+                "question": "请只说画面中央这件产品可见的品牌系列品类和独特外形不要猜型号"}
+
+    def receive(self, event):
+        """只接收在途请求的一条终态，忽略服务端复读和越界内容。"""
+        if event.get("id") != self.identifier:
+            return False
+        if self.sent and not self.result.done() and not self.guard.is_set() and event.get("state") != "accepted":
+            text = event.get("text") if event.get("state") == "caption" else ""
+            self.result.set_result(text if isinstance(text, str) and len(text) <= 140 else "")
+        return True
+
+
 def scene_sample(jpeg):
     """在后台从实际发送的 JPEG 生成低分辨率颜色样本，不保存原图。"""
     import cv2

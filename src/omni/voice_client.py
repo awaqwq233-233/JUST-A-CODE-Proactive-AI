@@ -38,15 +38,12 @@ class VoiceClient:
 
     def __init__(self, *, callbacks=None, consent_devices=False, input_device=None, output_device=None,
                  camera=0, video_fps=5, video_enabled=True, mic_gain=1.0, phone_usb=False,
-                 device_factory=LiveDevices, session_seconds=240, retry_limit=3, consent_image_search=False):
+                 device_factory=LiveDevices, session_seconds=240, retry_limit=3):
         """绑定音画来源与回调，构造时不访问设备和服务。"""
         if not 5 <= session_seconds <= 240 or retry_limit < 0:
             raise ValueError("会话轮换须为 5–240 秒，重试次数不能为负数")
         self.phone_usb = phone_usb
-        if consent_image_search is not False and (consent_image_search is not True or not phone_usb):
-            raise ValueError("仅手机输入可在本次启动单独授权图搜图")
-        self.consent_image_search = consent_image_search
-        self.search_settings = self._warmup = None
+        self._warmup = None
         if phone_usb:
             from .phone_media import PhoneDevices
             if not video_enabled:

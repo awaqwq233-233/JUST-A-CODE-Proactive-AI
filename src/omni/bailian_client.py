@@ -482,9 +482,14 @@ class _Conversation:
 class BailianClient(VoiceClient):
     """复用本机音画设备与 Qt 生命周期，完全独立于本地推理、转写和工具。"""
 
-    def __init__(self, *, settings: BailianConfig, consent_cloud=False, vad_mode=protocol.DEFAULT_VAD, **options):
+    def __init__(self, *, settings: BailianConfig, consent_cloud=False, consent_image_search=False,
+                 vad_mode=protocol.DEFAULT_VAD, **options):
         """保留本次显式选择的凭据和授权，不读取本地参考音或创建任务管线。"""
         super().__init__(**options)
+        if consent_image_search is not False and (consent_image_search is not True or self.phone_usb is not True):
+            raise ValueError("仅百炼手机输入可在本次启动单独授权图搜图")
+        self.consent_image_search = consent_image_search
+        self.search_settings = None
         if vad_mode not in protocol.VAD_MODES:
             raise ValueError("不支持的百炼语音检测模式")
         self.vad_mode = vad_mode

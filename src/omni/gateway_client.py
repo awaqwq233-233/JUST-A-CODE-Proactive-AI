@@ -47,16 +47,20 @@ class GatewayClient(VoiceClient):
                  context_provider=None, device_factory=LiveDevices, retry_limit=3, drain_seconds=8,
                  transcription_enabled=False, whisper_model_dir=None,
                  brain_url="http://127.0.0.1:12345", pipeline_factory=None, task_submitter=None,
-                 memory_provider=None, phone_usb=False, brain_model=MODEL, consent_image_search=False):
+                 memory_provider=None, phone_usb=False, brain_model=MODEL, consent_web_search=False,
+                 consent_image_search=False):
         """仅配置客户端，不打开设备；默认在视频会话上限前 60 秒主动重建。"""
         self.url = protocol.gateway_url(url, "video")
         super().__init__(callbacks=callbacks, consent_devices=consent_devices, input_device=input_device,
                          output_device=output_device, camera=camera, video_fps=video_fps,
                          video_enabled=video_enabled, mic_gain=mic_gain, phone_usb=phone_usb,
-                         device_factory=device_factory, session_seconds=session_seconds, retry_limit=retry_limit,
-                         consent_image_search=consent_image_search)
-        if consent_image_search and not transcription_enabled:
-            raise ValueError("手机图搜图需要本地转写与视觉问答")
+                         device_factory=device_factory, session_seconds=session_seconds, retry_limit=retry_limit)
+        if consent_image_search is not False:
+            raise ValueError("百炼图搜图仅限云端语音。本地手机语音请单独授权免费网页搜索")
+        if consent_web_search is not False and (
+                consent_web_search is not True or phone_usb is not True or transcription_enabled is not True):
+            raise ValueError("免费网页搜索需要手机输入、本地转写与视觉问答和本次单独授权")
+        self.consent_web_search = consent_web_search
         if not 0 <= drain_seconds <= 10:
             raise ValueError("尾部接收窗口须为 0–10 秒")
         self.ref_audio_path = Path(ref_audio_path or ROOT / "voices/silverwalf_voice.wav")
@@ -70,7 +74,7 @@ class GatewayClient(VoiceClient):
         self._pipeline = None
         self.task_submitter = task_submitter
         self._speech = None
-        self._phone_check = self._phone_guard = None
+        self._phone_check = self._phone_guard = self._product_probe = None
         self._remaining_inputs = session_seconds
         self._listening = False
         self._last_assistant_output = 0.0
@@ -160,13 +164,29 @@ class GatewayClient(VoiceClient):
     async def _identify(self, request, devices):
         """只核对已确认的开口画面。转写、音画上行和已入队的声音都不等此协程。"""
         from .phone_labels import CUE, SEARCH_CUE, cue_samples, needs_code_speech
-        from .phone_search import Evidence, identify
-        _, guard, fields, jpeg = request
+        from .phone_evidence import Evidence
+        from .phone_web import identify_local
+        from .visual_reply import ProductProbe
+        sequence, guard, fields, jpeg = request
         signal = asyncio.Event()
 
         def cancelled():
             """每个外发和播报边界检查是否已经停播或断线。"""
             return self._stop.is_set() or guard.is_set()
+
+        async def describe():
+            """仅在本地服务支持时静默取一次特征。超时则沿用印字，不改用其他模型。"""
+            if (not getattr(self._pipeline, "phone_question_enabled", False)
+                    or self._remaining_inputs < 8 or cancelled()):
+                return ""
+            self._product_probe = ProductProbe(sequence, jpeg, guard)
+            try:
+                return await asyncio.wait_for(self._product_probe.result, 8)
+            except TimeoutError:
+                self.count(phone_web_probe_timeout=1)
+                return ""
+            finally:
+                self._product_probe = None
 
         async def notice():
             """只在查询较慢时播一次固定提示，和最终回答一起响应停播。"""
@@ -175,11 +195,12 @@ class GatewayClient(VoiceClient):
             if pcm is not None and not cancelled():
                 self._deliver_output("text", SEARCH_CUE, devices, guard)
                 self._deliver_output("audio", pcm, devices, guard, complete=True)
-                self.count(phone_search_notices=1)
+                self.count(phone_web_notices=1)
 
         prompt = asyncio.create_task(notice())
         try:
-            answer = await identify(fields, jpeg, self.search_settings, self.count, cancelled, signal.set)
+            answer = await identify_local(fields, jpeg, self.consent_web_search, self.count,
+                                          cancelled, signal.set, describe=describe)
         except Exception:
             self.count(phone_label_errors=1)
             answer = Evidence(CUE, {})
@@ -254,7 +275,7 @@ class GatewayClient(VoiceClient):
         self._offer_caption(identifier, caption, devices, guard)
 
     def _poll_phone(self, devices):
-        """按顺序分派型号核对或数字朗读。每次只有一个在途任务，取消旧答后不得继续发图。"""
+        """按顺序分派型号核对或数字朗读。每次只有一个在途任务，取消旧答后不再检索。"""
         self._pipeline.advance_phone()
         if self._phone_check is not None:
             if self._phone_check.done():
@@ -319,6 +340,8 @@ class GatewayClient(VoiceClient):
                             job.cancellation.generating = False
                 continue
             if event["type"] == "visual.reply" and visual is not None:
+                if self._product_probe is not None and self._product_probe.receive(event):
+                    continue
                 empty = (event.get('state') == 'empty' and visual.pending == event.get('id')
                          and visual.pending is not None and not visual.guard.is_set()
                          and time.monotonic() - visual.last_request <= 12)
@@ -485,6 +508,14 @@ class GatewayClient(VoiceClient):
                             speech = self._speech.next_input(idle, self.session_seconds - index)
                             if speech is not None and not self._stop.is_set():
                                 fields["task_speech"] = speech
+                            elif self._product_probe is not None and not self._stop.is_set():
+                                probe = self._product_probe
+                                query = probe.next_input(self._speech.active or self._speech.pending,
+                                                         self.session_seconds - index)
+                                if query:
+                                    fields["visual_query"] = query
+                                    jpeg = probe.jpeg
+                                    self.count(phone_web_probes=1)
                             elif visual is not None:
                                 visual_query = await visual.next_input(jpeg, gate, self._speech.active or self._speech.pending,
                                                                       self.session_seconds - index)
@@ -571,10 +602,6 @@ class GatewayClient(VoiceClient):
         """拥有旁路完整生命周期；CPU 就绪后才允许开启生产采集。"""
         if not self.consent_devices:
             raise ValueError("须明确同意使用摄像头、麦克风并戴好耳机")
-        if self.consent_image_search:
-            from .bailian_config import BailianConfig
-            self.search_settings = BailianConfig.load()
-            self.search_settings.validate()
         pending = None
         try:
             if self.transcription_enabled:

@@ -70,9 +70,13 @@ struct Preferences: View {
                     TextField("本机 Gateway", text: model.binding("gateway_url", ""))
                     Button("后端路径设置") { model.panel = .backend }.disabled(model.state.flag("owned"))
                 }
-                if model.phone && (model.cloudVoice || model.config.flag("gateway_transcription_enabled")) {
+                if model.phone && model.cloudVoice {
                     Toggle("型号看不清时用百炼图搜图", isOn: model.binding("phone_image_search", false))
                     Text("按次启动确认。将额外上传开口画面中央区域，可能计费。关闭后不额外发图。")
+                        .foregroundStyle(.secondary)
+                } else if model.phone && model.config.flag("gateway_transcription_enabled") {
+                    Toggle("型号看不清时用免费网页搜索", isOn: model.binding("phone_web_search", false))
+                    Text("每次启动单独确认。只把产品关键词发给必应，不上传图片或语音，无需 API Key。")
                         .foregroundStyle(.secondary)
                 }
                 number("会话轮换（秒）", "gateway_session_seconds", 5...240)
@@ -85,7 +89,7 @@ struct Preferences: View {
                         .onSubmit { applyURL() }
                 }
                 Button("百炼配置", systemImage: "key") { model.send("credentials") }
-                Text("语音、任务和图搜图共用业务空间，分别授权。").foregroundStyle(.secondary)
+                Text("百炼语音、云端任务和图搜图共用业务空间，分别授权。").foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped).disabled(!model.unlocked)

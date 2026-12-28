@@ -95,6 +95,17 @@ final class Workbench: ObservableObject {
     var cloudVoice: Bool { config.text("omni_backend") == "bailian" }
     var phone: Bool { config.flag("gateway_phone_usb") }
     var video: Bool { phone || config.flag("omni_video_enabled") }
+    var webSearch: Bool {
+        phone && !cloudVoice && config.flag("gateway_transcription_enabled") && config.flag("phone_web_search")
+    }
+    var imageSearch: Bool { phone && cloudVoice && config.flag("phone_image_search") }
+    /// 绑定当前生效的输入与语音服务，隐藏的检索开关不能改变传输说明。
+    var mediaNotice: String {
+        if webSearch { return "本地语音 · 必应仅收产品关键词" }
+        if imageSearch { return "百炼 · 语音、开口帧和图搜图" }
+        if cloudVoice { return video ? "百炼 · 语音与开口帧" : "百炼 · 仅语音" }
+        return "音视频不落盘"
+    }
     var phase: String { state.text("phase", "idle") }
     var unlocked: Bool { connected && phase == "idle" && !quitting }
     var backend: String { state.text("backend", "stopped") }
@@ -244,13 +255,14 @@ final class Workbench: ObservableObject {
         if cloudVoice && !confirm("启动百炼实时语音？",
             "麦克风音频将持续发送到百炼，可能产生费用。" + picture + "请戴好耳机。停止语音后结束传输。", "同意并启动") { return }
         var values = config
-        let search = phone && (cloudVoice || values.flag("gateway_transcription_enabled"))
-            && values.flag("phone_image_search")
-        if search && !confirm("本次允许百炼图搜图？",
-            "仅在明确问型号且本机没有读到可靠型号时，把开口画面的中央区域额外发给百炼 Qwen4 检索。可能包含旁人或私人物品，可能计费。本地语音开启后也会联网。", "允许本次检索") { return }
-        values["phone_image_search"] = search
+        if webSearch && !confirm("本次允许免费网页搜索？",
+            "仅在明确问型号且本机没有读到可靠型号时，向必应发送品牌、品类、外观或产品代号等关键词。识别可能有误，请避开私密标识。不上传图片、语音或对话，不调用付费模型。", "允许本次搜索") { return }
+        if imageSearch && !confirm("本次允许百炼图搜图？",
+            "仅在明确问型号且本机没有读到可靠型号时，把开口画面的中央区域额外发给百炼 Qwen4 检索。可能包含旁人或私人物品，可能计费。", "允许本次检索") { return }
+        values["phone_web_search"] = webSearch
+        values["phone_image_search"] = imageSearch
         for name in ["gateway_input_device", "gateway_output_device"] where values[name] as? Int == -1 { values[name] = NSNull() }
-        send("start", ["config":values, "consent":cloudVoice, "imageConsent":search])
+        send("start", ["config":values, "consent":cloudVoice, "imageConsent":imageSearch, "webConsent":webSearch])
     }
 
     /// 在没有本机目录配置时引导用户选择安装位置。
