@@ -9,14 +9,16 @@ import subprocess
 import tempfile
 import unicodedata
 
+from .phone_interrupt import RESUME_CUES
+
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path(__file__).with_name("PhoneLabels.swift")
-CUE = "请对准型号或配色标识。"
+CUE = "这张图还不能确认，请换个角度拍清物品。"
 NO_FRAME_CUE = "没收到画面，请再问一次。"
 SEARCH_CUE = "我查一下相似款。"
-SEARCH_MISS = "没查到可靠型号，请对准机身或包装上的型号标识。"
-SEARCH_FAILED = "查图暂时不可用，请对准机身或包装上的型号标识。"
-WEB_FAILED = "网页搜索暂时不可用，请对准机身或包装上的型号标识。"
+SEARCH_MISS = "相似图还不足以确认型号，换个角度拍一下背面或接口吧。"
+SEARCH_FAILED = "图搜图暂时不可用，稍后再试吧。"
+WEB_FAILED = "网页搜索暂时不可用，稍后再试吧。"
 _NAMES = {"model": "型号", "finish": "配色"}
 _FIELD = re.compile(r"(型号|机型|model(?: name| no\.?)?|官方配色|配色|官方颜色|colou?r)\s*[:：]?\s*(.+)", re.I)
 _MODEL = re.compile(r"(?=.*[0-9])(?:[a-z]{1,12} )?[a-z0-9][a-z0-9.-]{0,14}(?: (?:pro|max|plus|mini|ultra|se|lite|air)){0,2}", re.I)
@@ -26,7 +28,8 @@ _FINISH = re.compile(r"[\u4e00-\u9fff]{0,5}[红橙黄绿青蓝紫白灰黑粉金
 
 def asset_dir():
     """安装和运行使用同一份源码摘要，更新识别器或提示语后旧版本不再复用。"""
-    key = hashlib.sha256(SOURCE.read_bytes() + (CUE + NO_FRAME_CUE + SEARCH_CUE).encode()).hexdigest()[:20]
+    phrases = "\n".join((CUE, NO_FRAME_CUE, SEARCH_CUE, *RESUME_CUES.values()))
+    key = hashlib.sha256(SOURCE.read_bytes() + phrases.encode()).hexdigest()[:20]
     return ROOT / ".cache" / "phone" / "labels" / key
 
 
@@ -59,6 +62,7 @@ class LabelReading(dict):
         """状态供本机统计，文字只在本轮使用。"""
         super().__init__(labels or {})
         self.status, self.hint, self.brand = status, hint, ""
+        self.category = ""
         self.product = None
 
 
@@ -104,8 +108,10 @@ def _reading(stdout):
         if all(len(names) <= 1 for names in brands):
             reading.brand = _agreed([names[0] if names else "" for names in brands])
         if "model" not in reading:
-            from .phone_products import printed_product
+            from .phone_products import TYPES, printed_product
             reading.product = printed_product(views, _agreed)
+            if data.get("category") in TYPES[0].values():
+                reading.category = data["category"]
     return reading
 
 
@@ -197,6 +203,8 @@ def label_answer(fields, labels):
 
 def matches_labels(text, fields, labels):
     """云端精确答复需逐字段核对整句，排除附加猜测。没有证据时只接受明确的不确定答语。"""
+    if text == CUE:
+        return True
     clean = re.sub(r"[\s，。！、,!：:‘’“”]", "", unicodedata.normalize("NFKC", text)).lower().rstrip(".")
     if not clean:
         return False
@@ -233,6 +241,32 @@ def cue_samples(*, missing_frame=False, searching=False):
     """只读安装时预制的固定中文提示，播放仍走唯一的可取消声卡队列。"""
     name = "no-frame.caf" if missing_frame else "search.caf" if searching else "cue.caf"
     return _read_pcm(asset_dir() / name, 5)
+
+
+def resume_audio():
+    """启动时后台读三条固定续播提示。已有安装缺少提示时只在本机合成。"""
+    result = {}
+    for topic, text in RESUME_CUES.items():
+        pcm = _read_pcm(asset_dir() / f"resume-{topic}.caf", 6)
+        if pcm is None:
+            pcm = _synthesize(text, seconds=6)
+        if pcm is not None:
+            result[topic] = pcm
+    return result
+
+
+def spoken_calculation(text):
+    """仅在插话或会话尾部快速朗读已经核算的两数整算，绝不直接合成用户原话。"""
+    if re.fullmatch(r"\d{1,2}(?:加上?|减去?|乘以?|除以?)\d{1,2}等于负?\d{1,4}。", text):
+        return _synthesize(text, seconds=8)
+    return None
+
+
+def spoken_interruption(text):
+    """仅朗读已由本地问答核对的简短回复，排除控制符、标记语法和过长内容。"""
+    if isinstance(text, str) and re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 ，。！？、,.!?%％-]{1,42}", text):
+        return _synthesize(text)
+    return None
 
 
 def _synthesize(text, *, seconds=12, faster=False):

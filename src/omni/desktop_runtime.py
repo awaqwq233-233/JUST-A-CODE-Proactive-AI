@@ -194,6 +194,12 @@ class GatewayRuntime:
             self.stop()
             raise
 
+    def capture_product(self):
+        """仅把显式单击送到已授权的当前手机会话，拒绝断线、未就绪和重复请求。"""
+        client = self.omni_client
+        return bool(self.running and self.state == "ready" and client and getattr(client, "photo_enabled", False)
+                    and client.request_photo())
+
     def stop(self):
         """关闭客户端和设备，保留外部 Gateway/Worker/Metal 后端。"""
         self.running = self.omni_mode = False

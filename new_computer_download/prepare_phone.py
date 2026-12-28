@@ -22,10 +22,11 @@ DEST = ROOT / ".cache/phone" / BUNDLE
 
 
 def prepare_labels():
-    """构建 Vision 小工具，用内置合成型号核对中英文及英文复读路径。"""
+    """构建 Vision 小工具，核对合成型号、品类分类、图像比对和固定尺寸解码。"""
     sys.path.insert(0, str(ROOT))
     try:
         from src.omni.phone_labels import SOURCE, CUE, NO_FRAME_CUE, SEARCH_CUE, asset_dir
+        from src.omni.phone_interrupt import RESUME_CUES
     finally:
         sys.path.pop(0)
     if hashlib.sha256(SOURCE.read_bytes()).hexdigest() != LOCK["label_reader_sha256"]:
@@ -36,7 +37,9 @@ def prepare_labels():
         binary = Path(work) / "read-labels"
         cues = {Path(work) / "cue.caf": CUE, Path(work) / "no-frame.caf": NO_FRAME_CUE,
                 Path(work) / "search.caf": SEARCH_CUE}
+        cues.update({Path(work) / f"resume-{topic}.caf": text for topic, text in RESUME_CUES.items()})
         subprocess.run(["/usr/bin/xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "5",
+                        "-target", "arm64-apple-macosx14.0",
                         "-module-cache-path", target.parent / "modules", SOURCE, "-o", binary],
                        check=True, timeout=120)
         probe = subprocess.run([binary], input=b"", capture_output=True, timeout=8)
@@ -74,7 +77,7 @@ def install(dry_run=False):
     """校验官方或离线归档，在同一文件系统内一次性发布完整安装。"""
     if dry_run:
         print(f"手机桥接 5.0.1（macOS arm64）→ {DEST}；SHA256 {ARCHIVE_SHA}")
-        print("本机 swiftc 构建 Vision 识别器，用混合和英文两种识别方式核对合成型号，say 生成标识、缺图与检索提示音，不录音或播放。")
+        print("本机 swiftc 构建 Vision 识别器，核对合成型号和同图比对，say 生成识物与续播提示音，不录音或播放。")
         return
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise SystemExit("手机桥接当前支持 macOS Apple Silicon")

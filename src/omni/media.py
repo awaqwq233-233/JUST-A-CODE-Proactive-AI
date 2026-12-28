@@ -73,8 +73,10 @@ class LiveDevices:
         self._prebuffered_guard = None
         self.playback_prebuffer_waits = self.playback_resume_gap_events = 0
         self.playback_resume_gap_max_ms = 0.0
-        self._paused_guard = None
-        self._pause_at = 0.
+        # 只有声卡回调读写下列游标。生成线程只设置播放标记，不能抢走正在输出的半块。
+        self._parked = {}
+        self._parked_blocks = 0
+        self._paused_since = {}
         self.phone_pause_events = self.phone_resume_events = 0
         self.phone_resume_ms = self.phone_resume_max_ms = 0
 
@@ -88,8 +90,38 @@ class LiveDevices:
         except queue.Full:
             self.error = "麦克风原始音频队列溢出"
 
+    def _next_output(self):
+        """先取已确认恢复的旧余音，同一回答跨块保持原序。尚在等待决定的任务让出队首。"""
+        for guard in tuple(self._parked):
+            chunks = self._parked[guard]
+            if guard.is_set():
+                self._parked_blocks -= len(chunks)
+                del self._parked[guard]
+                self._paused_since.pop(guard, None)
+            elif not guard.suspended:
+                result = chunks.popleft()
+                self._parked_blocks -= 1
+                if not chunks:
+                    del self._parked[guard]
+                return result
+        return self.playback.get_nowait()
+
+    def _park_output(self, guard):
+        """保存尚未交付的数组视图，禁止在回调里复制长音频或阻塞等待。"""
+        if self._parked_blocks >= 512:
+            guard.set()
+            self.error = "手机暂停音频超出缓冲区"
+        else:
+            if guard not in self._parked:
+                self._parked[guard] = deque()
+            self._parked[guard].append((self.pending_output, guard, self._playback_ready_at))
+            self._parked_blocks += 1
+        self.pending_output = self.pending_output[:0]
+        self.pending_output_cancel = None
+        self._playback_running = False
+
     def speaker_callback(self, output, frames, timing, status) -> None:
-        """原生 PCM 先有界预缓冲再顺序播放；不等待、不改速、不裁掉有效样本。"""
+        """预缓冲后播放，插话只停在已交付边界，确认继续时从下一个采样接回。"""
         if status:
             self.output_status_events += 1
         output.fill(0)
@@ -97,18 +129,18 @@ class LiveDevices:
         while offset < frames:
             beginning = False
             if self.pending_output_cancel is not None and self.pending_output_cancel.is_set():
-                self._paused_guard = None
-                self.pending_output = np.zeros(0, dtype="float32")
+                self._paused_since.pop(self.pending_output_cancel, None)
+                self.pending_output = self.pending_output[:0]
                 self.pending_output_cancel = None
                 self._playback_running = False
             if not len(self.pending_output):
                 try:
-                    self.pending_output, self.pending_output_cancel, ready_at = self.playback.get_nowait()
+                    self.pending_output, self.pending_output_cancel, ready_at = self._next_output()
                 except queue.Empty:
                     self._playback_running = False
                     return
                 if self.pending_output_cancel is not None and self.pending_output_cancel.is_set():
-                    self.pending_output = np.zeros(0, dtype="float32")
+                    self.pending_output = self.pending_output[:0]
                     self._playback_running = False
                     continue
                 if not self._playback_running:
@@ -118,12 +150,14 @@ class LiveDevices:
                         and self.pending_output_cancel is self._playback_last_guard)
                     # 同一句缺块恢复时不重复等待整段预缓冲。
                     self._playback_ready_at = 0 if self._playback_gap_pending else ready_at
-            if isinstance(self.pending_output_cancel, PhoneGuard) and self.pending_output_cancel.paused:
-                # 保持采样游标。下一次回调仍先处理取消，不等待转写线程。
-                if self.pending_output_cancel.consumed and self._paused_guard is None:
-                    self._paused_guard = self.pending_output_cancel
-                    self._pause_at = self._clock() + offset / 24000
+            guard = self.pending_output_cancel
+            if isinstance(guard, PhoneGuard) and (guard.paused or guard.suspended):
+                if guard.consumed and guard not in self._paused_since:
+                    self._paused_since[guard] = self._clock() + offset / 24000
                     self.phone_pause_events += 1
+                if guard.suspended:
+                    self._park_output(guard)
+                    continue
                 return
             now = self._clock()
             if now < self._playback_ready_at:
@@ -132,19 +166,19 @@ class LiveDevices:
                     self.playback_prebuffer_waits += beginning
                     return
                 self._playback_ready_at = 0
-            if self._playback_gap_pending:
+            if self._playback_gap_pending and guard not in self._paused_since:
                 self._playback_gap_pending = False
                 self.playback_resume_gap_events += 1
                 self.playback_resume_gap_max_ms = max(self.playback_resume_gap_max_ms,
                     max(0, now - self._playback_last_sample_at) * 1000)
             count = min(frames - offset, len(self.pending_output))
-            if self._paused_guard is not None and self.pending_output_cancel is self._paused_guard and count:
+            if guard in self._paused_since and count:
                 # 只统计已经播过、因插话停住且同一条回复真正继续交付的区间。
-                elapsed = max(0, round((now + offset / 24000 - self._pause_at) * 1000))
+                elapsed = max(0, round((now + offset / 24000 - self._paused_since.pop(guard)) * 1000))
                 self.phone_resume_events += 1
                 self.phone_resume_ms += elapsed
                 self.phone_resume_max_ms = max(self.phone_resume_max_ms, elapsed)
-                self._paused_guard = None
+                self._playback_gap_pending = False
             output[offset:offset + count, 0] = self.pending_output[:count]
             self.pending_output = self.pending_output[count:]
             if isinstance(self.pending_output_cancel, PhoneGuard):

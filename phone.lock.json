@@ -1,6 +1,6 @@
 {
   "bundle": "scrcpy-macos-aarch64-v5.0.1",
-  "label_reader_sha256": "65cf0512cbb3d12f3ee71f0864ea89dc17a259e1a45b565127cdc1567a56c25c",
+  "label_reader_sha256": "01b64ba2eeaba206240bb3763b1916ca3f83a5fe0ff77875a7837dbb501b8d20",
   "url": "https://github.com/Genymobile/scrcpy/releases/download/v5.0.1/scrcpy-macos-aarch64-v5.0.1.tar.gz",
   "sha256": "33611e51977a8289e2e124b220f727895181ef2eb9060e0987a4dc2db9cf0d6b",
   "offline_separation": {
@@ -12,5 +12,47 @@
     "adb": "1811e253b21b12cbfda7201ebaf86c10e7ddcb5c606a7a81f7c82b4c429c2d3b",
     "scrcpy": "ca282908e7ffa81e849276eefeced14f2f38ead9c51527e91a17d63a0526aecc",
     "scrcpy-server": "764eb6f79811d5211fe9df341120882ba9994c7a61b897d7bf3fb662e53bc536"
+  },
+  "visual_match": {
+    "directory": "phone-siglip2-base-int8",
+    "repository": "onnx-community/siglip2-base-patch16-224-ONNX",
+    "revision": "dedd1e35000301332db9d8d769b3c0f9d5af72ad",
+    "files": {
+      "vision_model_int8.onnx": {
+        "path": "onnx/vision_model_int8.onnx",
+        "bytes": 94553333,
+        "sha256": "0dd31785a2713f1113ef2272472165c69d580473dae38d7b47568ac587795e70"
+      },
+      "text_model_int8.onnx": {
+        "path": "onnx/text_model_int8.onnx",
+        "bytes": 283438275,
+        "sha256": "3a0603d3a00c05a80a6ded4743c16aaac7b1e62cdcc7e362e7ce418659b96400"
+      },
+      "tokenizer.json": {
+        "path": "tokenizer.json",
+        "bytes": 34363039,
+        "sha256": "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322"
+      }
+    }
+  },
+  "short_speech": {
+    "directory": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17",
+    "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2",
+    "bytes": 163002883,
+    "sha256": "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e",
+    "files": {
+      "model.int8.onnx": {
+        "bytes": 239233841,
+        "sha256": "c71f0ce00bec95b07744e116345e33d8cbbe08cef896382cf907bf4b51a2cd51"
+      },
+      "tokens.txt": {
+        "bytes": 315894,
+        "sha256": "f449eb28dc567533d7fa59be34e2abca8784f771850c78a47fb731a31429a1dc"
+      },
+      "LICENSE": {
+        "bytes": 71,
+        "sha256": "221c6df10b0931a5629adad671ea48fb7747e034c414b6d2bfa275bc3dd4ea17"
+      }
+    }
   }
 }

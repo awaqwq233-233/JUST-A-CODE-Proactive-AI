@@ -9,13 +9,14 @@ import numpy as np
 class VadSegmenter:
     """WebRTC 30ms 判定，300ms 预留、600ms 句末、12s 上限。"""
 
-    def __init__(self, detector=None, on_start=None, on_discard=None, *, mobile=False):
+    def __init__(self, detector=None, on_start=None, on_discard=None, *, mobile=False, on_brief=None):
         """创建 VAD；detector 仅供离线测试替换语音判定。"""
         if detector is None:
             import webrtcvad
             detector = webrtcvad.Vad(2)
         self.detector, self.mobile = detector, mobile
         self.on_start, self.on_discard = on_start, on_discard
+        self.on_brief = on_brief if mobile else None
         self.reset()
 
     def reset(self):
@@ -99,10 +100,12 @@ class VadSegmenter:
                     self.on_discard(self.response_sequence, "long_speech")
                 continue
             if self.quiet >= 20:
-                if self.voiced >= 10:
+                # 仅已出声的续播询问允许短应答。普通语音、取图和云端开口仍需 300 ms。
+                brief = self.on_brief() if self.on_brief and 5 <= self.voiced < 10 else None
+                if self.voiced >= 10 or brief is not None:
                     results.append((np.concatenate(self.frames), self.overlap,
                                     ended_at - len(self.pending) / 16000))
-                    self.completed_sequences.append(self.response_sequence)
+                    self.completed_sequences.append(self.response_sequence if brief is None else brief)
                 elif self.on_discard:
                     self.on_discard(self.response_sequence, "short_noise")
                 self.frames, self.voiced, self.quiet, self.overlap = [], 0, 0, False

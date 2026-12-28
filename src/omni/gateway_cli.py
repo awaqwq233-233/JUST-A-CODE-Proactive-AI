@@ -122,9 +122,9 @@ def main(argv=None) -> int:
     parser.add_argument("--phone-usb", action="store_true", help="使用 USB 手机后摄和麦克风，播放设备独立选择")
     search = parser.add_mutually_exclusive_group()
     search.add_argument("--consent-web-search", action="store_true",
-                        help="本地手机语音追问型号时，允许向必应发送产品关键词免费查网页，不上传图片或语音")
+                        help="本地手机语音问型号或查同款时，允许向必应发送产品词取图并在 Mac 比对，不上传照片或语音")
     search.add_argument("--consent-image-search", action="store_true",
-                        help="百炼手机语音追问型号时，允许额外上传开口画面中央区域给百炼图搜图，可能计费")
+                        help="百炼手机语音问型号或查同款时，允许额外上传一张开口画面中央区域给百炼图搜图，可能计费")
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--no-video", action="store_true")
     parser.add_argument("--fps", type=int, default=5, choices=range(5, 11), help="相机预览帧率")

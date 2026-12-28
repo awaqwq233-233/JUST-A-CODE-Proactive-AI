@@ -282,7 +282,7 @@ def test_phone_cloud_onset_sends_one_frame_with_evidence_instructions():
 
     async def conversation():
         """确认真实会话配置，重复开口事件不可重复发送图片。"""
-        await protocol.initialize(socket)
+        await protocol.initialize(socket, phone_usb=True)
         for _ in range(2):
             await session._speech_started({"item_id": "one", "audio_start_ms": 1150})
         await client._stop_devices(devices)
@@ -290,7 +290,8 @@ def test_phone_cloud_onset_sends_one_frame_with_evidence_instructions():
     asyncio.run(conversation())
     assert [ev["type"] for ev in socket.sent] == ["session.update", "input_image_buffer.append"]
     instructions = socket.sent[0]["session"]["instructions"]
-    assert all(key in instructions for key in ("型号", "官方配色", "本轮可读", "无法确定", "不用旧图"))
+    assert all(key in instructions for key in ("型号", "官方配色", "本轮可读", "无法确定", "不用旧图", "续播", "以图搜图"))
+    assert "续播" not in protocol.session_options()["instructions"]
     assert base64.b64decode(socket.sent[1]["image"]) == first
     stats = client.stats()
     assert stats["onset_sharper_frames"] == stats["onset_frames"] == stats["images_sent"] == 1
@@ -1387,11 +1388,13 @@ def test_cloud_phone_label_voice_waits_for_evidence(monkeypatch, labels, caption
 
 
 @pytest.mark.parametrize("stop", [False, True])
-def test_cloud_phone_late_label_check_keeps_its_place(monkeypatch, stop):
-    """后台核验与下一句开口并行，只有明确的停词能撤销未交付结果。"""
+def test_cloud_phone_late_label_waits_for_explicit_resume(monkeypatch, stop):
+    """先交付插话和确认问题，迟到的查图结果必须等同意。明确停播则同时撤销。"""
     from src.omni import phone_cloud
+    from src.omni.phone_interrupt import RESUME_CUES
     monkeypatch.setattr(phone_cloud, "read_labels", lambda _: {"model": "T3"})
     replay = AudioReplay(phone=True)
+    replay.client.resume_audio["search"] = np.full(1200, .125, np.float32)
     replay.turn("first")
 
     async def replace():
@@ -1409,13 +1412,20 @@ def test_cloud_phone_late_label_check_keeps_its_place(monkeypatch, stop):
         session._response_created({"id": "new"})
         session._output(audio_chunk("new", -8192, 1200))
         session._response_done({"id": "new", "status": "completed"})
-        assert not replay.render(1.5).any()
+        np.testing.assert_array_equal(replay.render(1.5), 0 if stop else -.25)
         await asyncio.gather(check, return_exceptions=True)
+        np.testing.assert_array_equal(replay.render(1.55), 0 if stop else .125)
+        assert not replay.render(1.6).any()
+        if not stop:
+            assert replay.client.get_reply_text() == RESUME_CUES["search"]
+            await session._speech_started({"item_id": "yes"})
+            session._committed({})
+            session._transcription(transcript("yes", "继续查"))
 
     asyncio.run(replace())
-    assert replay.client.get_reply_text() == ("" if stop else "T3")
+    assert replay.client.get_reply_text() == ("" if stop else RESUME_CUES["search"] + "T3")
     rendered = np.concatenate([replay.render(2 + i/20) for i in range(8)])
-    expected = np.concatenate((np.full(7680, .25), np.full(1200, -.25), np.zeros(720)))
+    expected = np.concatenate((np.full(7680, .25), np.zeros(1920)))
     np.testing.assert_array_equal(rendered, 0 if stop else expected)
 
 

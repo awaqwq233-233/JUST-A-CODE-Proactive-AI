@@ -47,6 +47,69 @@ func enlargedCenter(_ image: Data) -> CGImage? {
 struct Reading: Encodable {
     var views = [[String]]()
     var blocked = false
+    var category: String?
+}
+
+/// 仅本地免费查图需要品类。Vision 的自由标签不会送到搜索引擎。
+func category(_ image: Data) throws -> String? {
+    let known = ["gamepad": "手柄", "joystick": "手柄", "phone": "手机",
+                 "computer_mouse": "鼠标", "computer_keyboard": "键盘", "headphones": "耳机",
+                 "watch": "手表", "speakers_music": "音箱", "microphone": "麦克风",
+                 "camera": "相机", "laptop": "笔记本电脑", "computer_monitor": "显示器"]
+    let request = VNClassifyImageRequest()
+    try VNImageRequestHandler(data: image, options: [:]).perform([request])
+    let hits = (request.results ?? []).prefix(8).filter { $0.confidence >= 0.20 && known[$0.identifier] != nil }
+    guard let best = hits.first, let kind = known[best.identifier],
+          !hits.contains(where: { known[$0.identifier] != kind && $0.confidence >= best.confidence * 0.7 })
+    else { return nil }
+    return kind
+}
+
+/// 只解码有明确尺寸上限的单帧 JPEG。外部缩略图和本机取景都不写磁盘。
+func checkedImage(_ data: Data) -> CGImage? {
+    guard data.count <= 256 * 1024, data.starts(with: [0xff, 0xd8]), data.suffix(2) == Data([0xff, 0xd9]),
+          let provider = CGImageSourceCreateWithData(data as CFData, nil),
+          CGImageSourceGetCount(provider) == 1,
+          let properties = CGImageSourceCopyPropertiesAtIndex(provider, 0, nil) as? [CFString: Any],
+          let width = properties[kCGImagePropertyPixelWidth] as? Int,
+          let height = properties[kCGImagePropertyPixelHeight] as? Int,
+          (64...1024).contains(width), (64...1024).contains(height) else { return nil }
+    return CGImageSourceCreateImageAtIndex(provider, 0, nil)
+}
+
+/// 远端缩略图只在此有界子进程解码。向本机图像编码器返回固定 224×224 RGBX，失败时保留空位。
+func pixels(_ data: Data) -> Data? {
+    guard let image = checkedImage(data),
+          let context = CGContext(data: nil, width: 224, height: 224, bitsPerComponent: 8,
+                                  bytesPerRow: 224 * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue),
+          let buffer = context.data else { return nil }
+    context.interpolationQuality = .medium
+    context.draw(image, in: CGRect(x: 0, y: 0, width: 224, height: 224))
+    return Data(bytes: buffer, count: 224 * 224 * 4)
+}
+
+/// 固定 Vision 修订号和完整缩放方式，保留两侧握把、边框和镜头等细节。
+func feature(_ image: CGImage) throws -> VNFeaturePrintObservation? {
+    let request = VNGenerateImageFeaturePrintRequest()
+    request.revision = VNGenerateImageFeaturePrintRequestRevision2
+    request.imageCropAndScaleOption = .scaleFit
+    try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+    return request.results?.first
+}
+
+/// 单个目标对一批候选，逐张回收临时对象。损坏图保留空位以免错配标题。
+func distances(_ pictures: [Data]) throws -> [Float?] {
+    guard (2...33).contains(pictures.count), let photo = checkedImage(pictures[0]),
+          let target = try feature(photo) else { throw CocoaError(.fileReadCorruptFile) }
+    return pictures.dropFirst().map { bytes in
+        autoreleasepool {
+            guard let image = checkedImage(bytes), let other = try? feature(image) else { return nil }
+            var distance: Float = 0
+            do { try target.computeDistance(&distance, to: other) } catch { return nil }
+            return distance.isFinite && distance >= 0 ? distance : nil
+        }
+    }
 }
 
 /// 整幅图先查敏感标记，不能只看型号区域。文字过密或过长时也不允许额外传图。
@@ -119,11 +182,28 @@ func inspect(_ input: Data, latin: Bool) throws -> Reading {
 // 安装和预热分别核对两种语言。只有本地网页搜索可在全部视图无字时补读英文代号。
 let probe = CommandLine.arguments.dropFirst().elementsEqual(["--self-test"])
 let products = CommandLine.arguments.dropFirst().elementsEqual(["--web-products"])
+let compare = CommandLine.arguments.dropFirst().elementsEqual(["--compare"])
+let resize = CommandLine.arguments.dropFirst().elementsEqual(["--pixels"])
 let input = probe ? (referenceImage() ?? Data()) : FileHandle.standardInput.readDataToEndOfFile()
+if compare || resize {
+    guard input.count <= 12 * 1024 * 1024,
+          let pictures = try? JSONDecoder().decode([Data].self, from: input),
+          (1...33).contains(pictures.count)
+    else { exit(5) }
+    do {
+        let encoder = JSONEncoder()
+        let data = try resize ? encoder.encode(pictures.map(pixels)) : encoder.encode(distances(pictures))
+        FileHandle.standardOutput.write(data)
+    } catch { exit(5) }
+    exit(0)
+}
 guard input.count <= 512 * 1024, input.starts(with: [0xff, 0xd8]) else { exit(2) }
 do {
     var reading = try inspect(input, latin: false)
     if probe {
+        _ = try category(input)
+        guard let same = try distances([input, input])[0], same < 0.01, pixels(input)?.count == 224 * 224 * 4
+        else { exit(5) }
         let english = try inspect(input, latin: true)
         for check in [reading, english] {
             guard !check.blocked, check.views.allSatisfy({ lines in
@@ -133,6 +213,7 @@ do {
     } else if products && !reading.blocked && reading.views.allSatisfy({ $0.isEmpty }) {
         reading = try inspect(input, latin: true)
     }
+    if products && !reading.blocked { reading.category = try? category(input) }
     let data = try JSONEncoder().encode(reading)
     FileHandle.standardOutput.write(data)
 } catch {

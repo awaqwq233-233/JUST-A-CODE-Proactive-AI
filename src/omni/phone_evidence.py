@@ -10,7 +10,7 @@ from .phone_labels import CUE, NO_FRAME_CUE, label_answer
 
 ACCESSORY = re.compile(r"\b(?:for|case|cover|protector|compatible|replacement|repair|adapter)\b"
                         r"|适用|替换|保护套|手机壳|保护壳|维修|配件|兼容|耳罩|收纳盒", re.I)
-_VARIANTS = re.compile(r"^[\s-]*(?:pro|max|ultra|plus|mini|lite|air|se|ti|super|fe|hero|lightspeed|x|s)(?![a-z])"
+_VARIANTS = re.compile(r"^[\s-]*(?:pro|max|ultra|plus|mini|lite|air|se|ti|super|fe|hero|lightspeed|edge|xl|fold|x|s)(?![a-z])"
                        r"|\s*\+", re.I)
 
 

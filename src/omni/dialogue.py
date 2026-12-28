@@ -7,7 +7,7 @@ import unicodedata
 def voice_event(state, detail):
     """语音识别、聆听和播报异常独立归类，不据此声称发起了大脑任务。"""
     return state in {"transcription_rejected", "conversation_waiting", "playback_stopped",
-                     "visual_upgrade", "visual_unclear", "reply_audio_failed"} or detail.get("code") in {
+                     "visual_upgrade", "visual_unclear", "reply_audio_failed", "phone_photo"} or detail.get("code") in {
         "playback_overlap", "long_speech", "stale_speech", "response_wait_timeout",
         "response_buffer_full", "whisper_error", "vad_error", "audio_overflow", "utterance_overflow"}
 
@@ -15,6 +15,8 @@ def voice_event(state, detail):
 def voice_notice(state, detail):
     """两个桌面入口使用同一组语音状态，不为尚未生成的回答承诺可读文字。"""
     code = detail.get("code")
+    if state == "phone_photo":
+        return "正在核对这张照片" if code == "accepted" else "当前还在对话，请等这句结束后重新拍照"
     if state == "visual_upgrade":
         if code == "phone_question":
             return "当前后端不支持手机连续追问，请更新并重编译本地后端"
@@ -25,8 +27,10 @@ def voice_notice(state, detail):
             "followup_full": "待答问题已满，请等播完后再问这一句",
             "followup_expired": "这句追问等待过久，请再问一次",
             "response_buffer_full": "这句回答超出播放缓冲区，请简短重问",
-            "evidence_voice_missing": "已核对标识，语音合成失败，请查看文字回答",
-            "label_check_failed": "未能核对标识，请对准标签再问",
+            "evidence_voice_missing": "语音合成失败，请查看文字回答",
+            "label_check_failed": "未能核对这张照片，请稍后重试",
+            "calculation_voice_missing": "算式已核对，语音合成失败，请查看文字回答",
+            "resume_voice_missing": "续播提示音不可用，可以直接说继续或不用了",
         }.get(code, "这句回答未能播报")
     return {"playback_stopped": "已停止当前播报", "visual_unclear": "这一帧没有取得清楚的描述",
             "conversation_waiting": "已识别，暂未收到回复"}.get(state, "")
@@ -46,6 +50,8 @@ def playback_stop(text, *, interrupting=False, mobile=False):
     key = normalize_transcript(text).translate(str.maketrans("別說聽", "别说听"))
     # 手机分句可能把连续两次不同的停词合成一句，不从否定、转述或其他问题中截取。
     if mobile and re.fullmatch(r"(?:停一下|停一停|停下|停|别说了|别讲了|别查了|打住){2,4}", key):
+        return True
+    if mobile and re.fullmatch(r"(?:请你|请|你)?(?:别|不用|不要|停止|暂停)(?:再|继续)?数数?了?[吧啊]?", key):
         return True
     return bool(re.fullmatch(r"停{1,4}|(?:停一下){1,4}|(?:请你|请|麻烦你|你能不能|能不能|你)?(?:先)?"
                              r"(?:停一下|停一停|停下|暂停|暂停一下|停止|停止播报|停止播放|停止说话|暂停播报|"

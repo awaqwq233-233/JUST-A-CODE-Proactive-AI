@@ -7,7 +7,7 @@ import time
 import numpy as np
 
 from .dialogue import visual_key
-from .phone_dialogue import PhoneGuard, directed_turn, label_fields, visual_turn
+from .phone_dialogue import PhoneGuard, directed_turn, label_fields, matches_calculation, visual_turn
 from .phone_labels import CUE, NO_FRAME_CUE, SEARCH_CUE, cue_samples, matches_labels, read_labels, spoken_evidence
 from .phone_search import identify
 
@@ -62,18 +62,20 @@ class PhoneImagePreview:
 
 
 class CloudReply:
-    """独立持有一个云端输入项、对应响应和待交付的声音。只有队首可以写播放流。"""
+    """持有一条语音或单击查图的响应和待播声音，只有未挂起的前台话轮可以交付。"""
 
     def __init__(self, client, devices, previous, item_id, protected):
-        """开口不影响其他回答。跨问只传递同景判断用的时间和视角标记。"""
+        """新话轮不复用旧声音。跨问只传递同景判断用的时间和视角标记。"""
         self.client, self.devices = client, devices
         self.item_id = item_id
         self.deadline = self.watchdog = self.response_id = None
         self.overlap = self.committed = self.complete = False
+        self.response_cancelled = False
         self.guard = PhoneGuard()
         self.visual = self.visual_without_frame = False
         self.waiting = True
         self.fields = ()
+        self.calculation = ""
         self.frame = self.view = None
         self.image_withheld = self.image_filtered = False
         self.audio = []
@@ -150,7 +152,7 @@ class CloudReply:
 
     def note_spoken(self, kind, text):
         """核对语音专属字幕，文字通道不能为另一段音频作证。"""
-        if not (self.waiting or self.fields):
+        if not (self.waiting or self.fields or self.calculation):
             return
         if kind == "response.audio_transcript.done":
             if self.spoken and self.spoken.strip() != text.strip():
@@ -191,17 +193,54 @@ class CloudReply:
         """本机提示或证据句也服从同一队列与撤销标记，不另开播放器。"""
         if self.cancelled():
             return
+        marker = self.guard.progress_marker() if name == "phone_search_notice" else self.guard
+        if not marker or marker.is_set():
+            return
         self.client.deliver_text(text)
         if pcm is None:
             self.client.count(**{name + "_missing": 1})
-            if name == "phone_label_evidence":
+            if name == "phone_calculation":
+                self.client.callbacks.on_task_event("reply_audio_failed", {"code": "calculation_voice_missing"})
+            elif name == "phone_label_evidence":
                 self.client.callbacks.on_task_event("reply_audio_failed", {"code": "evidence_voice_missing"})
             else:
                 self.client.callbacks.on_task_event("visual_unclear", {})
         else:
-            self.devices.enqueue_complete_reply(pcm, self.guard)
+            self.devices.enqueue_complete_reply(pcm, marker)
             self.client.callbacks.on_audio_chunk(pcm.tobytes())
             self.client.count(**{name + "_samples": len(pcm)})
+
+    async def verify_calculation(self, pump):
+        """插话算式优先用及时且正确的云端原声，旧生成占线或夹带续数时用已核算短句兜底。"""
+        from .phone_labels import spoken_calculation
+        fallback = asyncio.create_task(asyncio.to_thread(spoken_calculation, self.calculation))
+        try:
+            if not self.complete:
+                try:
+                    async with asyncio.timeout(.85):
+                        await self.finished.wait()
+                except TimeoutError:
+                    pass
+            if self.cancelled():
+                return
+            if (self.complete and not self.overflow and self.audio
+                    and matches_calculation(self.spoken, self.calculation)):
+                self.pending_text = self.spoken
+                self.client.count(phone_calculation_verified=1)
+            else:
+                pcm = await fallback
+                if self.cancelled():
+                    return
+                self.notice = (self.calculation, pcm, "phone_calculation")
+                self.pending_text = self.spoken = ""
+                self.audio.clear()
+                self.overflow = False
+                self.client.count(phone_calculation_fallback=1)
+            self.checked = True
+            pump()
+        finally:
+            fallback.cancel()
+            await asyncio.gather(fallback, return_exceptions=True)
 
     async def _verify(self, pump):
         """最终转写到达即并行核对开口图。证据充分时优先保留与之逐字相符的云端原声。"""
@@ -211,7 +250,7 @@ class CloudReply:
             """检索耗时才安排一次提示，排到本轮时如果已有结果就省略。"""
             await signal.wait()
             pcm = await asyncio.to_thread(cue_samples, searching=True)
-            if pcm is not None and not self.cancelled():
+            if pcm is not None and not self.cancelled() and not self.guard.paused and not self.guard.suspended:
                 self.notice = (SEARCH_CUE, pcm, "phone_search_notice")
                 pump()
 

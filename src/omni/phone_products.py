@@ -18,7 +18,8 @@ _TYPES = {"headphones": "耳机", "headset": "耳机", "earbuds": "耳机", "耳
           "keyboard": "键盘", "camera": "相机", "手机": "手机", "智能手表": "手表",
           "microSD": "存储卡", "microSDXC": "存储卡", "memory card": "存储卡", "内存卡": "存储卡",
           "ssd": "硬盘", "耳机": "耳机", "智能音箱": "音箱", "镜头": "镜头", "平板": "平板",
-          "无人机": "无人机", "路由器": "路由器", "手柄": "手柄", "笔记本电脑": "笔记本电脑"}
+          "无人机": "无人机", "路由器": "路由器", "手柄": "手柄", "笔记本电脑": "笔记本电脑",
+          "游戏控制器": "手柄", "gamepad": "手柄", "smartphone": "手机", "麦克风": "麦克风", "显示器": "显示器"}
 _FEATURES = ("轨迹球", "垂直", "人体工学", "双滚轮", "侧滚轮", "分体式", "折叠屏", "翻盖", "三折叠",
              "双屏", "三摄", "竖排双摄", "骨传导", "夹耳", "头戴式", "耳挂式", "颈挂式", "开放式", "入耳式")
 # 只允许紧凑产品代号与有限的产品名写法。拒绝长串、单位、接口、存储卡等级和常见标识前缀。
@@ -57,6 +58,12 @@ def matches(vocabulary, text):
     mapping, pattern = vocabulary
     return {mapping[match[0].casefold()] for match in pattern.finditer(text)
             if match[0].casefold() in mapping}
+
+
+def product_kind(text):
+    """只取问句中唯一一个词表内的实物类别，不用说话人的自由描述构造查询。"""
+    kinds = matches(TYPES, text.translate(str.maketrans("遊戲機", "游戏机")))
+    return next(iter(kinds)) if len(kinds) == 1 else ""
 
 
 def product_code(value):

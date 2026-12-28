@@ -44,6 +44,7 @@ class VoiceClient:
             raise ValueError("会话轮换须为 5–240 秒，重试次数不能为负数")
         self.phone_usb = phone_usb
         self._warmup = None
+        self.resume_audio = {}
         if phone_usb:
             from .phone_media import PhoneDevices
             if not video_enabled:
@@ -57,6 +58,7 @@ class VoiceClient:
                                   video_enabled=video_enabled)
         self.device_factory, self.session_seconds, self.retry_limit = device_factory, session_seconds, retry_limit
         self._devices = None
+        self._pending_photo = self._photo_guard = None
         self._thread = self._loop = self._task = None
         self._stop = threading.Event()
         self._ready = threading.Event()
@@ -71,11 +73,91 @@ class VoiceClient:
         with self._lock:
             self._stats.update(counts)
 
+    @property
+    def photo_enabled(self):
+        """只接受当前手机会话已经独立授权的检索方式，设置页开关不能直接授予权限。"""
+        return self.phone_usb and (getattr(self, "consent_web_search", False) is True
+                                   or getattr(self, "consent_image_search", False) is True)
+
+    def _capture_frame(self, devices):
+        """先检查会话与在途请求，再只读取一次当前设备的不可变预览。"""
+        if (not self.photo_enabled or self._stop.is_set() or self._pending_photo
+                or (self._photo_guard and self._photo_guard.recoverable())):
+            return None
+        snapshot = getattr(devices, "preview_photo", None)
+        return snapshot() if snapshot else None
+
+    @property
+    def photo_available(self):
+        """只在有新鲜预览且上一张查图已结束时允许下一次点击。"""
+        return bool(self._capture_frame(self._devices))
+
+    def request_photo(self):
+        """界面点击时立即固定一张内存 JPEG，既不另开摄像头也不在主线程识别。"""
+        from .phone_dialogue import PhoneGuard
+        with self._lock:
+            devices = self._devices
+            image = self._capture_frame(devices)
+            if not image:
+                return False
+            self._photo_guard = PhoneGuard()
+            self._photo_guard.protect(seconds=55)
+            self._pending_photo = (devices, image, time.monotonic(), self._photo_guard)
+            self._stats["phone_photo_clicks"] += 1
+            return True
+
+    def take_photo(self, devices):
+        """会话线程只领一次。旧连接、延迟送达和停止后的请求一律作废。"""
+        if not self._pending_photo:
+            return None
+        with self._lock:
+            pending, self._pending_photo = self._pending_photo, None
+        if not pending:
+            return None
+        owner, image, stamp, guard = pending
+        if (owner is not devices or not self.photo_enabled or self._stop.is_set()
+                or guard.is_set() or time.monotonic() - stamp > 1.):
+            guard.set()
+            return None
+        return image, guard
+
+    def photo_status(self, guard, accepted):
+        """告知界面按钮动作是否被接纳，不伪造用户语音转写或工具回执。"""
+        if not accepted:
+            guard.set()
+        self.callbacks.on_task_event("phone_photo", {"code": "accepted" if accepted else "busy"})
+
     async def _warm_labels(self):
         """在连接建立时并行预热，普通问答和输入设备不等待 Vision。"""
-        from .phone_labels import warm_labels
+        from .phone_labels import resume_audio, warm_labels
+        if not self.resume_audio:
+            self.resume_audio = await asyncio.to_thread(resume_audio)
         status = await warm_labels()
         self.count(**{"phone_warmup_" + status: 1})
+
+    def offer_resume(self, devices, offer):
+        """同一声卡排在新答案之后，确认时可以单独撤销提示，不消耗模型请求。"""
+        from .phone_interrupt import RESUME_CUES
+        if not offer or self._stop.is_set():
+            return
+        topic, guard = offer
+        if guard.is_set():
+            return
+        self.deliver_text(RESUME_CUES[topic])
+        pcm = self.resume_audio.get(topic)
+        if pcm is None:
+            self.count(phone_resume_audio_missing=1)
+            self.callbacks.on_task_event("reply_audio_failed", {"code": "resume_voice_missing"})
+            return
+        devices.enqueue_complete_reply(pcm, guard)
+        self.callbacks.on_audio_chunk(pcm.tobytes())
+        self.count(phone_resume_samples=len(pcm))
+
+    def deliver_text(self, text):
+        """把有界字幕交给工作台，云端和本地固定续播提示共用此入口。"""
+        with self._lock:
+            self._reply = (self._reply + text)[-8192:]
+        self.callbacks.on_text_delta(text)
 
     async def _start_devices(self, devices):
         """等待后台启动与首帧，取消时也必须等不可抢占的设备操作返回。"""
@@ -121,7 +203,9 @@ class VoiceClient:
             self._stats["audio_queue_max"] = max(self._stats["audio_queue_max"], devices.audio_queue_max)
             self._stats["playback_queue_max"] = max(self._stats["playback_queue_max"], devices.playback_queue_max)
             self._stats["cleanup_failures"] += not cleaned
-        self._devices = None
+            if self._photo_guard:
+                self._photo_guard.set()
+            self._pending_photo = self._photo_guard = self._devices = None
         if not cleaned:
             raise RuntimeError("采集线程未完整退出")
 

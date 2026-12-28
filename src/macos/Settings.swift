@@ -71,12 +71,12 @@ struct Preferences: View {
                     Button("后端路径设置") { model.panel = .backend }.disabled(model.state.flag("owned"))
                 }
                 if model.phone && model.cloudVoice {
-                    Toggle("型号看不清时用百炼图搜图", isOn: model.binding("phone_image_search", false))
-                    Text("按次启动确认。将额外上传开口画面中央区域，可能计费。关闭后不额外发图。")
+                    Toggle("用百炼图搜图查同款", isOn: model.binding("phone_image_search", false))
+                    Text("每次启动单独确认。问型号或点「拍照查同款」时可额外上传一张照片的中央区域，可能计费。")
                         .foregroundStyle(.secondary)
                 } else if model.phone && model.config.flag("gateway_transcription_enabled") {
-                    Toggle("型号看不清时用免费网页搜索", isOn: model.binding("phone_web_search", false))
-                    Text("每次启动单独确认。只把产品关键词发给必应，不上传图片或语音，无需 API Key。")
+                    Toggle("用免费网页搜索查同款", isOn: model.binding("phone_web_search", false))
+                    Text("每次启动单独确认。问型号或点「拍照查同款」时用产品词向必应取图，照片留在 Mac 比对。")
                         .foregroundStyle(.secondary)
                 }
                 number("会话轮换（秒）", "gateway_session_seconds", 5...240)

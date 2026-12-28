@@ -154,7 +154,7 @@ def mobile():
 
 @pytest.mark.parametrize("during", ["request", "synthesis", "playback"])
 def test_mobile_ambient_speech_cannot_erase_answer(mobile, during):
-    """请求中、合成中和播报中出现旁白，保留原始目标、回答和未交付采样。"""
+    """请求和合成中先暂挂，旁白确认后原样交付。已整句提交且仅剩 50 ms 的余音直接播完。"""
     pipe = mobile.pipe
     seq = mobile.start(b"original")
     mobile.finish("这是什么")
@@ -173,17 +173,23 @@ def test_mobile_ambient_speech_cannot_erase_answer(mobile, during):
     devices = LiveDevices(None, None, 0)
     samples = np.arange(2400, dtype=np.float32) / 2400
     devices.enqueue_complete_reply(samples, guard)
+    guard.generating = False
     block = np.empty((1200, 1), dtype="float32")
     if during == "playback":
         devices.speaker_callback(block, 1200, None, False)
         np.testing.assert_array_equal(block[:, 0], samples[:1200])
         assert mobile.start(b"wrong") < 0
     devices.speaker_callback(block, 1200, None, False)
-    assert guard.reviewing and not guard.paused
-    np.testing.assert_array_equal(block[:, 0], samples[-1200:] if during == "playback" else samples[:1200])
+    assert guard.reviewing and guard.paused == (during != "playback")
+    np.testing.assert_array_equal(block[:, 0], samples[-1200:] if during == "playback" else 0)
+    assert guard.consumed == (len(samples) if during == "playback" else 0)
     mobile.finish("敌人从右边过来了", overlap=during == "playback")
     assert not guard.is_set() and not guard.paused and pipe.turn_jpeg == b"original"
     assert pipe.response_sequence == seq and mobile.words == ["这是什么"]
+    assert not pipe.interruption.saved
+    if during != "playback":
+        devices.speaker_callback(block, 1200, None, False)
+        np.testing.assert_array_equal(block[:, 0], samples[:1200])
     devices.speaker_callback(block, 1200, None, False)
     np.testing.assert_array_equal(block[:, 0], 0 if during == "playback" else samples[-1200:])
     assert guard.consumed == guard.submitted == len(samples)
@@ -192,8 +198,8 @@ def test_mobile_ambient_speech_cannot_erase_answer(mobile, during):
 
 
 @pytest.mark.parametrize("duration_ms", [350, 1750, 6200])
-def test_phone_continuous_playback_queues_then_stops_cleanly(mobile, duration_ms):
-    """背景声与追问期间逐采样保留原答，下一句恰在尾样本后接入，确认停词才撤销余音。"""
+def test_phone_background_releases_cursor_then_stop_discards_both(mobile, duration_ms):
+    """旁白只暂时冻结游标，插话先出声，最终停词必须同时撤销回答和已挂起的原音频。"""
     now = [1.]
     devices = LiveDevices(None, None, 0, clock=lambda: now[0])
     pipe = mobile.pipe
@@ -214,21 +220,22 @@ def test_phone_continuous_playback_queues_then_stops_cleanly(mobile, duration_ms
     original.generating = False
     np.testing.assert_array_equal(tick(), wave[:1200])
     mobile.start(b"background")
-    for k in range(1, n + 1):
-        np.testing.assert_array_equal(tick(), wave[k*1200:(k+1)*1200])
+    for _ in range(n):
+        assert not tick().any() and original.consumed == 1200
     mobile.finish("角落里有人走过去", overlap=True)
-    np.testing.assert_array_equal(tick(), wave[(n+1)*1200:(n+2)*1200])
+    np.testing.assert_array_equal(tick(), wave[1200:2400])
     mobile.start(b"second")
-    np.testing.assert_array_equal(tick(), wave[-1273:-73])
+    assert not tick().any()
     mobile.finish("这是什么牌子", overlap=True)
-    assert pipe.turn_jpeg == b"second" and not original.is_set()
+    assert pipe.turn_jpeg == b"second" and original.suspended and not original.is_set()
     devices.enqueue_complete_reply(-wave, pipe.response_guard)
-    np.testing.assert_array_equal(tick(), np.concatenate((wave[-73:], -wave[:1127])))
+    np.testing.assert_array_equal(tick(), -wave[:1200])
     mobile.start(b"stop")
-    np.testing.assert_array_equal(tick(), -wave[1127:2327])
+    assert not tick().any()
     mobile.finish("停一下", overlap=True)
-    assert not tick().any() and devices.played_samples == len(wave) + 2327
-    assert devices.phone_pause_events == devices.phone_resume_events == 0
+    assert not tick().any() and devices.played_samples == 3600
+    assert original.is_set() and not devices._parked
+    assert devices.phone_pause_events == 3 and devices.phone_resume_events == 1
     assert not devices.playback_resume_gap_events
 
 
@@ -520,7 +527,9 @@ def test_inflight_phone_review_cannot_cancel_after_another_onset_or_reconnect(mo
     assert pipe.stats()["phone_stop_review_rejected"] == 1
     assert pipe.response_guard is current and not current.is_set() and mobile.words == ["这是什么"]
     if not reconnect:
-        assert current.reviewing and not current.paused and mobile.number in pipe._phone_candidates
+        assert current.reviewing and current.paused and mobile.number in pipe._phone_candidates
+        pipe._response_discarded(mobile.number, "long_speech")
+        assert not current.paused
 
 
 @pytest.mark.parametrize("text,kind", [
@@ -583,7 +592,8 @@ def test_ambiguous_phone_stop_needs_two_agreements(mobile, first, second, should
     mobile.start(b"old")
     mobile.finish("这是什么")
     playing = pipe.response_guard
-    playing.submitted, playing.consumed, playing.generating = 24000, 1200, False
+    # 只剩 150 ms 的普通短答不会挂起，适合复核下一句等待期间仍在播放的说话人。
+    playing.submitted, playing.consumed, playing.generating = 4800, 1200, False
     mobile.start(b"new")
     mobile.finish("这是什么品牌", overlap=True)
     waiting = pipe.response_guard
@@ -661,7 +671,10 @@ def test_phone_combined_stop_drops_audio_and_queued_questions(mobile, text):
     old.submitted, old.consumed = 24000, 1200
     mobile.start(b"next")
     mobile.finish("这是什么牌子", overlap=True)
-    assert pipe._phone_questions and not old.is_set()
+    assert old.suspended and pipe.interruption.saved == (old,) and not old.is_set()
+    mobile.start(b"queued")
+    mobile.finish("这是什么颜色", overlap=True)
+    assert pipe._phone_questions
     mobile.start(b"stop")
     mobile.finish(text, overlap=True)
     assert old.is_set() and not pipe._phone_questions and not pipe.take_prepared_reply()

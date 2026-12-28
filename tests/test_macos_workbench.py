@@ -106,6 +106,32 @@ def test_native_locked_routes_and_voice_events(host):
     assert events == [('user','测试原话'),('delta','回复'),('end',None)]
 
 
+def test_native_camera_button_uses_current_authorized_client(host):
+    """原生管道只发送一次动作，界面不得提供任意文件、授权另一条通路或复用旧连接。"""
+    from types import SimpleNamespace
+    instance, events = host
+    runtime, clicks = instance.runtime, []
+    instance.config.gateway_phone_usb = True
+    instance.encoding = True
+    client = SimpleNamespace(stats=lambda: {}, get_latest_mic_level=lambda: 0., playing_now=lambda: False,
+                             photo_enabled=True, photo_available=True, request_photo=lambda: clicks.append(1) or True,
+                             stop=lambda: None)
+    runtime.omni_client = client
+    runtime.running, runtime.state = True, "ready"
+    instance.command({"cmd": "photo"})
+    assert not clicks and events[-1][0] == "error"
+    instance.phase = "live"
+    instance.update()
+    assert instance.last_state["canCapture"]
+    instance.command({"cmd": "photo"})
+    assert clicks == [1]
+    client.photo_enabled = client.photo_available = False
+    instance.update()
+    instance.command({"cmd": "photo"})
+    assert clicks == [1] and not instance.last_state["canCapture"] and events[-1][0] == "error"
+    runtime.omni_client, runtime.running = None, False
+
+
 def test_native_approval_is_bound_to_displayed_request():
     """刷新后的任务即使编号相同也不能套用旧审批。"""
     import threading

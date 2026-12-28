@@ -65,6 +65,8 @@ class GatewayClient(VoiceClient):
             raise ValueError("尾部接收窗口须为 0–10 秒")
         self.ref_audio_path = Path(ref_audio_path or ROOT / "voices/silverwalf_voice.wav")
         self.system_prompt, self.context_provider = system_prompt, context_provider
+        if transcription_enabled and phone_usb and system_prompt == DEFAULT_PROMPT:
+            self.system_prompt += "用户插话时只答最新问题，不在回答中接着旧话题说，是否续播由客户端询问。"
         if transcription_enabled and not phone_usb and system_prompt == DEFAULT_PROMPT:
             self.system_prompt = DEFAULT_PROMPT.replace(
                 "感知回复本身不执行电脑操作；只有明确启用的任务通道能执行已支持任务。", TASK_PROMPT)
@@ -75,6 +77,7 @@ class GatewayClient(VoiceClient):
         self.task_submitter = task_submitter
         self._speech = None
         self._phone_check = self._phone_guard = self._product_probe = None
+        self._held_check = None
         self._remaining_inputs = session_seconds
         self._listening = False
         self._last_assistant_output = 0.0
@@ -176,7 +179,7 @@ class GatewayClient(VoiceClient):
 
         async def describe():
             """仅在本地服务支持时静默取一次特征。超时则沿用印字，不改用其他模型。"""
-            if (not getattr(self._pipeline, "phone_question_enabled", False)
+            if (not getattr(self._pipeline, "phone_question_enabled", False) or self._product_probe is not None
                     or self._remaining_inputs < 8 or cancelled()):
                 return ""
             self._product_probe = ProductProbe(sequence, jpeg, guard)
@@ -192,15 +195,15 @@ class GatewayClient(VoiceClient):
             """只在查询较慢时播一次固定提示，和最终回答一起响应停播。"""
             await signal.wait()
             pcm = await asyncio.to_thread(cue_samples, searching=True)
-            if pcm is not None and not cancelled():
-                self._deliver_output("text", SEARCH_CUE, devices, guard)
-                self._deliver_output("audio", pcm, devices, guard, complete=True)
+            if pcm is not None and not cancelled() and (marker := guard.progress_marker()):
+                self._deliver_output("text", SEARCH_CUE, devices, marker)
+                self._deliver_output("audio", pcm, devices, marker, complete=True)
                 self.count(phone_web_notices=1)
 
         prompt = asyncio.create_task(notice())
         try:
             answer = await identify_local(fields, jpeg, self.consent_web_search, self.count,
-                                          cancelled, signal.set, describe=describe)
+                                          cancelled, signal.set, describe=describe, kind_hint=guard.product_kind)
         except Exception:
             self.count(phone_label_errors=1)
             answer = Evidence(CUE, {})
@@ -208,7 +211,8 @@ class GatewayClient(VoiceClient):
             prompt.cancel()
             await asyncio.gather(prompt, return_exceptions=True)
         if not cancelled():
-            self._pipeline.finish_label(request, answer)
+            if self._pipeline.finish_label(request, answer) is False:
+                return
             # 正常短句使用原声。长数字代号需分读，轮换尾部则不再派发原生合成。
             if self._remaining_inputs < 5 or needs_code_speech(answer.text):
                 label = self._pipeline.take_prepared_reply()
@@ -255,12 +259,34 @@ class GatewayClient(VoiceClient):
         self.count(phone_count_samples=len(pcm))
         guard.generating = False
 
-    def _offer_caption(self, identifier, caption, devices, guard):
-        """同一回答只展示并派发一次，停播或断线后的识别结果不再使用。"""
+    async def _speak_priority(self, identifier, text, guard, devices, *, calculation=False):
+        """插话里的简短回答立即在本机合成，不等下一秒 Gateway 上行或被打断的旧生成。"""
+        from .phone_labels import spoken_calculation, spoken_interruption
+        pcm = await asyncio.to_thread(spoken_calculation if calculation else spoken_interruption, text)
         if guard.is_set() or self._stop.is_set():
             return
+        if pcm is not None:
+            self._deliver_output("audio", pcm, devices, guard, complete=True)
+            self.count(**{"phone_calculation_samples" if calculation else "phone_priority_samples": len(pcm)})
+        elif self._remaining_inputs >= 5:
+            self._speech.offer_reply(identifier, text, guard)
+            return
+        else:
+            code = "calculation_voice_missing" if calculation else "evidence_voice_missing"
+            self.callbacks.on_task_event("reply_audio_failed", {"code": code})
+        guard.generating = False
+
+    def _offer_caption(self, identifier, caption, devices, guard):
+        """同一回答只展示并派发一次，停播或断线后的识别结果不再使用。"""
+        if guard.is_set() or self._stop.is_set() or getattr(guard, "suspended", False):
+            return
         self._deliver_output("text", caption, devices, guard)
-        self._speech.offer_reply(identifier, caption, guard)
+        if (self.phone_usb and self._phone_check is None and self._pipeline is not None
+                and self._pipeline.interruption.answer is guard):
+            self._phone_guard = guard
+            self._phone_check = asyncio.create_task(self._speak_priority(identifier, caption, guard, devices))
+        else:
+            self._speech.offer_reply(identifier, caption, guard)
         self.count(visual_captions=1)
 
     async def _check_brand(self, identifier, caption, jpeg, devices, guard):
@@ -275,8 +301,24 @@ class GatewayClient(VoiceClient):
         self._offer_caption(identifier, caption, devices, guard)
 
     def _poll_phone(self, devices):
-        """按顺序分派型号核对或数字朗读。每次只有一个在途任务，取消旧答后不再检索。"""
+        """保留一份挂起的在途核对，允许插话先启动。停止和续播均不重复发送原查询。"""
         self._pipeline.advance_phone()
+        if shot := self.take_photo(devices):
+            image, guard = shot
+            accepted = (self._remaining_inputs > 1 and self.consent_web_search
+                        and self._pipeline.accept_photo(image, guard))
+            self.photo_status(guard, accepted)
+        if self._held_check:
+            task, token = self._held_check
+            if task.done():
+                if not task.cancelled():
+                    task.result()
+                self._held_check = None
+            elif token.is_set():
+                task.cancel()
+            elif not token.suspended and self._phone_check is None:
+                self._phone_check, self._phone_guard = task, token
+                self._held_check = None
         if self._phone_check is not None:
             if self._phone_check.done():
                 if not self._phone_check.cancelled():
@@ -284,7 +326,16 @@ class GatewayClient(VoiceClient):
                 self._phone_check = self._phone_guard = None
             elif self._phone_guard.is_set():
                 self._phone_check.cancel()
+            elif self._phone_guard.suspended and self._held_check is None:
+                self._held_check = self._phone_check, self._phone_guard
+                self._phone_check = self._phone_guard = None
         if self._phone_check is not None:
+            return
+        self.offer_resume(devices, self._pipeline.take_resume_offer())
+        resumed = self._pipeline.take_resumed_label()
+        if resumed:
+            self._phone_guard = resumed[2]
+            self._phone_check = asyncio.create_task(self._finish_label_audio(resumed, devices))
             return
         request = self._pipeline.take_label_request()
         if request:
@@ -297,8 +348,13 @@ class GatewayClient(VoiceClient):
             sequence, text, guard = prepared
             self._deliver_output("text", text, devices, guard)
             if is_long_count(text):
+                guard.interruptible = True
                 self._phone_guard = guard
                 self._phone_check = asyncio.create_task(self._speak_count(prepared, devices))
+            elif "等于" in text and (self._pipeline.interruption.saved or self._remaining_inputs < 5):
+                self._phone_guard = guard
+                self._phone_check = asyncio.create_task(
+                    self._speak_priority(f"visual:{sequence}:short", text, guard, devices, calculation=True))
             else:
                 self._speech.offer_reply(f"visual:{sequence}:short", text, guard)
 
@@ -308,7 +364,7 @@ class GatewayClient(VoiceClient):
         gate = gate or ResponseGate(self._pipeline, self.callbacks, request_listen=self._listen_requested.set)
         gate_counts = Counter()
         while True:
-            if self.phone_usb and self._remaining_inputs and self._speech is not None and self._pipeline is not None:
+            if self.phone_usb and self._speech is not None and self._pipeline is not None:
                 self._poll_phone(devices)
             if self._speech is not None and hasattr(self._pipeline, "take_greeting"):
                 greeting = self._pipeline.take_greeting()
@@ -508,7 +564,8 @@ class GatewayClient(VoiceClient):
                             speech = self._speech.next_input(idle, self.session_seconds - index)
                             if speech is not None and not self._stop.is_set():
                                 fields["task_speech"] = speech
-                            elif self._product_probe is not None and not self._stop.is_set():
+                            elif (self._product_probe is not None and not self._product_probe.guard.suspended
+                                  and not self._stop.is_set()):
                                 probe = self._product_probe
                                 query = probe.next_input(self._speech.active or self._speech.pending,
                                                          self.session_seconds - index)
@@ -590,6 +647,10 @@ class GatewayClient(VoiceClient):
                             self._phone_check.cancel()
                             await asyncio.gather(self._phone_check, return_exceptions=True)
                             self._phone_check = self._phone_guard = None
+                        if self._held_check is not None:
+                            self._held_check[0].cancel()
+                            await asyncio.gather(self._held_check[0], return_exceptions=True)
+                            self._held_check = None
         finally:
             if self._pipeline is not None:
                 self._pipeline.invalidate()

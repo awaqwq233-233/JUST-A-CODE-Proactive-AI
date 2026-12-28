@@ -6,7 +6,7 @@ import time
 import numpy as np
 
 from .dialogue import short_caption, visual_key
-from .phone_dialogue import preparing_visual
+from .phone_dialogue import PhoneGuard, preparing_visual
 
 
 class ProductProbe:
@@ -30,7 +30,7 @@ class ProductProbe:
             return None
         self.sent = True
         return {"id": self.identifier, "kind": "question",
-                "question": "请只说画面中央这件产品可见的品牌系列品类和独特外形不要猜型号"}
+                "question": "只说画面中央实物的品类和外形比如游戏手柄或三摄手机没有品牌文字也要辨认不要猜型号"}
 
     def receive(self, event):
         """只接收在途请求的一条终态，忽略服务端复读和越界内容。"""
@@ -135,6 +135,10 @@ class VisualReply:
         self.owns, self.last_request = True, now
         self.request_jpeg = jpeg
         kind = self.kind
+        if (isinstance(guard, PhoneGuard) and turn_jpeg is not None and not watch
+                and kind in {"object", "brand", "scene", "activity"}):
+            # 已经发起的单帧问题能用原帧重新回答。依赖上文的追问和持续观察不伪造新上下文。
+            guard.interruptible = True
         request = {'id': self.pending, 'kind': kind}
         if kind == "question":
             request["question"] = subject

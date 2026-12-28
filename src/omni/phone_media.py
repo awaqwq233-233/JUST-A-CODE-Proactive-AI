@@ -37,6 +37,7 @@ class PhoneDevices(LiveDevices):
             from .bailian_protocol import MAX_IMAGE_BYTES
             limit = MAX_IMAGE_BYTES
         self.openings = OpeningFrames(limit, track_view=self.streaming)
+        self._preview_photo = None
         self.onset_frames = self.onset_sharper_frames = 0
         self.onset_max_age_ms = 0.
 
@@ -143,6 +144,15 @@ class PhoneDevices(LiveDevices):
             schedule = stamp
         self.next_video_time = schedule + period
         self._publish_jpeg(image, jpeg, stamp)
+        self._preview_photo = (self._clock(), jpeg)
+
+    def preview_photo(self):
+        """只借用手机刚发布的预览帧，断流、停止或超过半秒的预览不能被按钮送去检索。"""
+        sample = self._preview_photo
+        if (sample and not self.disconnected and not self.error and not self.stop_event.is_set()
+                and 0 <= self._clock() - sample[0] <= .5):
+            return sample[1]
+        return None
 
     def _receive_audio(self, pcm):
         """将手机 PCM 分给 VAD，并让每秒上行音频携带同时段的画面。"""

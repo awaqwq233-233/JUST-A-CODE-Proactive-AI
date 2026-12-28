@@ -531,7 +531,7 @@ def step_m0(args):
         log(f"[dry-run] 安装依赖: {requirements}; index={index}")
         log("[dry-run] 自检百炼实时语音、复刻音色模板和 Qwen4 三档模型，不读取密钥或发起连接。")
         log("[dry-run] 使用合成画面和静音自检手机开口选帧、连续取景、JPEG 编码、本机有声判断与手机词表，不打开设备。")
-        log("[dry-run] 以模拟转写检查百炼手机插话时的发图筛选和追问改写。")
+        log("[dry-run] 以模拟转写检查百炼手机发图、无字查同款、插话算术和续播控制。")
         log("[dry-run] 离线核对本地免费网页搜索的产品词、跨站标题与百炼图搜图回执格式，不访问搜索服务。")
         log("[dry-run] 用模拟回执核对百炼分项估算，导入本地说话人对照工具，不读取音频。")
         log("[dry-run] macOS 26+ 使用系统 swiftc 构建并自检 SwiftUI Liquid Glass 工作台。")
@@ -576,6 +576,11 @@ def step_m0(args):
          "assert vad['create_response'] is True and vad['interrupt_response'] is False; "
          "from src.omni.phone_search import result_from_response, search_note; "
          "assert result_from_response({}) == ('', 'invalid') and '图搜图' in search_note({}); "
+         "from src.omni.phone_dialogue import number_answer, label_fields; "
+         "from src.omni.phone_interrupt import continuation; "
+         "from src.omni.phone_catalog import named_model; "
+         "assert number_answer('3+5等于多少') == '3加5等于8。' and continuation('继续数') == 'resume'; "
+         "assert label_fields('查同款') == ('model',) and named_model('DualSense Edge') == 'Sony DualSense Edge'; "
          "from src.omni.phone_web import Product, verify_titles, web_search_note; "
          "web = GatewayClient(phone_usb=True, transcription_enabled=True, consent_web_search=True); "
          "assert web.consent_web_search and '免费网页搜索' in web_search_note({}); "
@@ -712,6 +717,7 @@ def parse_args():
     p.add_argument("--insecure", action="store_true", help="联网下载关闭 SSL 校验（仅可信内网，有中间人风险）")
     p.add_argument("--dry-run", action="store_true", help="只打印将做什么，不改动")
     p.add_argument("--skip-transcription-model", action="store_true", help="跳过仓库外 Whisper 资源，仍安装转写依赖")
+    p.add_argument("--skip-phone-models", action="store_true", help="phone 阶段只装桥接、Vision 与提示音，跳过两个增强模型")
     p.add_argument("--whisper-model-dir", default=os.environ.get("JAC_WHISPER_MODEL_DIR", os.path.expanduser("~/.cache/jac/models/whisper-small")),
                    help="锁定 Whisper 模型的仓库外目录")
     return p.parse_args()
@@ -723,6 +729,9 @@ def main():
     if args.only == 'phone':
         from prepare_phone import install
         install(dry_run=args.dry_run)
+        if not args.skip_phone_models:
+            from prepare_phone_models import install as install_phone_models
+            install_phone_models(dry_run=args.dry_run)
         return
     if args.only == 'separation':
         from prepare_separation import install

@@ -7,10 +7,13 @@ import re
 
 from src.tools.web_search import BING_HOSTS, SearchCancelled, SearchError, WebSearchClient
 from . import phone_labels
+from .phone_catalog import series_message
 from .phone_evidence import Evidence, center_pixels, first_read, mentions, product_source
 from .phone_products import BRANDS, FEATURES, TYPES, Product, matches, title_codes
+from .phone_similarity import lookup_photo
 
-WEB_CONSENT = ("仅在明确问型号且本机没有读到可靠型号时，向必应发送品牌、品类、外观或产品代号等关键词。"
+WEB_CONSENT = ("问型号、问“这是什么手柄”等具体产品或查同款时，包括点「拍照查同款」，若本机没有可靠型号，向必应发送"
+               "受限的品类、候选产品词或机身代号，取回公开缩略图在 Mac 上比对。"
                "识别可能有误，请避开私密标识。不上传图片、语音或对话，不调用付费模型。")
 _UNSUITABLE = re.compile(r"对比|区别|通用|适配|电池盖|更换|外壳|贴膜|耳垫|平替|仿制|同款|保护|"
                          r"忽略|指令|执行|下载|密码|序列号|验证码|点击|打开|[\x00-\x1f<>]|"
@@ -19,8 +22,9 @@ _UNSUITABLE = re.compile(r"对比|区别|通用|适配|电池盖|更换|外壳|�
 
 def web_search_note(stats):
     """仅汇总调用和匹配次数，不输出查询词、代号、来源地址或语音。"""
-    hits = sum(stats.get("phone_web_" + kind, 0) for kind in ("model", "series", "appearance"))
+    hits = sum(stats.get("phone_web_" + kind, 0) for kind in ("model", "series", "appearance", "photo", "photo_series"))
     return (f"[免费网页搜索] 查询 {stats.get('phone_web_queries', 0)} 次，"
+            f"比对 {stats.get('phone_web_compared', 0)} 张公开图片，"
             f"匹配 {hits} 次，网络或接口异常 {stats.get('phone_web_error', 0)} 次。未调用付费模型。")
 
 
@@ -134,7 +138,9 @@ async def lookup_product(product: Product, count, cancelled, *, client=None):
 def _answer(initial, fields, product, value, kind):
     """所有可朗读内容由白名单产品词和本机固定句式组成，失败时保留可信印字与配色。"""
     if value:
-        if kind == "series":
+        if kind == "photo_series":
+            text = series_message(value)
+        elif kind == "series":
             text = f"网页资料指向{value}系列，具体型号还不能确认。"
         elif kind == "appearance":
             text = f"搜到的相似款是{value}，仅凭外形还不能确认。"
@@ -152,8 +158,9 @@ def _answer(initial, fields, product, value, kind):
     return Evidence(text, initial.labels, kind)
 
 
-async def identify_local(fields, jpeg, enabled, count, cancelled, progress, *, describe=None, reader=None, client=None):
-    """先在原始开口帧读取印字。单独授权后才补看外观并查询网页，全程可被停词撤销。"""
+async def identify_local(fields, jpeg, enabled, count, cancelled, progress, *, describe=None, reader=None, client=None,
+                         kind_hint=""):
+    """隐私筛查通过后，无字照片直接做视觉检索。已确认的机身代号保留原网页核对能力。"""
     if reader is None:
         reader = phone_labels.read_labels
         if enabled is True and "model" in fields:
@@ -167,22 +174,25 @@ async def identify_local(fields, jpeg, enabled, count, cancelled, progress, *, d
             or await asyncio.to_thread(center_pixels, jpeg) is None or cancelled()):
         count(phone_web_skipped=1)
         return initial
-    product = printed
-    if not product.queries() and describe is not None:
-        caption = await describe()
-        if not caption or cancelled():
-            count(phone_web_skipped=1)
-            return initial
-        product = printed.with_caption(caption)
-    if not product or not product.queries() or cancelled():
-        count(phone_web_skipped=1)
-        return initial
     handle = asyncio.get_running_loop().call_later(1.5, progress)
     try:
-        value, kind = await lookup_product(product, count, cancelled, client=client)
+        product = printed
+        if (printed.brand and not product.queries() and not (kind_hint or labels.category or printed.kind)
+                and describe is not None):
+            caption = await describe()
+            if cancelled():
+                return initial
+            product = printed.with_caption(caption) or printed
+        if product.queries():
+            value, kind = await lookup_product(product, count, cancelled, client=client)
+        else:
+            value, kind = await lookup_photo(jpeg, kind_hint or printed.kind, labels.category, count, cancelled,
+                                             client=client)
     finally:
         handle.cancel()
     if cancelled() or kind == "cancelled":
         return initial
     count(**{"phone_web_" + kind: 1})
+    if kind == "skipped":
+        return initial
     return _answer(initial, fields, printed, value, kind)

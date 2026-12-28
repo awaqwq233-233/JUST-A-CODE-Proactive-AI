@@ -1,6 +1,8 @@
 """只读联网检索：必应 RSS 与有界来源摘录，不执行网页脚本或工具指令。"""
 
 import asyncio
+from contextlib import AsyncExitStack, asynccontextmanager
+from copy import copy
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
 import ipaddress
@@ -20,6 +22,7 @@ from .province_forecast import PROVINCES, forecast_rows
 
 DNS_SLOTS = threading.BoundedSemaphore(4)
 BING_HOSTS = ("cn.bing.com", "www.bing.com")
+_THUMB = re.compile(r"https://(tse?[1-4]\.mm\.bing\.net)/th\?id=OIP\.([A-Za-z0-9_-]{16,64})&pid=15\.1")
 
 
 class SearchError(RuntimeError):
@@ -28,6 +31,12 @@ class SearchError(RuntimeError):
 
 class SearchCancelled(SearchError):
     """停止或重连取消在途检索，不再读取来源或发布结果。"""
+
+
+def bing_thumbnail_id(url):
+    """同一图片不同 CDN 分片只计一次，不采信任意附加参数或站外链接。"""
+    match = _THUMB.fullmatch(url) if isinstance(url, str) else None
+    return match[2] if match else ""
 
 
 def check_search_cancelled(should_stop):
@@ -256,8 +265,48 @@ class WebSearchClient:
     def __init__(self, transport=None, resolver=resolve_public, timeout=25):
         """固定搜索入口与资源上限；测试可替换网络传输和公网 DNS。"""
         self.transport, self.resolver, self.timeout = transport, resolver, timeout
+        self._pictures = None
 
-    async def _get(self, url, seconds, limit=512 * 1024, rss=False, should_stop=None):
+    @asynccontextmanager
+    async def image_batch(self):
+        """一张实物照的多次图片请求共享已核验的同主机连接，离开本次检索立即关闭。"""
+        async with AsyncExitStack() as stack:
+            scoped = copy(self)
+            scoped._pictures = stack, {}, {}
+            yield scoped
+
+    @asynccontextmanager
+    async def _connection(self, parsed, seconds, should_stop, fixed):
+        """按主机隔离 DNS、连接和 TLS SNI。只允许固定的图片入口在同一次检索内复用。"""
+        async def strip_cookie(request):
+            """即使同一分片返回 Set-Cookie，后续请求也不带站点分发的标记。"""
+            request.headers.pop("cookie", None)
+
+        async def open_host(stack):
+            """首个请求只解析一次公网地址，其他分片无需等它。"""
+            host = parsed.hostname
+            check_search_cancelled(should_stop)
+            addresses = await self.resolver(host, 443 if parsed.scheme == "https" else 80)
+            check_search_cancelled(should_stop)
+            client = httpx.AsyncClient(trust_env=False, transport=self.transport, timeout=seconds,
+                                       follow_redirects=False, event_hooks={"request": [strip_cookie]},
+                                       headers={"User-Agent": "JAC/1.0 (read-only search)",
+                                                "Accept-Encoding": "identity", "Host": host})
+            return addresses[0], await stack.enter_async_context(client)
+
+        if not fixed or self._pictures is None:
+            async with AsyncExitStack() as stack:
+                yield await open_host(stack)
+            return
+        stack, clients, locks = self._pictures
+        key = parsed.scheme, parsed.hostname, parsed.port
+        async with locks.setdefault(key, asyncio.Lock()):
+            if key not in clients:
+                clients[key] = await open_host(stack)
+        check_search_cancelled(should_stop)
+        yield clients[key]
+
+    async def _get(self, url, seconds, limit=512 * 1024, rss=False, should_stop=None, *, fixed=False, jpeg=False):
         """逐跳校验并连接固定公网 IP，流式限制解压后大小和整次读取时限。"""
         async def request():
             """独立连接不携带 Cookie/代理/凭据；最多接受三次安全跳转。"""
@@ -267,16 +316,15 @@ class WebSearchClient:
                 if rss and (parsed.scheme != "https" or parsed.hostname not in BING_HOSTS or parsed.path != "/search"):
                     raise SearchError("搜索入口跳转到验证或陌生站点")
                 check_search_cancelled(should_stop)
-                addresses = await self.resolver(parsed.hostname, 443 if parsed.scheme == "https" else 80)
-                check_search_cancelled(should_stop)
-                # Host 与 TLS SNI 保持原始主机，socket 只连接核验后的公网地址。
-                target = httpx.URL(current).copy_with(host=addresses[0])
-                async with httpx.AsyncClient(trust_env=False, transport=self.transport, timeout=seconds,
-                                             follow_redirects=False, headers={"User-Agent": "JAC/1.0 (read-only search)",
-                                             "Accept": "application/rss+xml,text/xml" if rss else "text/html,text/plain",
-                                             "Accept-Encoding": "identity", "Host": parsed.hostname}) as client:
-                    async with client.stream("GET", target, extensions={"sni_hostname": parsed.hostname}) as response:
+                async with self._connection(parsed, seconds, should_stop, fixed) as (address, client):
+                    # Host 与 TLS SNI 保持原始主机，socket 只连接核验后的公网地址。
+                    target = httpx.URL(current).copy_with(host=address)
+                    accept = "image/jpeg" if jpeg else ("application/rss+xml,text/xml" if rss else "text/html,text/plain")
+                    async with client.stream("GET", target, headers={"Accept": accept},
+                                             extensions={"sni_hostname": parsed.hostname}) as response:
                         if response.status_code in {301, 302, 303, 307, 308}:
+                            if fixed:
+                                raise SearchError("查图不跟随任何跳转")
                             location = response.headers.get("location")
                             if not location:
                                 raise SearchError("来源跳转缺少网址")
@@ -284,10 +332,17 @@ class WebSearchClient:
                             continue
                         response.raise_for_status()
                         kind = response.headers.get("content-type", "").lower()
-                        if not any(t in kind for t in (("xml", "rss") if rss else ("text/html", "text/plain"))):
+                        if fixed and response.headers.get("content-encoding", "identity") != "identity":
+                            raise SearchError("查图不接受压缩传输")
+                        if jpeg:
+                            if kind.split(";")[0].strip() != "image/jpeg":
+                                raise SearchError("查图只接受 JPEG 缩略图")
+                        elif not any(t in kind for t in (("xml", "rss") if rss else ("text/html", "text/plain"))):
                             raise SearchError("来源不是可读取的静态文本")
                         body = bytearray()
                         async for chunk in response.aiter_bytes(chunk_size=16384):
+                            if fixed:
+                                check_search_cancelled(should_stop)
                             body.extend(chunk)
                             if len(body) > limit:
                                 raise SearchError("来源超过读取大小上限")
@@ -298,6 +353,23 @@ class WebSearchClient:
             return await asyncio.wait_for(request(), seconds)
         except (httpx.HTTPError, TimeoutError) as error:
             raise SearchError("网络超时或来源拒绝访问") from error
+
+    async def image_index(self, query, host, *, should_stop=None):
+        """只读固定的必应图片检索页。禁止携带图片、对话、Cookie 或跳转后的查询。"""
+        if host not in BING_HOSTS or not re.fullmatch(r"[A-Za-z0-9\u4e00-\u9fff .-]{2,48}", query):
+            raise SearchError("图片检索入口或产品词无效")
+        url = str(httpx.URL(f"https://{host}/images/search", params={"q": query, "form": "QBLH"}))
+        _, body, _ = await self._get(url, 5, 1024 * 1024, should_stop=should_stop, fixed=True)
+        return body
+
+    async def image_thumbnail(self, url, *, should_stop=None):
+        """只读微软同一图片服务的固定缩略图格式。结果网页和第三方图床均不可达。"""
+        if not bing_thumbnail_id(url):
+            raise SearchError("非必应缩略图入口")
+        _, body, _ = await self._get(url, 3, 256 * 1024, should_stop=should_stop, fixed=True, jpeg=True)
+        if not body.startswith(b"\xff\xd8") or not body.endswith(b"\xff\xd9"):
+            raise SearchError("缩略图不完整")
+        return body
 
     async def rss_results(self, query, host, *, seconds=8, should_stop=None, titles_only=False):
         """只取指定必应入口的有界搜索列表，不访问结果网址，不进入任务或记忆管线。"""

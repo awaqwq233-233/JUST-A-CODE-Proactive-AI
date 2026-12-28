@@ -245,6 +245,9 @@ class MacHost(QObject):
                     self.stop()
             else:
                 self.backend.start(self.profile)
+        elif cmd == 'photo':
+            if self.phase != 'live' or not self.runtime.capture_product():
+                self.send('error', '照片暂不可用，请等当前检索结束并确认手机画面已更新。')
         elif cmd == 'stop':
             self.stop()
         elif cmd == 'cancel':
@@ -432,6 +435,7 @@ class MacHost(QObject):
         seconds = stats.get('audio_blocks_sent', 0) // 10 if self.config.omni_backend == 'bailian' else stats.get('chunks_sent', 0)
         phone = bool(live and self.config.gateway_phone_usb and callable(getattr(client, "playing_now", None)))
         state = dict(phase=self.phase, state=runtime.state, backend=self.backend.state, owned=self.backend.owned,
+                     canCapture=bool(live and getattr(client, "photo_available", False)),
                      speaking=client.playing_now() if phone else ctx.is_speaking, thinking=ctx.is_thinking,
                      listening=phone or ctx.is_listening,
                      level=min(1, max(0, client.get_latest_mic_level() / .15)) if live else 0, seconds=seconds)

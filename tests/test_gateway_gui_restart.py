@@ -838,9 +838,32 @@ def test_phone_search_is_a_separate_per_launch_decision(window, monkeypatch, tmp
     ("reply_audio_failed", "followup_full", "已满"),
     ("reply_audio_failed", "followup_expired", "等待过久"),
     ("reply_audio_failed", "evidence_voice_missing", "文字回答"),
-    ("reply_audio_failed", "label_check_failed", "对准标签"),
+    ("reply_audio_failed", "label_check_failed", "核对这张照片"),
+    ("phone_photo", "accepted", "正在核对"),
+    ("phone_photo", "busy", "重新拍照"),
 ])
 def test_phone_voice_notices_describe_the_actual_condition(window, state, code, phrase):
     """队列和标签异常给出准确的恢复步骤，且不篡改聊天文字。"""
     window._append_task(state, {"code": code})
     assert phrase in window.notice.text() and "连接状态" not in window.notice.text()
+
+
+def test_photo_click_only_during_live_authorized_preview(window, monkeypatch):
+    """Qt 预览中的按钮只在已授权的当前连接出现，点按立即锁定，断线立即隐藏。"""
+    runtime, clicks = window.runtime, []
+    assert window.photo_btn.isHidden()
+    runtime.start()
+    client = runtime.omni_client
+    client.photo_enabled, client.photo_available = True, False
+    monkeypatch.setattr(runtime, "capture_product", lambda: clicks.append(1) or True, raising=False)
+    window._update_status()
+    assert not window.photo_btn.isHidden() and not window.photo_btn.isEnabled()
+    client.photo_available = True
+    window._update_status()
+    window.photo_btn.click()
+    window.photo_btn.click()
+    assert clicks == [1] and not window.photo_btn.isEnabled()
+    runtime.state = "reconnecting"
+    window._update_status()
+    assert window.photo_btn.isHidden()
+    runtime.stop()

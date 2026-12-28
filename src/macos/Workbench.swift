@@ -256,9 +256,9 @@ final class Workbench: ObservableObject {
             "麦克风音频将持续发送到百炼，可能产生费用。" + picture + "请戴好耳机。停止语音后结束传输。", "同意并启动") { return }
         var values = config
         if webSearch && !confirm("本次允许免费网页搜索？",
-            "仅在明确问型号且本机没有读到可靠型号时，向必应发送品牌、品类、外观或产品代号等关键词。识别可能有误，请避开私密标识。不上传图片、语音或对话，不调用付费模型。", "允许本次搜索") { return }
+            "问型号、问「这是什么手柄」等具体产品或查同款时，包括点「拍照查同款」，若本机没有可靠型号，会向必应发送受限的品类、候选产品词或代号，取回公开图在 Mac 比对。识别可能有误，请避开私密信息。不上传照片、语音或对话，不调用付费模型。", "允许本次搜索") { return }
         if imageSearch && !confirm("本次允许百炼图搜图？",
-            "仅在明确问型号且本机没有读到可靠型号时，把开口画面的中央区域额外发给百炼 Qwen4 检索。可能包含旁人或私人物品，可能计费。", "允许本次检索") { return }
+            "问型号、问「这是什么手柄」等具体产品或查同款时，包括点「拍照查同款」，若本机没有可靠型号，会把开口或点击时一张照片的中央区域额外发给百炼 Qwen4 检索。可能包含旁人或私人物品，可能计费。", "允许本次检索") { return }
         values["phone_web_search"] = webSearch
         values["phone_image_search"] = imageSearch
         for name in ["gateway_input_device", "gateway_output_device"] where values[name] as? Int == -1 { values[name] = NSNull() }

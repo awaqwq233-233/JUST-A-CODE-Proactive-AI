@@ -510,6 +510,11 @@ class MainWindow(QMainWindow):
         layout = self._panel_layout(preview, 17)
         layout.setSpacing(11)
         header = self._panel_header(layout, "实时画面", "camera")
+        self.photo_btn = QPushButton("拍照查同款")
+        self.photo_btn.setToolTip("点一下只查当前手机画面中央的物品，无需说话")
+        self.photo_btn.clicked.connect(self._capture_product)
+        self.photo_btn.hide()
+        header.addWidget(self.photo_btn)
         self.camera_hint = self._label("640 × 480", "hint")
         header.addWidget(self.camera_hint)
         header.addWidget(self._icon_button("settings", "设备设置", self._show_devices))
@@ -561,6 +566,13 @@ class MainWindow(QMainWindow):
                 row.addWidget(self.refresh_devices_btn)
             layout.addLayout(row)
         return preview
+
+    def _capture_product(self):
+        """只提交一个固定的手机画面，识别和联网均在语音会话后台处理。"""
+        if self.runtime.capture_product():
+            self.photo_btn.setEnabled(False)
+        else:
+            QMessageBox.information(self, "拍照查同款", "请等当前检索结束并确认手机画面已更新。")
 
     def _show_devices(self):
         """直接定位到设备页，保留正在运行的会话锁定状态。"""
@@ -689,10 +701,10 @@ class MainWindow(QMainWindow):
         voice_page.addWidget(self.local_voice_panel)
         self.transcription_chk = QCheckBox("本地转写与电脑任务")
         self.transcription_chk.setChecked(self.config.gateway_transcription_enabled)
-        self.web_search_chk = QCheckBox("型号看不清时用免费网页搜索")
-        self.web_search_chk.setToolTip("本次启动单独授权，仅把产品关键词发给必应，不发图片或语音，不调用付费模型。")
-        self.image_search_chk = QCheckBox("型号看不清时用百炼图搜图")
-        self.image_search_chk.setToolTip("本次启动单独授权，额外上传开口画面中央区域，可能计费。")
+        self.web_search_chk = QCheckBox("用免费网页搜索查同款")
+        self.web_search_chk.setToolTip("本次启动单独授权。问型号或点拍照时用产品词向必应取图，在 Mac 比对，不上传照片和语音。")
+        self.image_search_chk = QCheckBox("用百炼图搜图查同款")
+        self.image_search_chk.setToolTip("本次启动单独授权。问型号或点拍照时额外上传单张照片中央区域，可能计费。")
         self.transcription_chk.toggled.connect(self._sync_source_controls)
         self._controls.extend((self.web_search_chk, self.image_search_chk))
         voice_page.insertWidget(0, self.web_search_chk)
@@ -1299,6 +1311,10 @@ class MainWindow(QMainWindow):
 
         self.state_pill.setText("● " + text)
         active = self.runtime.running and state == "ready" and not self._stopping
+        photo = bool(active and getattr(client, "photo_enabled", False))
+        self.photo_btn.setVisible(photo)
+        self.photo_btn.setEnabled(bool(photo and client.photo_available))
+        self.camera_hint.setVisible(not photo)
         if self.state_pill.property("active") != active:
             self.state_pill.setProperty("active", active)
             self.state_pill.style().unpolish(self.state_pill)

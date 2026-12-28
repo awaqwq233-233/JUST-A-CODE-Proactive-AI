@@ -225,8 +225,16 @@ struct CapturePane: View {
             HStack {
                 Label("实时画面", systemImage: "viewfinder").font(.headline)
                 Spacer()
-                Text(model.phone ? "USB 手机" : model.video ? "Mac 摄像头" : "仅语音")
-                    .font(.callout).foregroundStyle(.secondary)
+                if model.phase == "live" && (model.imageSearch || model.webSearch) {
+                    Button { model.send("photo") } label: {
+                        Label("拍照查同款", systemImage: "camera.viewfinder")
+                    }
+                    .disabled(!model.state.flag("canCapture"))
+                    .help("只查当前手机画面中的一件物品，无需说话")
+                } else {
+                    Text(model.phone ? "USB 手机" : model.video ? "Mac 摄像头" : "仅语音")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
             }
             CameraImage(preview: model.preview, video: model.video).frame(minHeight: 214)
                 .clipShape(.rect(cornerRadius: 20))

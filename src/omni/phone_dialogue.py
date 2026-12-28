@@ -1,4 +1,4 @@
-"""手机视觉问答的插话判定。后台识别、顺序播报，所有状态限于当前连接。"""
+"""手机视觉问答的插话判定和播放标记。所有状态限于当前连接。"""
 
 import re
 import threading
@@ -7,7 +7,7 @@ import time
 from .dialogue import greeting_answer, playback_stop, visual_key, visual_question_key
 
 _PRODUCT = (r"(?:手机|鼠标|键盘|耳机|手表|相机|电脑|设备|物品|机器|音箱|平板|手环|显示器|显示屏|"
-            r"充电器|充电宝|显卡|处理器|镜头|手柄|存储卡|内存卡|硬盘|笔记本电脑|笔记本|路由器|麦克风|摄像头|"
+            r"充电器|充电宝|显卡|处理器|镜头|游戏机?手柄|游戏控制器|手柄|存储卡|内存卡|硬盘|笔记本电脑|笔记本|路由器|麦克风|摄像头|"
             r"电视机?|无人机|手电筒|电池|耳麦|投影仪|音响|东西|产品|苹果手机|iphone|ipad|macbook|airpods(?:pro|max)?|小米手机|华为手机)")
 
 
@@ -29,6 +29,10 @@ def _label_request_key(key):
                  r"(?:搜一搜|查一查|查询一下|查一下|搜一下|搜索一下|搜索|查查|搜搜|识别一下|看看|看一下|确认一下|辨认一下|"
                  r"识别|辨认|查询|查到|认得?出来?|看得?出来?|告诉我|搜|查)", "", key)
     key = re.sub(r"^(?:我想知道|能告诉我|再看一下|再确认一下)", "", key)
+    key = re.sub(r"^(?:这张|这幅|这)?(?:照片|图片|图|相片)(?:里|中|上)(?:面)?的?", "", key)
+    key = re.sub(r"^(?:这|那)(个|台|部|只)?(?:是|叫)(?:什么|啥)"
+                 r"(游戏机?手柄|游戏控制器|手柄|手机|鼠标|耳机|相机|键盘|平板|手表|镜头)[啊呀呢吗]?$",
+                 r"这是什么型号的\2", key)
     key = re.sub(r"^(?:我?手[里上](?:拿着?)?|我拿着|镜头[里中]|画面[里中])的?(?=[这那])", "", key)
     key = re.sub(r"^我?手[里上]拿着?的(?=是)", "它", key)
     key = re.sub(r"(具体|准确|完整|详细|确切)的(?=型号|机型|配色)", r"\1", key)
@@ -39,9 +43,28 @@ def _label_request_key(key):
 
 def label_fields(text):
     """只认独立的型号、代际及命名配色追问，目测颜色和一般知识问句另走普通对话。"""
-    key = visual_key(text).translate(str.maketrans("號幾種網幫體準個嗎確認識別", "号几种网帮体准个吗确认识别"))
+    key = visual_key(text).translate(str.maketrans("號幾種網幫體準個嗎確認識別遊戲圖張機裡這麼攝",
+                                                 "号几种网帮体准个吗确认识别游戏图张机里这么摄"))
     if len(key) > 48:
         return ()
+    if re.fullmatch(r"(?:请你|请|麻烦你|你能不能|你能|能不能|你可以|你)?(?:帮我|给我)?"
+                    r"(?:(?:拿|用|把)(?:这张|这幅|这)(?:照片|图片|图|相片)(?:拿)?(?:去)?"
+                    r"(?:网上|联网|上网)?(?:搜一下|搜一搜|搜索一下|以图搜图)|"
+                    r"(?:去)?(?:上网|网上|联网)?(?:搜一下|搜一搜|搜索一下|搜索|搜)(?:这张|这幅|这)"
+                    r"(?:照片|图片|图|相片))(?:吧|吗)?", key):
+        return ("model",)
+    key = re.sub(r"^(?:请你|请|麻烦你|你能不能|能不能|你可以|你能|你)?(?:帮我|给我)?"
+                 r"(?:拿|用|根据|按|对着)(?:这张|这幅|这)?(?:照片|图片|图|相片|外形|外观)"
+                 r"(?:去)?(?=网上|联网|上网|查|搜|找|识别)", "", key)
+    # 单张照片也可用简短口令触发，不要求用户先指出品牌、品类或读出任何文字。
+    if re.fullmatch(r"(?:请问|请你|请|麻烦你|你能不能|你能|能不能|你可以|你)?(?:帮我|给我)?"
+                    r"(?:(?:去)?(?:上网|联网|网上))?(?:拿|用|根据|按|对着)?(?:这张|这幅|这)?"
+                    r"(?:照片|图片|图|相片|外形|外观|拍照)?(?:帮我|给我)?"
+                    r"(?:以图搜图|识图找同款|(?:搜一搜|查一查|找一找|搜索|搜|查|找|识别)(?:一下)?"
+                    rf"(?:(?:这张|这幅|这)?(?:照片|图片|图|相片)(?:里|中|上)(?:面)?的?)?"
+                    rf"(?:(?:这|那)(?:个|台|部|只|款|件)?{_PRODUCT}?的?)?(?:同款|同型号|相同型号|具体型号))"
+                    r"(?:一下|找同款|查型号)?[呢啊吧吗]?", key):
+        return ("model",)
     key = _label_request_key(key)
     # 允许指代、短品牌或颜色与品类连用。不能借修饰语夹入操作、否定或转述。
     modifier = re.match(rf"^((?:请问)?[这那])(?:一?[个台款部只副块种把])?"
@@ -95,10 +118,11 @@ def _keep_reply(key):
 
 
 _NUMBER = r"[零〇一二两三四五六七八九十百千万点0-9]{1,12}"
-_ARITHMETIC = re.compile(rf"((?:请问|请算|帮我算一下)?({_NUMBER})(加上?|减去?|乘以?|除以?)({_NUMBER}))"
-                         r"(?:(?:等[于於余][几幾级級解]|等于多少|是多少)[呢啊]?|呢)")
-_COUNT = re.compile(r"(?:请你|请|你能不能|麻烦你)?(?:帮我)?从([一二三四五六七八九十零0-9]{1,3})"
-                    r"数到([一二三四五六七八九十零0-9]{1,3})(?:慢一?点儿?|可以吗)?")
+_ARITHMETIC = re.compile(rf"((?:请问|请算|帮我算一下|你能告诉我|能不能告诉我|请告诉我)?({_NUMBER})"
+                         rf"(加上?|减去?|乘以?|除以?)({_NUMBER}))"
+                         r"(?:(?:等[于余](?:[几幾级級解]|多少)|是多少)[呢啊呀吗嗎]?|呢)")
+_COUNT = re.compile(r"(?:请你|请|你能不能|麻烦你|你)?(?:帮我|给我)?(?:慢慢地?)?从([一二三四五六七八九十零0-9]{1,3})"
+                    r"(?:开始)?数到([一二三四五六七八九十零0-9]{1,3})(?:慢一?点儿?|可以吗|吧)?")
 _REQUEST = re.compile(r"^(?:请你|请|你能不能|你能|能不能|麻烦你)?(?:帮我|给我)?(?:讲个|讲一个|说一个|解释一下|"
                       r"介绍一下|说说|告诉我|回答|算一下|从[0-9一二三四五六七八九十]+数到)")
 
@@ -111,9 +135,17 @@ _SMALL_NUMBERS.update({(a if a != "一" else "") + "十" + (b if b != "零" else
                        for i, a in enumerate(_DIGITS) if i for j, b in enumerate(_DIGITS)})
 
 
+def number_key(text):
+    """识别两数间的算符和 ASR 的等号写法，小数点必须保留以免误作整数。"""
+    key = visual_key(re.sub(r"(?<=\d)[.．](?=\d)", "点", text))
+    key = key.translate(str.maketrans({"+": "加", "-": "减", "×": "乘", "÷": "除以", "=": "等于",
+                                      "從": "从", "數": "数", "減": "减", "於": "于"}))
+    return re.sub(r"^(?:等一下|先等等|等一等|稍等一下|打断一下|我插一句|我问一下|先问你个问题)", "", key)
+
+
 def number_answer(text):
     """独立的短数列与两数整算可直接核对。只认 0–99 的明确整数，不求值用户表达式。"""
-    key = visual_key(re.sub(r"(?<=\d)[.．](?=\d)", "点", text))
+    key = number_key(text)
     if match := _COUNT.fullmatch(key):
         start, end = (_SMALL_NUMBERS.get(part) for part in match.groups())
         if start is None or end is None or abs(end - start) >= 20:
@@ -134,9 +166,24 @@ def number_answer(text):
     return f"{a}{expr[3]}{b}等于{result}。".replace("-", "负")
 
 
+def matches_calculation(transcript, expected):
+    """语音专属字幕只可给出相同结果或同一算式，不接受附带续数、反问或其他断言。"""
+    key = number_key(transcript)
+    parts = key.split("等于")
+    if len(parts) > 2:
+        return False
+    if len(parts) == 2 and parts[0] and number_answer(parts[0] + "等于几") != expected:
+        return False
+    result = re.sub(r"^(?:答案|结果)?(?:是|为)?", "", parts[-1])
+    raw = result.removeprefix("负")
+    if raw in _SMALL_NUMBERS:
+        result = result[:-len(raw)] + str(_SMALL_NUMBERS[raw])
+    return result == expected.split("等于")[-1].rstrip("。")
+
+
 def spoken_question(text):
     """只为已确认的短问句生成有界纯文本。精确的算式可消除句末“等余级”同音歧义。"""
-    key = visual_key(re.sub(r"(?<=\d)[.．](?=\d)", "点", text))
+    key = number_key(text)
     if not re.fullmatch(r"[a-z0-9\u4e00-\u9fff]{2,64}", key):
         return ""
     if re.search(r"执行|打开|联网|上网|上传|查一下|删除|下载|发送|文件|记住|提醒|操作电脑|"
@@ -155,7 +202,7 @@ def directed_turn(text):
     if not text:
         return False
     key = visual_key(text)
-    if _keep_reply(key):
+    if _keep_reply(key) or re.match(r"^(?:他|她|有人|朋友|别人|刚才你)(?:还|刚才|在)?(?:问|说|讲)", key):
         return False
     return bool(playback_stop(text, mobile=True) or visual_turn(text) or followup_text(text) or greeting_answer(text)
                 or re.match(r"^(?:jac|贾维斯|助手|请你|请问|帮我看看|麻烦你|换个问题)", key)
@@ -166,12 +213,14 @@ def directed_turn(text):
                                 r"什么型号|多少钱|哪个|哪一个|怎么用|还有呢|然后呢|呢)[啊呀呢]?", key)
                 or re.search(r"(?:你|它|这|画面|物品|颜色|牌子|品牌|型号|镜头).*(?:吗|呢|什么|哪|怎么|多少|几)", key)
                 or re.match(r"(?:为什么|怎么|如何|什么|哪[个里种]|请说|请讲|请算|告诉我|帮我算)", key)
-                or _ARITHMETIC.fullmatch(key) or _COUNT.fullmatch(key) or _REQUEST.match(key)
+                or re.fullmatch(r"[a-z0-9\u4e00-\u9fff]{1,24}(?:为什么|是什么|怎么|如何|在哪|是哪|有多|有几|"
+                                r"多大|多长|谁的|哪一年|什么意思|能否)[a-z0-9\u4e00-\u9fff]{0,24}", key)
+                or _ARITHMETIC.fullmatch(number_key(text)) or _COUNT.fullmatch(number_key(text)) or _REQUEST.match(key)
                 or re.search(r"等于几|多少|几点|可以吗|行吗|对吗|是谁|是不是|能不能|有没有", key))
 
 
 def preparing_visual(guard):
-    """旧答继续发声时，允许已经确认的手机短答在下一句转写期间准备。"""
+    """允许已经确认的手机短答在核对另一句时准备，是否放音由各自的标记决定。"""
     return isinstance(guard, PhoneGuard) and guard.visual and guard.reviewing and not guard.is_set()
 
 
@@ -182,9 +231,36 @@ class PhoneGuard(threading.Event):
         """每次回答独立持有生成、播放和预缓冲状态，下一次开口不重置游标。"""
         super().__init__()
         self.paused = self.prebuffered = False
+        self.suspended = self.interruptible = False
+        self.topic = "reply"
+        self.count_sequence = ""
+        self.product_kind = ""
+        self.progress = None
         self.visual = self.reviewing = self.generating = False
         self.submitted = self.consumed = 0
         self._until = 0.
+
+    def mark_number(self, answer):
+        """只记程序已算出的数列，确认接着数时可核对两端和方向，不保存原话。"""
+        if answer and "等于" not in answer:
+            self.topic = "count"
+            self.count_sequence = answer.replace("，", "、")
+
+    def progress_marker(self):
+        """给等待提示单独的播放游标。旧提示不能冒充查询结果或在确认继续后补播。"""
+        if self.progress is not None:
+            return None
+        self.progress = PhoneGuard()
+        if self.is_set() or self.paused or self.suspended:
+            self.progress.set()
+            return None
+        return self.progress
+
+    def set(self):
+        """原答取消时，独立的进度提示也必须退出声卡队列。"""
+        super().set()
+        if self.progress is not None:
+            self.progress.set()
 
     def protect(self, *, seconds=15., visual=True):
         """在请求、合成和整句入队期间也允许分析插话，不影响声卡游标。"""
