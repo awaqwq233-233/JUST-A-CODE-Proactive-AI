@@ -14,6 +14,8 @@ class Config:
     bailian_consent: bool = False
     phone_web_search: bool = False
     web_search_consent: bool = False
+    phone_reverse_search: bool = False
+    reverse_search_consent: bool = False
     phone_image_search: bool = False
     image_search_consent: bool = False
     gateway_url: str = "ws://127.0.0.1:8006"
@@ -34,13 +36,18 @@ class Config:
     brain_model: str = MODEL
 
     def validate_phone_search(self):
-        """每个后端只接受本次明确授权的检索方式，切换服务时禁止继承另一条路径。"""
-        if self.phone_web_search is not False:
-            if (self.phone_web_search is not True or self.web_search_consent is not True
-                    or self.gateway_phone_usb is not True or self.omni_backend != "gateway"):
-                raise ValueError("请仅在本地手机语音中单独确认本次免费网页搜索")
-            if self.gateway_transcription_enabled is not True:
-                raise ValueError("免费网页搜索需要开启本地转写与视觉问答")
+        """两个语音后端共用免费核对，云端可以单独改选付费图搜图。"""
+        if sum(bool(value) for value in (self.phone_web_search, self.phone_reverse_search, self.phone_image_search)) > 1:
+            raise ValueError("型号检索只能选一种方式，请单独确认本次授权")
+        for enabled, consent, label in ((self.phone_web_search, self.web_search_consent, "免费网页搜索"),
+                                        (self.phone_reverse_search, self.reverse_search_consent, "百度识图与必应核对")):
+            if enabled is False:
+                continue
+            if (enabled is not True or consent is not True or self.gateway_phone_usb is not True
+                    or self.omni_backend not in ("gateway", "bailian")):
+                raise ValueError(f"请仅在手机语音中单独确认本次{label}")
+            if self.omni_backend == "gateway" and self.gateway_transcription_enabled is not True:
+                raise ValueError("本地免费网页搜索需要开启转写与视觉问答")
         if self.phone_image_search is not False and (
                 self.phone_image_search is not True or self.image_search_consent is not True
                 or self.gateway_phone_usb is not True or self.omni_backend != "bailian"):

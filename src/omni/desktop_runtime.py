@@ -13,6 +13,23 @@ from src.utils.context import SharedContext
 from src.brain.model_config import MODEL, CLOUD_MODELS
 
 
+def phone_notices():
+    """共享两端的检索菜单与授权说明，区分网页核对、外发图片和实时音画。"""
+    from .phone_search import CONSENT
+    from .phone_web import REVERSE_CONSENT, WEB_CONSENT
+    return {
+        "cloud": "手机画面仅在本机和百炼都检测到这次开口时尝试发送一张。旁人讲话也可能触发。"
+                 "为保持音色一致，续播提示、算式和型号等短句的文字可能另发给百炼合成并计费。",
+        "reverse": dict(label="百度识图＋必应", title="本次允许向百度发送图片并用必应核对？", body=REVERSE_CONSENT,
+                        hint="问型号时向百度识图发送一张去除元数据的中央裁剪图。必应只收产品词，公开图片在 Mac 比对。"),
+        "web": dict(label="仅必应", title="本次允许免费网页搜索？", body=WEB_CONSENT,
+                    hint="仅向必应发送受限产品词，不向必应传图。公开图片在 Mac 比对。"),
+        "image": dict(label="百炼图搜图（另计费）", title="本次允许百炼图搜图？", body=CONSENT,
+                      hint="问型号时额外向百炼发送开口画面的中央区域，按用量另计费。"),
+        "off": dict(label="关闭联网搜索", hint="问型号时不调用联网搜索。"),
+    }
+
+
 class DesktopCallbacks(GatewayCallbacks):
     """桥接 Gateway 状态、原生音频与独立的对话文本。"""
 
@@ -161,6 +178,7 @@ class GatewayRuntime:
             raise ValueError("大脑选择已变化，请在工作台重新确认")
         self.voice_name = "百炼" if cloud else "Gateway"
         media = dict(callbacks=DesktopCallbacks(self), phone_usb=config.gateway_phone_usb,
+                     consent_web_search=config.phone_web_search, consent_reverse_search=config.phone_reverse_search,
                      consent_devices=True, input_device=config.gateway_input_device,
                      output_device=config.gateway_output_device, camera=config.gateway_camera,
                      video_fps=config.omni_fps, video_enabled=config.omni_video_enabled,
@@ -174,7 +192,6 @@ class GatewayRuntime:
                 self.brain_url = config.gateway_brain_url
                 self.omni_client = GatewayClient(
                     url=config.gateway_url, ref_audio_path=ROOT / Path(config.omni_ref_audio),
-                    consent_web_search=config.phone_web_search,
                     context_provider=None if config.gateway_phone_usb else self._memory_context,
                     transcription_enabled=config.gateway_transcription_enabled,
                     whisper_model_dir=config.whisper_model_dir, brain_url=config.gateway_brain_url,
@@ -194,12 +211,6 @@ class GatewayRuntime:
             self.stop()
             raise
 
-    def capture_product(self):
-        """仅把显式单击送到已授权的当前手机会话，拒绝断线、未就绪和重复请求。"""
-        client = self.omni_client
-        return bool(self.running and self.state == "ready" and client and getattr(client, "photo_enabled", False)
-                    and client.request_photo())
-
     def stop(self):
         """关闭客户端和设备，保留外部 Gateway/Worker/Metal 后端。"""
         self.running = self.omni_mode = False
@@ -209,14 +220,19 @@ class GatewayRuntime:
             client.stop()
             if self.omni_client is client:
                 self.omni_client = None
-                if self.voice_name == "百炼" and (note := cost_note(client.stats())):
+                cloud = self.voice_name == "百炼"
+                web = (getattr(client, "consent_web_search", False) is True
+                       or getattr(client, "consent_reverse_search", False) is True)
+                image = getattr(client, "consent_image_search", False) is True
+                stats = client.stats() if cloud or web or image else {}
+                if cloud and (note := cost_note(stats)):
                     (self.diagnostic_callback or print)(f"[百炼] {note}")
-                if getattr(client, "consent_web_search", False) is True:
+                if web:
                     from .phone_web import web_search_note
-                    (self.diagnostic_callback or print)(web_search_note(client.stats()))
-                elif getattr(client, "consent_image_search", False) is True:
+                    (self.diagnostic_callback or print)(web_search_note(stats))
+                elif image:
                     from .phone_search import search_note
-                    (self.diagnostic_callback or print)(search_note(client.stats()))
+                    (self.diagnostic_callback or print)(search_note(stats))
         self.state = "stopped"
         self.context.is_listening = self.context.is_speaking = self.context.is_thinking = False
         self.notify(False)

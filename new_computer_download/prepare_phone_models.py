@@ -108,6 +108,7 @@ def self_check():
     from src.omni.phone_short import ShortSpeech, allowed_short
     from src.omni.phone_interrupt import continuation
     from src.omni.phone_dialogue import label_fields
+    from src.omni.phone_voice_gate import PlaybackSpeech
     picture = np.full((416, 512, 3), 210, dtype=np.uint8)
     cv2.rectangle(picture, (160, 40), (350, 370), (20, 40, 80), thickness=-1)
     jpeg = cv2.imencode(".jpg", picture)[1].tobytes()
@@ -115,6 +116,10 @@ def self_check():
     if photo.vector is None or not photo.queries or photo.scores([jpeg], lambda: False)[0] < .99:
         raise RuntimeError("手机图像模型离线比对失败")
     tone = .025 * np.sin(np.arange(16000, dtype=np.float32) * .05)
+    gate = PlaybackSpeech()
+    gate.feed(np.zeros(16000, dtype=np.float32), 1.)
+    if gate.confirms(0., 1.):
+        raise RuntimeError("手机播放期间的静音判定失败")
     if (ShortSpeech().decode(tone, controls=True) or not allowed_short("三加五等于多少", False)
             or continuation("不用继续了") != "decline" or label_fields("查同款") != ("model",)):
         raise RuntimeError("手机短句自检失败")

@@ -177,7 +177,7 @@ struct Studio: View {
             HStack(spacing: 12) {
                 Text("语音").fontWeight(.semibold)
                 ModelTrack(label: "语音服务", choices: ["本地 MiniCPM", "云端 百炼"], value: model.cloudVoice ? 1 : 0) { index in
-                    if model.unlocked { model.config["omni_backend"] = index == 1 ? "bailian" : "gateway" }
+                    if model.unlocked { model.cloudVoice = index == 1 }
                 }.frame(minWidth: 205, maxWidth: 262)
                     .help("本地 MiniCPM-o-4_5 或百炼 Qwen3.8 Omni Flash Realtime")
                 Spacer(minLength: 6)
@@ -225,16 +225,8 @@ struct CapturePane: View {
             HStack {
                 Label("实时画面", systemImage: "viewfinder").font(.headline)
                 Spacer()
-                if model.phase == "live" && (model.imageSearch || model.webSearch) {
-                    Button { model.send("photo") } label: {
-                        Label("拍照查同款", systemImage: "camera.viewfinder")
-                    }
-                    .disabled(!model.state.flag("canCapture"))
-                    .help("只查当前手机画面中的一件物品，无需说话")
-                } else {
-                    Text(model.phone ? "USB 手机" : model.video ? "Mac 摄像头" : "仅语音")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
+                Text(model.phone ? "USB 手机" : model.video ? "Mac 摄像头" : "仅语音")
+                    .font(.callout).foregroundStyle(.secondary)
             }
             CameraImage(preview: model.preview, video: model.video).frame(minHeight: 214)
                 .clipShape(.rect(cornerRadius: 20))
@@ -296,7 +288,7 @@ struct Conversation: View {
                             .glassEffect(.regular.tint(.indigo.opacity(0.12)), in: .circle)
                     }.frame(width: 138, height: 138).padding(.bottom, -17)
                     Text("你好，boss").font(.title.bold())
-                    Text(model.phase == "live" ? "可以开始说话了" : model.cloudVoice || model.ready ? "戴好耳机，点击「启动语音」" : "先启动本地后端，再启动语音")
+                    Text(model.conversationHint)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()

@@ -1,6 +1,7 @@
 """本地免费型号查询的端到端边界。只用内存中的产品卡、模拟搜索列表和虚拟 Gateway。"""
 
 import asyncio
+from unittest.mock import AsyncMock
 from collections import Counter
 import json
 from types import SimpleNamespace
@@ -213,7 +214,6 @@ def test_only_approved_words_go_to_bing_and_only_templates_can_be_spoken(monkeyp
     monkeypatch.setattr(web_search, "PageText", forbidden)
     monkeypatch.setattr(phone_search, "lookup", forbidden)
     monkeypatch.setattr(BailianConfig, "load", forbidden)
-    monkeypatch.setattr(phone_labels, "_synthesize", lambda text: text)
     counts, requests = Counter(), []
     if source == "caption":
         lines, query, expected = ["Logitech"], "罗技轨迹球鼠标", "M575"
@@ -248,7 +248,7 @@ def test_only_approved_words_go_to_bing_and_only_templates_can_be_spoken(monkeyp
                                                    forbidden, reader=lambda _: reading(lines),
                                                    describe=describe, client=client(handle)))
     assert len(requests) == 1 and expected in result.text
-    assert phone_labels.spoken_evidence(result.text)
+    assert phone_labels.valid_evidence(result.text)
     assert "private" not in result.text and "打开" not in result.text and "431" not in result.text
     assert counts["phone_web_queries"] == counts["phone_web_attempts"] == counts["phone_web_" + result.search] == 1
     assert not any(key.startswith("phone_search_") for key in counts)
@@ -349,9 +349,10 @@ def test_stop_before_after_dns_and_between_attempts():
 
 @pytest.mark.parametrize("extra", [[], ["--transcription"], ["--phone-usb"], ["--phone-usb", "--no-transcription"],
                                    ["--gui", "--transcription", "--phone-usb"],
-                                   ["--backend", "bailian", "--phone-usb", "--consent-cloud"],
+                                   ["--backend", "bailian", "--consent-cloud"],
+                                   ["--backend", "bailian", "--phone-usb", "--consent-cloud", "--consent-image-search"],
                                    ["--phone-usb", "--transcription", "--consent-image-search"]])
-def test_cli_web_search_only_for_explicit_local_phone_transcription(monkeypatch, extra):
+def test_cli_web_search_requires_phone_and_correct_transcription(monkeypatch, extra):
     """授权范围不合时在取密钥、建立客户端或访问设备前终止。"""
     monkeypatch.setattr(BailianConfig, "load", forbidden)
     monkeypatch.setattr(gateway_cli, "request_camera_permission", forbidden)
@@ -362,9 +363,11 @@ def test_cli_web_search_only_for_explicit_local_phone_transcription(monkeypatch,
     assert result.value.code == 2
 
 
-@pytest.mark.parametrize("cloud", [True, False])
-def test_cli_search_options_are_disjoint(monkeypatch, cloud, tmp_path, capsys):
+@pytest.mark.parametrize("cloud,mode", [(True, "image"), (True, "web"), (False, "web"),
+                                        (True, "reverse"), (False, "reverse")])
+def test_cli_search_options_are_disjoint(monkeypatch, cloud, mode, tmp_path, capsys):
     """从真实命令行参数到报告，仅当前服务收到对应的检索授权、回执和计费说明。"""
+    paid = mode == "image"
     settings = BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "dummy-offline")
     monkeypatch.setattr(BailianConfig, "load", (lambda: settings) if cloud else forbidden)
     captured = {}
@@ -382,24 +385,31 @@ def test_cli_search_options_are_disjoint(monkeypatch, cloud, tmp_path, capsys):
 
         def stats(self):
             """仅保存数值统计。"""
-            return {"phone_search_requests": 1} if cloud else {"phone_web_queries": 1}
+            return {"phone_search_requests": 1} if paid else {"phone_web_queries": 1}
 
     monkeypatch.setattr(gateway_cli, "GatewayClient", forbidden if cloud else Session)
     monkeypatch.setattr(gateway_cli, "BailianClient", Session if cloud else forbidden)
     args = ["--phone-usb", "--consent-devices", "--sessions", "1", "--report", str(tmp_path / "stats.json")]
-    args.extend(["--backend", "bailian", "--consent-cloud", "--consent-image-search"] if cloud
-                else ["--transcription", "--consent-web-search"])
+    args.extend(["--backend", "bailian", "--consent-cloud"] if cloud else ["--transcription"])
+    args.append(f"--consent-{mode}-search")
     assert gateway_cli.main(args) == 0
     data = (tmp_path / "stats.json").read_text()
     output = capsys.readouterr().out
     assert settings.api_key not in data + output
-    assert captured["consent_image_search" if cloud else "consent_web_search"] is True
-    assert ("consent_web_search" if cloud else "consent_image_search") not in captured
-    assert ("百炼图搜图" in output) == cloud and ("免费网页搜索" in output) != cloud
-    assert ("phone_web_queries" in data) != cloud and ("phone_search_requests" in data) == cloud
+    assert captured.get("consent_image_search", False) is paid
+    assert captured["consent_web_search"] is (mode == "web")
+    assert captured["consent_reverse_search"] is (mode == "reverse")
+    assert ("百炼图搜图" in output) == paid and ("免费网页搜索" in output) != paid
+    assert ("phone_web_queries" in data) != paid and ("phone_search_requests" in data) == paid
 
 
 @pytest.mark.parametrize("options", [
+    dict(phone_usb=False, transcription_enabled=True, consent_reverse_search=True),
+    dict(phone_usb=True, transcription_enabled=False, consent_reverse_search=True),
+    dict(phone_usb=True, transcription_enabled=True, consent_reverse_search=1),
+    dict(phone_usb=True, transcription_enabled=True, consent_reverse_search=None),
+    dict(phone_usb=True, transcription_enabled=True, consent_reverse_search=True, consent_web_search=True),
+    dict(phone_usb=True, transcription_enabled=True, consent_reverse_search=True, consent_image_search=True),
     dict(phone_usb=False, transcription_enabled=True, consent_web_search=True),
     dict(phone_usb=True, transcription_enabled=False, consent_web_search=True),
     dict(phone_usb=True, transcription_enabled=True, consent_web_search=1),
@@ -412,7 +422,16 @@ def test_gateway_rejects_unscoped_authorization(options):
 
 
 @pytest.mark.parametrize("values", [
-    dict(omni_backend="bailian", phone_web_search=True, web_search_consent=True),
+    dict(phone_reverse_search=True, reverse_search_consent=1),
+    dict(phone_reverse_search=1, reverse_search_consent=True),
+    dict(phone_reverse_search=True, web_search_consent=True),
+    dict(phone_reverse_search=True, reverse_search_consent=True, gateway_transcription_enabled=False),
+    dict(phone_reverse_search=True, reverse_search_consent=True, phone_web_search=True, web_search_consent=True),
+    dict(omni_backend="bailian", phone_reverse_search=True, reverse_search_consent=True,
+         phone_image_search=True, image_search_consent=True),
+    dict(omni_backend="unrecognized", phone_web_search=True, web_search_consent=True),
+    dict(omni_backend="bailian", phone_web_search=True, web_search_consent=True,
+         phone_image_search=True, image_search_consent=True),
     dict(omni_backend="gateway", phone_image_search=True, image_search_consent=True),
     dict(phone_web_search=1, web_search_consent=True), dict(phone_web_search=True, web_search_consent=1),
     dict(phone_web_search=True, image_search_consent=True),
@@ -478,7 +497,7 @@ def test_gateway_uses_current_probe_only_and_never_loads_bailian(monkeypatch, st
     gateway = GatewayClient(phone_usb=True, transcription_enabled=True, consent_web_search=True,
                             brain_model="qwen4-max")
     gateway._pipeline = SimpleNamespace(phone_question_enabled=True, stats=lambda: {},
-        finish_label=lambda request, answer: replies.append(answer), take_prepared_reply=lambda: None)
+        finish_label=lambda request, answer: replies.append(answer), take_prepared_reply=lambda owner: None)
     gateway.callbacks.on_text_delta = forbidden
     gateway.callbacks.on_audio_chunk = forbidden
 
@@ -540,7 +559,7 @@ def test_cloud_verification_still_uses_bailian_exclusively(monkeypatch, enabled)
 
     monkeypatch.setattr(bailian_client, "selected_voice", lambda _: "Tina")
     monkeypatch.setattr(phone_cloud, "read_labels", lambda _: reading(["WH-1000XM5"]))
-    monkeypatch.setattr(phone_cloud, "spoken_evidence", lambda _: None)
+    monkeypatch.setattr(cloud, "prompt_audio", AsyncMock(return_value=None))
     monkeypatch.setattr(phone_web, "lookup_product", forbidden)
     monkeypatch.setattr(WebSearchClient, "rss_results", forbidden)
     monkeypatch.setattr(phone_search, "lookup", lookup)
@@ -607,3 +626,58 @@ def test_latin_empty_frame_retry_is_local_product_only(monkeypatch, mode):
         asyncio.run(phone_web.identify_local(fields, jpeg, mode != "offline", Counter().update,
                                               lambda: False, forbidden))
     assert commands == ([["--web-products"]] if mode == "local" else [[]])
+
+
+@pytest.mark.parametrize("extra", [
+    [], ["--phone-usb"], ["--phone-usb", "--no-transcription"],
+    ["--transcription", "--phone-usb", "--consent-web-search"],
+    ["--transcription", "--phone-usb", "--consent-image-search"],
+    ["--backend", "bailian", "--phone-usb", "--consent-cloud", "--consent-web-search"],
+    ["--backend", "bailian", "--phone-usb", "--consent-cloud", "--consent-image-search"],
+])
+def test_reverse_search_cannot_inherit_other_permissions(monkeypatch, extra):
+    """无录音授权范围、转写或互斥选项冲突时在访问密钥和设备前报错。"""
+    monkeypatch.setattr(BailianConfig, "load", forbidden)
+    monkeypatch.setattr(gateway_cli, "request_camera_permission", forbidden)
+    monkeypatch.setattr(gateway_cli, "GatewayClient", forbidden)
+    monkeypatch.setattr(gateway_cli, "BailianClient", forbidden)
+    with pytest.raises(SystemExit) as result:
+        gateway_cli.main(["--consent-devices", "--consent-reverse-search", *extra])
+    assert result.value.code == 2
+
+
+@pytest.mark.parametrize("lines", [
+    ["123 4567 8901"], ["1234-5678-9012-3456"], ["１２３４ ５６７８"], ["1234", "5678"],
+    ["12(34) 56 78"], ["订单", "1234", "5678"], ["SN: 1234"], ["密码 2333"],
+    ["iPhone 18 Pro", "123 4567 8901"], ["Model: A200"],
+])
+def test_reverse_search_suppressed_before_uploader_for_private_or_identified_inputs(monkeypatch, lines):
+    """敏感数字可跨行或用不同分隔符。显式型号已可读时同样无需上传。"""
+    monkeypatch.setattr(phone_web, "lookup_product", forbidden)
+    monkeypatch.setattr(phone_web, "lookup_photo", forbidden)
+    result = asyncio.run(phone_web.identify_local(("model",), frame(), True, Counter().update, lambda: False,
+                                                   forbidden, reader=lambda _: reading(lines), reverse=True))
+    assert not result.search
+    if lines == ["Model: A200"]:
+        assert "A200" in result.text
+
+
+@pytest.mark.parametrize("printed,found,match", [
+    ("iPhone 18 Pro", "iPhone 18 Pro", True), ("iPhone 18 Pro", "iPhone 18 Pro Max", False),
+    ("iPhone 18 Pro", "iPhone 14 Pro", False), ("CR2032", "iPhone 14 Pro", False),
+    ("G502", "iPhone 14 Pro", False),
+])
+def test_explicit_reverse_path_compares_the_photo_and_protects_corroborated_print(monkeypatch, printed, found, match):
+    """可信裸印字可作为否决证据，不能放弃图片改成问模型或单独搜名字。"""
+    lookup = AsyncMock(return_value=(found, "photo"))
+    monkeypatch.setattr(phone_web, "lookup_product", forbidden)
+    monkeypatch.setattr(phone_web, "lookup_photo", lookup)
+    stats = Counter()
+    photo = frame()
+    result = asyncio.run(phone_web.identify_local(("model",), photo, True, stats.update, lambda: False, forbidden,
+                                                   reader=lambda _: reading([printed]), describe=forbidden,
+                                                   reverse=True))
+    assert lookup.await_count == 1 and lookup.await_args.args[0] == photo and lookup.await_args.kwargs["reverse"]
+    assert result.search == ("photo" if match else "conflict")
+    assert stats["phone_web_conflict"] == int(not match)
+    assert (found in result.text) is match

@@ -80,6 +80,9 @@ struct JACApp: App {
             model.receive("delta", "测")
             model.receive("delta", "试")
             precondition(model.brain == 2 && model.entries.count == 1 && model.entries[0].text == "测试")
+            #if NATIVE_PREVIEW
+            NativePreview.verifyVoiceSearch()
+            #endif
             print("JAC SwiftUI Liquid Glass ready")
             return
         }

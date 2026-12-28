@@ -7,7 +7,7 @@ import unicodedata
 def voice_event(state, detail):
     """语音识别、聆听和播报异常独立归类，不据此声称发起了大脑任务。"""
     return state in {"transcription_rejected", "conversation_waiting", "playback_stopped",
-                     "visual_upgrade", "visual_unclear", "reply_audio_failed", "phone_photo"} or detail.get("code") in {
+                     "visual_upgrade", "visual_unclear", "reply_audio_failed"} or detail.get("code") in {
         "playback_overlap", "long_speech", "stale_speech", "response_wait_timeout",
         "response_buffer_full", "whisper_error", "vad_error", "audio_overflow", "utterance_overflow"}
 
@@ -15,8 +15,6 @@ def voice_event(state, detail):
 def voice_notice(state, detail):
     """两个桌面入口使用同一组语音状态，不为尚未生成的回答承诺可读文字。"""
     code = detail.get("code")
-    if state == "phone_photo":
-        return "正在核对这张照片" if code == "accepted" else "当前还在对话，请等这句结束后重新拍照"
     if state == "visual_upgrade":
         if code == "phone_question":
             return "当前后端不支持手机连续追问，请更新并重编译本地后端"
@@ -30,6 +28,8 @@ def voice_notice(state, detail):
             "evidence_voice_missing": "语音合成失败，请查看文字回答",
             "label_check_failed": "未能核对这张照片，请稍后重试",
             "calculation_voice_missing": "算式已核对，语音合成失败，请查看文字回答",
+            "count_review_missing": "数列未播报，手机短句核验模型不可用。请重新安装手机组件，去掉 --skip-phone-models",
+            "count_review_failed": "重试后仍未听全数列，已跳过播报。请重新预制本地原声",
             "resume_voice_missing": "续播提示音不可用，可以直接说继续或不用了",
         }.get(code, "这句回答未能播报")
     return {"playback_stopped": "已停止当前播报", "visual_unclear": "这一帧没有取得清楚的描述",

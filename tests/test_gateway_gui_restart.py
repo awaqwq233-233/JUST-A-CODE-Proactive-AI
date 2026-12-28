@@ -67,6 +67,10 @@ class FakeRuntime:
         """模拟新会话创建并通知 GUI。"""
         self.starts += 1
         self.omni_client = FakeClient(self.starts * 50)
+        if config:
+            self.omni_client.consent_reverse_search = config.reverse_search_consent
+            self.omni_client.consent_web_search = config.web_search_consent
+            self.omni_client.consent_image_search = config.image_search_consent
         self.running = self.omni_mode = True
         self.callback(True)
 
@@ -591,6 +595,7 @@ def test_cloud_notice_follows_input_and_defaults_to_cancel(window, monkeypatch, 
         assert "持续发送" in box.text() and "费用" in box.text()
         assert notice in box.informativeText()
         assert ("本机和百炼" in box.informativeText()) == phone
+        assert ("音色" in box.informativeText() and "计费" in box.informativeText()) == phone
         assert box.defaultButton().text() == "取消"
 
     window.source_combo.setCurrentIndex(window.source_combo.findData(phone))
@@ -630,6 +635,8 @@ def test_bailian_switch_and_consent(window, monkeypatch, tmp_path):
     assert window.backend_btn.isHidden() and not window.bailian_btn.isHidden()
     assert not window.transcription_chk.isEnabled() and not window.url_edit.isEnabled()
     assert "开口帧" in window.privacy_label.text()
+    window.search_combo.setCurrentIndex(window.search_combo.findData("off"))
+    monkeypatch.setattr(gui.QMessageBox, "question", lambda *_: pytest.fail("关闭检索后不应要求授权"))
     window._toggle_run()
     assert not window.runtime.starts and "API Key" in window.console.toPlainText()
     gui.BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "masked").save()
@@ -776,61 +783,97 @@ def test_bailian_voice_dialog_cancel_create_and_switch(window, monkeypatch, tmp_
     assert not window.runtime.starts and not window.config.bailian_consent
 
 
-@pytest.mark.parametrize("cloud", [False, True])
-def test_phone_search_is_a_separate_per_launch_decision(window, monkeypatch, tmp_path, cloud):
-    """手机本地和云端都需要单独授权检索，拒绝和重新启动均不能沿用旧同意。"""
+@pytest.mark.parametrize("cloud,mode", [
+    (False, "reverse"), (False, "web"), (True, "reverse"), (True, "web"), (True, "image"),
+])
+def test_phone_search_is_a_separate_per_launch_decision(window, monkeypatch, tmp_path, cloud, mode):
+    """两路默认选择百度识图并用必应核对，拒绝或重启时均不能沿用旧同意。"""
     from src.omni import bailian_config
     monkeypatch.setattr(bailian_config, "CONFIG_PATH", tmp_path / "bailian.json")
     if cloud:
         gui.BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "masked").save()
     else:
         monkeypatch.setattr(gui.BailianConfig, "load", lambda: pytest.fail("本地网页搜索不能读百炼凭据"))
-    assert window.web_search_chk.isHidden() and not window.web_search_chk.isChecked()
-    assert window.image_search_chk.isHidden() and not window.image_search_chk.isChecked()
+    combo = window.search_combo
+    assert window.search_panel.isHidden() and combo.currentData() == "reverse"
     window.source_combo.setCurrentIndex(window.source_combo.findData(True))
     window.transcription_chk.setChecked(False)
-    assert window.web_search_chk.isHidden() and window.image_search_chk.isHidden()
+    assert window.search_panel.isHidden() and window._search_mode() == "off"
     if cloud:
         window.voice_switch.setValue(1)
     else:
         window.transcription_chk.setChecked(True)
-    active, hidden = (window.image_search_chk, window.web_search_chk) if cloud else (
-        window.web_search_chk, window.image_search_chk)
-    assert not active.isHidden() and hidden.isHidden()
-    active.setChecked(True)
-    hidden.setChecked(True)
+    assert not window.search_panel.isHidden() and (combo.findData("image") >= 0) == cloud
+    assert window._collect_config().phone_reverse_search
+    combo.setCurrentIndex(combo.findData(mode))
     config = window._collect_config()
-    assert config.phone_image_search == cloud and config.phone_web_search != cloud
-    assert not config.web_search_consent and not config.image_search_consent
+    for name in ("reverse", "web", "image"):
+        assert getattr(config, f"phone_{name}_search") is (mode == name)
+        assert getattr(config, f"{name}_search_consent") is False
+    assert ("开口画面" in window.search_hint.text()) == cloud
+    if mode == "web":
+        assert "不向必应传图" in window.search_hint.text()
     choices = iter([gui.QMessageBox.No, gui.QMessageBox.Yes, gui.QMessageBox.No])
     calls = []
 
     def confirm(parent, title, body, buttons, default):
         """检查弹窗只解释当前的传输、费用并默认拒绝。"""
         assert default == gui.QMessageBox.No
-        if cloud:
+        if mode == "image":
             assert "图搜图" in title and "百炼" in body and "计费" in body and "必应" not in body
+        elif mode == "web":
+            assert "免费" in title and "必应" in body and "Mac" in body and "百度" not in body
         else:
-            assert "免费" in title and "必应" in body and "不上传图片" in body and "百炼" not in body
+            assert "百度" in title and "必应" in title
+            assert all(word in body for word in ("百度", "必应", "中央", "元数据", "Mac"))
+        assert "拍照查同款" not in body
         calls.append(title)
         return next(choices)
 
     monkeypatch.setattr(window, "_confirm_cloud", lambda video: True)
     monkeypatch.setattr(gui.QMessageBox, "question", confirm)
     window._toggle_run()
-    assert not window.runtime.starts
+    assert not window.runtime.starts and "已取消启动" in window.notice.text()
     window._toggle_run()
     wait_gui(lambda: window.start_btn.text() == "停止语音")
-    assert window.config.image_search_consent == cloud and window.config.web_search_consent != cloud
-    assert not active.isEnabled()
+    assert window.notice.isHidden()
+    for name in ("reverse", "web", "image"):
+        assert getattr(window.config, f"{name}_search_consent") is (name == mode)
+    assert not combo.isEnabled()
+    window._update_status()
+    assert "这是什么型号" in window.console.hint
+    assert ("百炼" in window.privacy_label.text()) == cloud
+    assert ("必应" in window.privacy_label.text()) == (mode != "image")
+    assert ("百度" in window.privacy_label.text()) == (mode == "reverse")
+    assert ("图搜图" in window.privacy_label.text()) == (mode == "image")
     window._safe_stop_runtime()
     wait_gui(lambda: not window._stopping)
-    assert not window._collect_config().image_search_consent and not window._collect_config().web_search_consent
+    config = window._collect_config()
+    assert not config.image_search_consent and not config.web_search_consent and not config.reverse_search_consent
     window._toggle_run()
     assert len(calls) == 3 and window.runtime.starts == 1
     window.source_combo.setCurrentIndex(window.source_combo.findData(False))
-    assert window.image_search_chk.isHidden() and not window._collect_config().phone_image_search
-    assert window.web_search_chk.isHidden() and not window._collect_config().phone_web_search
+    config = window._collect_config()
+    assert window.search_panel.isHidden()
+    assert not config.phone_image_search and not config.phone_web_search and not config.phone_reverse_search
+
+
+def test_phone_search_off_survives_source_changes(window):
+    """显式关闭后切换来源不会重新打开，也不会在本地启用隐藏的付费选项。"""
+    window.source_combo.setCurrentIndex(window.source_combo.findData(True))
+    window.voice_switch.setValue(1)
+    combo = window.search_combo
+    combo.setCurrentIndex(combo.findData("image"))
+    window.voice_switch.setValue(0)
+    assert combo.findData("image") == -1 and combo.currentData() == "web"
+    assert window._collect_config().phone_web_search and not window._collect_config().phone_reverse_search
+    combo.setCurrentIndex(combo.findData("off"))
+    for phone, cloud in [(False, True), (True, True), (True, False)]:
+        window.source_combo.setCurrentIndex(window.source_combo.findData(phone))
+        window.voice_switch.setValue(int(cloud))
+        assert combo.currentData() == "off"
+        config = window._collect_config()
+        assert not config.phone_web_search and not config.phone_image_search and not config.phone_reverse_search
 
 
 @pytest.mark.parametrize("state,code,phrase", [
@@ -839,8 +882,6 @@ def test_phone_search_is_a_separate_per_launch_decision(window, monkeypatch, tmp
     ("reply_audio_failed", "followup_expired", "等待过久"),
     ("reply_audio_failed", "evidence_voice_missing", "文字回答"),
     ("reply_audio_failed", "label_check_failed", "核对这张照片"),
-    ("phone_photo", "accepted", "正在核对"),
-    ("phone_photo", "busy", "重新拍照"),
 ])
 def test_phone_voice_notices_describe_the_actual_condition(window, state, code, phrase):
     """队列和标签异常给出准确的恢复步骤，且不篡改聊天文字。"""
@@ -848,22 +889,17 @@ def test_phone_voice_notices_describe_the_actual_condition(window, state, code, 
     assert phrase in window.notice.text() and "连接状态" not in window.notice.text()
 
 
-def test_photo_click_only_during_live_authorized_preview(window, monkeypatch):
-    """Qt 预览中的按钮只在已授权的当前连接出现，点按立即锁定，断线立即隐藏。"""
-    runtime, clicks = window.runtime, []
-    assert window.photo_btn.isHidden()
+def test_phone_preview_has_no_capture_control(window):
+    """即使接入兼容旧协议的客户端，预览只显示画面，查型号必须通过提问触发。"""
+    runtime = window.runtime
+    window.source_combo.setCurrentIndex(window.source_combo.findData(True))
     runtime.start()
     client = runtime.omni_client
-    client.photo_enabled, client.photo_available = True, False
-    monkeypatch.setattr(runtime, "capture_product", lambda: clicks.append(1) or True, raising=False)
-    window._update_status()
-    assert not window.photo_btn.isHidden() and not window.photo_btn.isEnabled()
-    client.photo_available = True
-    window._update_status()
-    window.photo_btn.click()
-    window.photo_btn.click()
-    assert clicks == [1] and not window.photo_btn.isEnabled()
-    runtime.state = "reconnecting"
-    window._update_status()
-    assert window.photo_btn.isHidden()
+    client.photo_enabled = client.photo_available = client.consent_web_search = True
+    for state in ("ready", "reconnecting", "ready"):
+        runtime.state = state
+        window._update_status()
+        assert not window.camera_hint.isHidden()
+        assert ("这是什么型号" in window.console.hint) == (state == "ready")
+        assert all("拍照" not in button.text() for button in window.findChildren(QtWidgets.QAbstractButton))
     runtime.stop()

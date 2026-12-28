@@ -16,7 +16,7 @@ from src.utils.config import Config
 
 def build_preview(directory):
     """每次由当前工作台源码构建测试目标，避免复用过期或其他版本的可执行文件。"""
-    executable = directory / 'JACPreview'
+    executable = directory.resolve() / 'JACPreview'
     cache = ROOT / '.cache/gui/macos/modules'
     cache.mkdir(parents=True, exist_ok=True)
     subprocess.run(['xcrun', '--sdk', 'macosx', 'swiftc', '-parse-as-library', '-swift-version', '5',
@@ -24,6 +24,7 @@ def build_preview(directory):
                     '-module-cache-path', str(cache), *map(str, sorted((ROOT / 'src/macos').glob('*.swift'))),
                     str(ROOT / 'tests/NativePreview.swift'), '-o', str(executable)],
                    check=True, cwd=ROOT, timeout=240)
+    subprocess.run([str(executable), '--check'], check=True, cwd=directory, timeout=15)
     return executable
 
 
@@ -47,6 +48,8 @@ class SmokeHost(mac_host.MacHost):
 
 def main():
     """在临时配置中运行真实 SwiftUI 进程并检查完整退出确认。"""
+    import cv2
+
     app = QCoreApplication([])
     directory = ROOT / 'output/m1/brain-preview'
     directory.mkdir(exist_ok=True, parents=True)
@@ -63,16 +66,25 @@ def main():
         QTimer.singleShot(28000, host.process.terminate)
         with patch.object(bailian_voice, "_post", side_effect=AssertionError("预览不允许联网")):
             status = host.run(executable)
+        diagnostic = Path(tmp) / "capture-error.txt"
         assert not status and host.closed and host.requested_quit and host.process.exitCode() == 0, (
-            status, host.closed, host.requested_quit, host.process.exitCode(), host.phase)
+            status, host.closed, host.requested_quit, host.process.exitCode(), host.phase,
+            diagnostic.read_text(encoding="utf-8") if diagnostic.is_file() else "")
         assert bailian_voice.selected_voice(settings) == identifier
         assert host.runtime.brain_model == 'qwen/qwen4-35b-a3b' and host.runtime.omni_client is None
         assert host.runtime.tasks is None and host.runtime.memory is None
         captures = [Path(tmp) / f'mac-{i}.png' for i in range(10)]
-        assert all(image.is_file() and image.stat().st_size > 0 for image in captures)
+        appkit = len(list(Path(tmp).glob("view-*.txt")))
+        print(f"仅验证本测试程序，系统合成窗口 {len(captures) - appkit} 张，AppKit 内容视图 {appkit} 张")
         for image in captures:
-            image.replace(directory / image.name)
-        print("原生界面、本机双向管道、两路手机检索、模型和音色切换、10 个视图和异步退出通过")
+            pixels = cv2.imread(str(image), cv2.IMREAD_GRAYSCALE)
+            assert pixels is not None and min(pixels.shape) >= 600 and pixels.std() > 4, image.name
+        # 内容视图不包括系统合成的窗口材质，单独留存，不能覆盖完整窗口的验收图。
+        destination = directory / "content-views" if appkit else directory
+        destination.mkdir(exist_ok=True)
+        for image in captures:
+            image.replace(destination / image.name)
+        print("原生界面、本机双向管道、两路语音与三种型号检索设置、模型和音色切换、10 个视图和异步退出通过")
     return 0
 
 

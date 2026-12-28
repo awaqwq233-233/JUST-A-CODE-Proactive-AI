@@ -13,9 +13,10 @@ import numpy as np
 
 from .dialogue import (focused_question, greeting_answer, noise_transcript,
                        normalize_transcript, playback_stop, visual_key, visual_question_key)
-from .phone_dialogue import (PhoneGuard, directed_turn, followup_text, label_fields, number_answer, number_key,
+from .phone_dialogue import (PhoneGuard, corroborated_count, count_review_key, directed_turn, followup_text,
+                             label_fields, number_answer, number_key,
                              scene_question, spoken_question, visual_turn)
-from .phone_interrupt import PhoneInterruption
+from .phone_interrupt import PhoneInterruption, control_hint
 from .voice_activity import VadSegmenter
 from .transcription_worker import WhisperProcess, DEFAULT_MODEL_DIR
 from src.tools.search_query import web_instruction
@@ -408,17 +409,24 @@ class TaskPipeline:
         self.counters["phone_interrupt_ignored"] += 1
         return None
 
-    def _response_started(self, *, candidate_frame=..., photo_guard=None):
+    def _response_started(self, *, candidate_frame=...):
         """手机保留先前交付的原声，桌面沿用按代次撤销的任务策略。"""
         with self.lock:
             self._finish_phone_visual("superseded")
+            # 检索已完成但接收线程还没取走结论时，转移这一个待播结果，不重新查图。
+            if (self._prepared_reply and self._prepared_reply[2] is self.response_guard
+                    and isinstance(self.response_guard, PhoneGuard) and self.response_guard.suspended
+                    and self.response_guard.topic == "search" and not self.response_guard.is_set()):
+                self._shelved_label = self._prepared_reply
+                self.response_guard.protect(seconds=90)
+                self.counters["phone_label_deferred"] += 1
             self._label_request = self._prepared_reply = None
             self.response_sequence += 1
             if self.perception_only and isinstance(self.response_guard, PhoneGuard) and self.response_guard.recoverable():
                 self._phone_playing.append(self.response_guard)
             else:
                 self.response_guard.set()
-            self.response_guard = (photo_guard or PhoneGuard()) if self.perception_only else threading.Event()
+            self.response_guard = PhoneGuard() if self.perception_only else threading.Event()
             self.response_policy = "pending"
             self.greeting = None
             if candidate_frame is not ...:
@@ -429,18 +437,6 @@ class TaskPipeline:
                 if self.frame_at is not None:
                     self.turn_jpeg = self.frame_at(self.segmenter.speech_started_at)
             return self.response_sequence
-
-    def accept_photo(self, jpeg, guard):
-        """将一次点击交给同一型号核对入口。正在接收语音时优先保留用户正在说的问题。"""
-        with self.lock:
-            if (not self.perception_only or not self.current(self.generation) or not jpeg or guard.is_set()
-                    or self.response_policy == "pending" or self._phone_candidates or self._phone_questions
-                    or self.interruption.saved or self._label_request or self._prepared_reply
-                    or (isinstance(self.response_guard, PhoneGuard) and self.response_guard.preparing())):
-                return False
-            self._response_started(candidate_frame=jpeg, photo_guard=guard)
-            self._activate_phone("查同款")
-            return True
 
     def _activate_phone(self, text):
         """持锁分派已确认的手机问题，不向工具、任务或记忆提交任何话语。"""
@@ -459,6 +455,8 @@ class TaskPipeline:
         if answer := number_answer(text):
             guard.protect()
             guard.mark_number(answer)
+            # 转写线程和 Gateway 收包线程独立。下一次开口可能先于首次领取数列。
+            guard.interruptible = guard.topic == "count"
             self._prepared_reply = (sequence, answer, guard)
             self.counters["phone_number_answers"] += 1
             return
@@ -466,6 +464,7 @@ class TaskPipeline:
             from .phone_products import product_kind
             guard.protect(seconds=50)
             guard.topic = "search"
+            guard.interruptible = True
             guard.product_kind = product_kind(text)
             self.counters["phone_visual_questions"] += 1
             self._phone_visual_stage = "label"
@@ -601,9 +600,13 @@ class TaskPipeline:
         self._last_recognition_notice = float("-inf")
         question = changed or text
         guard = self.response_guard
-        if candidate and guard.suspended and guard.interruptible and guard.topic == "reply" and not guard.submitted:
-            self._shelved_question = (guard, self._phone_text, self.turn_jpeg)
-            guard.protect(seconds=90)
+        if candidate and guard.suspended and guard.interruptible and not guard.submitted:
+            # 仅对尚未领取的计数和查询重排原请求，已领取的工作由原协程或语音队列接回。
+            waiting_count = guard.topic == "count" and self._prepared_reply and self._prepared_reply[2] is guard
+            waiting_search = guard.topic == "search" and self._label_request and self._label_request[1] is guard
+            if guard.topic == "reply" or waiting_count or waiting_search:
+                self._shelved_question = (guard, self._phone_text, self.turn_jpeg)
+                guard.protect(seconds=90)
         if candidate and (self._phone_questions or (guard.preparing() and not guard.suspended)):
             if len(self._phone_questions) >= 6:
                 self.counters["phone_followups_full"] += 1
@@ -620,8 +623,8 @@ class TaskPipeline:
     def _response_discarded(self, sequence, code):
         """短候选只统计；长句保持禁猜并明确拒绝，不取消已有大脑任务。"""
         with self.lock:
-            if code == "short_noise":
-                self.counters["short_noise_ignored"] += 1
+            if code in ("short_noise", "playback_noise"):
+                self.counters[code + "_ignored"] += 1
                 return
             if sequence in self._phone_candidates:
                 self._resolve_candidate(sequence, False)
@@ -737,9 +740,11 @@ class TaskPipeline:
                 return result
             return None
 
-    def take_prepared_reply(self):
-        """向唯一的 Gateway 接收线程交付本机已核对的标识或数字短答。"""
+    def take_prepared_reply(self, expected_guard=None):
+        """只领取指定话轮的结论，迟到的查图协程不能取走刚入队的插话答案。"""
         with self.lock:
+            if expected_guard is not None and self.response_guard is not expected_guard:
+                return None
             result, self._prepared_reply = self._prepared_reply, None
             if result and self.current(self.generation) and result[2] is self.response_guard and not result[2].is_set():
                 return result
@@ -760,7 +765,8 @@ class TaskPipeline:
         with self.lock:
             if not self.current(self.generation) or guard.is_set():
                 return False
-            guard.interruptible = False
+            # 文字已核对，音频可能还需数秒才会入队。保留可打断状态到播放完成。
+            guard.interruptible = True
             if self.response_guard is not guard:
                 if guard in self._phone_playing:
                     self._shelved_label = (sequence, evidence.text, guard)
@@ -855,6 +861,16 @@ class TaskPipeline:
 
     def _vad_loop(self):
         """独立切句，仅完整句进入转写队列，代次切换时重置切句状态。"""
+        gate = None
+        if self.perception_only and isinstance(self.decoder, WhisperProcess):
+            from .phone_voice_gate import PlaybackSpeech
+            try:
+                gate = PlaybackSpeech()
+                self.segmenter.playback_confirm = gate.confirms
+                self.counters["phone_playback_vad_ready"] += 1
+            except Exception:
+                # 旧安装或校验失败时仍保留 WebRTC 开口与整句转写，不能让升级锁死语音。
+                self.counters["phone_playback_vad_unavailable"] += 1
         previous = -1
         while not self.stopped.is_set():
             try:
@@ -863,6 +879,15 @@ class TaskPipeline:
                 continue
             if not self.current(generation):
                 continue
+            # 采集回调共享下方的锁，模型推理只能在持锁前完成。
+            if gate is not None:
+                try:
+                    if generation != previous:
+                        gate.reset()
+                    gate.feed(samples, ended_at)
+                except Exception:
+                    gate = self.segmenter.playback_confirm = None
+                    self.counters["phone_playback_vad_failed"] += 1
             try:
                 with self.lock:
                     if not self.current(generation):
@@ -896,34 +921,129 @@ class TaskPipeline:
         else:
             segments = self.decoder.transcribe(utterance.samples)
         text, reason = transcription_quality(segments)
-        if mobile and text and len(segments) == 1 and len(utterance.samples) <= 64000:
-            text = self._review_count(utterance, text, segments[0])
+        if (mobile and reason in (None, "low_confidence") and len(segments) == 1
+                and len(utterance.samples) <= 64000):
+            first = segments[0]
+            hint = first.get("phone_hint")
+            if isinstance(hint, str) and hint.startswith("control:"):
+                corrected = self._review_control(utterance, text, reason, first)
+                return (corrected, None, segments) if corrected else (text, reason, segments)
+            if text:
+                if hint in ("model", "pad", "phone"):
+                    text = self._review_product(utterance, text, first)
+                else:
+                    text = self._review_count(utterance, text, first)
+            elif (reason == "low_confidence" and -.98 <= first["avg_logprob"]
+                  and first["no_speech_prob"] <= .12 and first["compression_ratio"] <= MAX_COMPRESSION_RATIO
+                  and len(first["text"]) <= 24):
+                # 首遍未过质量门槛时，只可能恢复完整的本地数列，禁止恢复控制、联网或其他请求。
+                text = self._review_count(utterance, first["text"], first, weak=True)
+                if text:
+                    reason = None
         return text, reason, segments
 
-    def _review_count(self, utterance, text, original):
-        """数列被听成树或术时只触发原音重听。须两端数字一致、整句明确且分数改善才改判。"""
+    def _review_control(self, utterance, text, reason, first):
+        """仅在已有可恢复断点且用户已听到续问时复听。三次听辨须同意方向和显式终点。"""
+        if (reason not in (None, "low_confidence") or first["no_speech_prob"] > .15
+                or first["compression_ratio"] > MAX_COMPRESSION_RATIO or first["avg_logprob"] < -1.1):
+            return None
+        hint = first["phone_hint"]
+        if control_hint(first["text"]) != hint:
+            return None
+        with self.lock:
+            flow = self.interruption
+            prompt = flow.prompt
+            if (utterance.response_sequence not in self._phone_candidates or not prompt or not prompt.consumed
+                    or prompt.is_set() or not self._current_utterance(utterance, count=False)
+                    or flow.control(text) or not flow.saved):
+                return None
+            saved = flow.saved[0]
+            if not saved.suspended or not saved.recoverable() or saved.topic != "count":
+                return None
+            if (hint.startswith("control:end:")
+                    and saved.count_sequence.split("、")[-1] != hint.removeprefix("control:end:") + "。"):
+                return None
+            self.counters["phone_control_reviews"] += 1
+        second = self.decoder.transcribe(utterance.samples, control_review=True)
+        result = confirmed_text(second)
+        threshold = -.65 if hint.startswith("control:end:") else -.60
+        if (not result or len(second) != 1 or second[0]["avg_logprob"] < threshold
+                or control_hint(result) != hint):
+            return None
+        with self.lock:
+            decision = "decline" if hint == "control:decline" else "resume"
+            if (flow is self.interruption and flow.prompt is prompt and not prompt.is_set()
+                    and self._current_utterance(utterance, count=False)
+                    and flow.control(result) == decision and flow.saved and flow.saved[0] is saved
+                    and saved.suspended and saved.recoverable()):
+                self.counters["phone_control_review_confirmed"] += 1
+                return result
+        return None
+
+    def _review_product(self, utterance, text, original):
+        """两套识别都保留指代和产品线索才允许复听。只有再次听清独立问句才走常规授权。"""
+        key = visual_key(text).translate(str.maketrans("這個號", "这个号"))
+        hint = original.get("phone_hint")
+        if hint == "model" and re.fullmatch(r"(?:这[这个]?|[就究]的)是(?:准备|[审神水什][美么尾])型号[呢啊呀]?", key):
+            target = r"这个?是什么型号"
+        elif hint == "pad" and re.fullmatch(r"这(?:个)?是(?:什么|神的)手[钉丁顶订冰兵饼丙柄机][呢啊呀]?", key):
+            target = r"这个?是什么手柄"
+        elif hint == "phone" and re.fullmatch(r"(?:这[台部个]|[角叫]度)手机是[哪那](?:一款|个型号)[呢啊呀]?", key):
+            target = r"这[台部个]手机是哪(?:一款|个型号)"
+        else:
+            return text
+        if (label_fields(text) and not (hint == "pad" and "手机" in key)) or not self._current_utterance(
+                utterance, count=False):
+            return text
+        self.counters["phone_product_reviews"] += 1
+        segments = self.decoder.transcribe(utterance.samples, product_review=True)
+        second = confirmed_text(segments)
+        if not second or len(segments) != 1 or segments[0]["avg_logprob"] < -.62:
+            return text
+        heard = visual_key(second).translate(str.maketrans("這個號", "这个号"))
+        if re.fullmatch(rf"{target}[呢啊呀]?", heard) and label_fields(second) == ("model",):
+            self.counters["phone_product_review_confirmed"] += 1
+            return second
+        return text
+
+    def _review_count(self, utterance, text, original, *, weak=False):
+        """数列的近音只触发原音重听。整句明确、端点和方向一致且分数改善才改判。"""
+        fallback = None if weak else text
         key = number_key(text)
-        number = r"[零〇一二三四五六七八九十0-9]{1,3}"
         with self.lock:
             saved = self.interruption.saved
             counting = (saved and getattr(saved[0], "topic", "") == "count"
                         and utterance.response_sequence in self._phone_candidates)
-        if counting and key in {"继续输", "继续书", "接着输", "接着书"}:
+        assisted = False
+        if not weak and counting and key in {"继续输", "继续书", "接着输", "接着书"}:
             expected = key[:-1] + "数"
-        elif not number_answer(text) and re.fullmatch(rf"从{number}[数树术速]到{number}树?", key):
-            expected = re.sub(r"[树术速]到", "数到", key).removesuffix("树") + ("十" if key.endswith("树") else "")
+        elif weak or not number_answer(text):
+            # 沿用短数列唯一的完整语法，允许礼貌前缀和速度词。这里的替换只决定要不要重听。
+            normalized = count_review_key(text)
+            expected = number_answer(normalized) if "数到" in normalized else ""
+            if not expected and original.get("phone_hint"):
+                expected = corroborated_count(text, original["phone_hint"])
+                assisted = True
         else:
-            return text
-        if not self._current_utterance(utterance, count=False):
-            return text
+            return fallback
+        if not expected or not self._current_utterance(utterance, count=False):
+            return fallback
         self.counters["phone_count_reviews"] += 1
         second = self.decoder.transcribe(utterance.samples, number_review=True)
         result = confirmed_text(second)
-        if (result and len(second) == 1 and second[0]["avg_logprob"] > original["avg_logprob"]
-                and number_key(result) == expected and (expected.endswith("数") or number_answer(result))):
+        if (not result or len(second) != 1 or second[0]["avg_logprob"] <= original["avg_logprob"]
+                or (assisted and second[0]["avg_logprob"] < -.60)
+                or (weak and second[0]["avg_logprob"] < -.70)):
+            return fallback
+        heard = number_key(result)
+        if expected.endswith("数"):
+            confirmed = heard == expected
+        else:
+            confirmed = "数到" in heard and number_answer(heard) == expected
+        if confirmed:
             self.counters["phone_count_review_confirmed"] += 1
             return result
-        return text
+        return fallback
 
     def _decode_loop(self):
         """一次转写一句；过期/重连结果丢弃，播放重叠不作为用户任务。"""

@@ -17,6 +17,7 @@ class VadSegmenter:
         self.detector, self.mobile = detector, mobile
         self.on_start, self.on_discard = on_start, on_discard
         self.on_brief = on_brief if mobile else None
+        self.playback_confirm = None
         self.reset()
 
     def reset(self):
@@ -89,25 +90,29 @@ class VadSegmenter:
             self.overlap |= frame_overlap and speech
             self.voiced += bool(speech)
             if self.voiced >= 10 and not self.response_started:
-                self.response_sequence = self.on_start() if self.on_start else 0
-                self.response_started = True
+                # 播放重叠时只读 VAD 线程已算好的分数。若开头是碰撞声，后半句仍可随时确认。
+                now = ended_at - len(self.pending) / 16000
+                if (not self.mobile or not self.overlap or self.playback_confirm is None
+                        or self.playback_confirm(self.speech_started_at, now)):
+                    self.response_sequence = self.on_start() if self.on_start else 0
+                    self.response_started = True
             self.quiet = 0 if speech else self.quiet + 1
             if len(self.frames) >= 400:
                 self.frames = []
                 self.pre.clear()
                 self.discarding, self.quiet = True, 0
                 if self.on_discard:
-                    self.on_discard(self.response_sequence, "long_speech")
+                    self.on_discard(self.response_sequence, "long_speech" if self.response_started else "playback_noise")
                 continue
             if self.quiet >= 20:
                 # 仅已出声的续播询问允许短应答。普通语音、取图和云端开口仍需 300 ms。
                 brief = self.on_brief() if self.on_brief and 5 <= self.voiced < 10 else None
-                if self.voiced >= 10 or brief is not None:
+                if self.response_started or brief is not None:
                     results.append((np.concatenate(self.frames), self.overlap,
                                     ended_at - len(self.pending) / 16000))
                     self.completed_sequences.append(self.response_sequence if brief is None else brief)
                 elif self.on_discard:
-                    self.on_discard(self.response_sequence, "short_noise")
+                    self.on_discard(self.response_sequence, "short_noise" if self.voiced < 10 else "playback_noise")
                 self.frames, self.voiced, self.quiet, self.overlap = [], 0, 0, False
         self.pending_overlap = blocked if len(self.pending) else False
         return results

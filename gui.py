@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout,
 
 from src.utils.config import Config
 from src.brain.model_config import MODEL as LOCAL_BRAIN, BRAIN_LABELS, CLOUD_MODELS
-from src.omni.desktop_runtime import DesktopRuntime
+from src.omni.desktop_runtime import DesktopRuntime, phone_notices
 from src.omni.backend_control import BackendController, load_profile, save_profile
 from src.omni.bailian_config import BailianConfig, MODEL
 from src.omni import bailian_voice
@@ -510,11 +510,6 @@ class MainWindow(QMainWindow):
         layout = self._panel_layout(preview, 17)
         layout.setSpacing(11)
         header = self._panel_header(layout, "实时画面", "camera")
-        self.photo_btn = QPushButton("拍照查同款")
-        self.photo_btn.setToolTip("点一下只查当前手机画面中央的物品，无需说话")
-        self.photo_btn.clicked.connect(self._capture_product)
-        self.photo_btn.hide()
-        header.addWidget(self.photo_btn)
         self.camera_hint = self._label("640 × 480", "hint")
         header.addWidget(self.camera_hint)
         header.addWidget(self._icon_button("settings", "设备设置", self._show_devices))
@@ -566,13 +561,6 @@ class MainWindow(QMainWindow):
                 row.addWidget(self.refresh_devices_btn)
             layout.addLayout(row)
         return preview
-
-    def _capture_product(self):
-        """只提交一个固定的手机画面，识别和联网均在语音会话后台处理。"""
-        if self.runtime.capture_product():
-            self.photo_btn.setEnabled(False)
-        else:
-            QMessageBox.information(self, "拍照查同款", "请等当前检索结束并确认手机画面已更新。")
 
     def _show_devices(self):
         """直接定位到设备页，保留正在运行的会话锁定状态。"""
@@ -690,6 +678,17 @@ class MainWindow(QMainWindow):
         self.mic_gain_spin.setValue(self.config.omni_mic_gain)
         self.mic_gain_spin.setSuffix(" ×")
         self._field(device, "麦克风增益", self.mic_gain_spin, "声音太小时逐步提高，过高会失真。")
+        self.search_notices = phone_notices()
+        self.search_panel = QWidget()
+        search = QVBoxLayout(self.search_panel)
+        search.setContentsMargins(0, 0, 0, 0)
+        self.search_combo = self._field(search, "问型号时", QComboBox())
+        for name in ("reverse", "web", "off"):
+            self.search_combo.addItem(self.search_notices[name]["label"], name)
+        self.search_hint = self._label("", "hint", True)
+        search.addWidget(self.search_hint)
+        self.search_combo.currentIndexChanged.connect(self._update_search_hint)
+        voice_page.addWidget(self.search_panel)
         self.cloud_voice_note = self._label(
             f"百炼实时语音\n{MODEL}\n\n云端负责转写、视觉问答和语音回复。"
             "不会自动上传本地参考音，不使用长期记忆或电脑任务。\n\n停止语音后可在「百炼配置」管理音色。", "hint", True)
@@ -701,14 +700,7 @@ class MainWindow(QMainWindow):
         voice_page.addWidget(self.local_voice_panel)
         self.transcription_chk = QCheckBox("本地转写与电脑任务")
         self.transcription_chk.setChecked(self.config.gateway_transcription_enabled)
-        self.web_search_chk = QCheckBox("用免费网页搜索查同款")
-        self.web_search_chk.setToolTip("本次启动单独授权。问型号或点拍照时用产品词向必应取图，在 Mac 比对，不上传照片和语音。")
-        self.image_search_chk = QCheckBox("用百炼图搜图查同款")
-        self.image_search_chk.setToolTip("本次启动单独授权。问型号或点拍照时额外上传单张照片中央区域，可能计费。")
         self.transcription_chk.toggled.connect(self._sync_source_controls)
-        self._controls.extend((self.web_search_chk, self.image_search_chk))
-        voice_page.insertWidget(0, self.web_search_chk)
-        voice_page.insertWidget(0, self.image_search_chk)
         self._controls.append(self.transcription_chk)
         speech.addWidget(self.transcription_chk)
         speech.addWidget(self._label("开启转写后，问候和物品问题使用单句回答。", "hint", True))
@@ -736,6 +728,23 @@ class MainWindow(QMainWindow):
         self.option_hint = self._label("设置在下次启动语音时生效", "hint", True)
         layout.addWidget(self.option_hint)
 
+    def _search_mode(self):
+        """仅 USB 手机的语音提问可查型号，本地还必须启用转写。"""
+        if not self.source_combo.currentData():
+            return "off"
+        mode = self.search_combo.currentData() or "off"
+        if self.voice_switch.currentData() == "gateway" and (not self.transcription_chk.isChecked() or mode == "image"):
+            return "off"
+        return mode
+
+    def _update_search_hint(self):
+        """区分搜索引擎收到的内容和实时语音本身的音画传输。"""
+        mode = self._search_mode()
+        detail = self.search_notices[mode]["hint"]
+        if self.voice_switch.currentData() == "bailian":
+            detail += "百炼实时语音仍会接收声音和开口画面。"
+        self.search_hint.setText(detail)
+
     def _sync_source_controls(self):
         """切换服务时保留另一条路径的设置，不允许会话中途切换设备或模型。"""
         cloud = self.voice_switch.currentData() == "bailian"
@@ -757,8 +766,15 @@ class MainWindow(QMainWindow):
         for widget in (self.input_device_combo, self.camera_spin, self.video_enabled_chk):
             widget.setEnabled(self.source_combo.isEnabled() and not phone)
         self.video_enabled_chk.setVisible(not phone)
-        self.web_search_chk.setVisible(bool(phone and not cloud and self.transcription_chk.isChecked()))
-        self.image_search_chk.setVisible(bool(phone and cloud))
+        self.search_panel.setVisible(bool(phone and (cloud or self.transcription_chk.isChecked())))
+        paid = self.search_combo.findData("image")
+        if cloud and paid < 0:
+            self.search_combo.insertItem(2, self.search_notices["image"]["label"], "image")
+        elif not cloud and paid >= 0:
+            if self.search_combo.currentData() == "image":
+                self.search_combo.setCurrentIndex(self.search_combo.findData("web"))
+            self.search_combo.removeItem(paid)
+        self._update_search_hint()
         self.transcription_chk.setText("本地转写与视觉问答" if phone else "本地转写与电脑任务")
         self.transcription_chk.setToolTip("按开口时的手机画面回答视觉问题" if phone else "开启本地转写及受限电脑任务")
         if hasattr(self, "backend"):
@@ -858,9 +874,10 @@ class MainWindow(QMainWindow):
         box.setText("将麦克风音频持续发送到百炼，可能产生费用。")
         picture = "检测到说话时还会尝试发送一张开口画面。" if video else "摄像头已关闭，只发送声音。"
         if self.source_combo.currentData():
-            picture = "手机画面仅在本机和百炼都检测到这次开口时尝试发送一张。旁人讲话也可能触发。"
+            picture = self.search_notices["cloud"]
         box.setInformativeText(picture + "请戴好耳机。停止语音后结束传输。")
-        start = box.addButton("同意并启动", QMessageBox.AcceptRole)
+        search = self._search_mode() != "off"
+        start = box.addButton("同意并继续" if search else "同意并启动", QMessageBox.AcceptRole)
         cancel = box.addButton("取消", QMessageBox.RejectRole)
         box.setDefaultButton(cancel)
         box.exec()
@@ -1311,17 +1328,22 @@ class MainWindow(QMainWindow):
 
         self.state_pill.setText("● " + text)
         active = self.runtime.running and state == "ready" and not self._stopping
-        photo = bool(active and getattr(client, "photo_enabled", False))
-        self.photo_btn.setVisible(photo)
-        self.photo_btn.setEnabled(bool(photo and client.photo_available))
-        self.camera_hint.setVisible(not photo)
+        reverse = self.runtime.running and getattr(client, "consent_reverse_search", False) is True
+        web_search = self.runtime.running and getattr(client, "consent_web_search", False) is True
+        image_search = self.runtime.running and getattr(client, "consent_image_search", False) is True
         if self.state_pill.property("active") != active:
             self.state_pill.setProperty("active", active)
             self.state_pill.style().unpolish(self.state_pill)
             self.state_pill.style().polish(self.state_pill)
         self.activity_label.setText("手机输入" if self.source_combo.currentData() else "Mac 输入")
-        hint = ("可以开始说话了" if active else "配置百炼后点击「启动语音」" if cloud else "戴好耳机，点击「启动语音」"
-                if self.backend.state in {"ready", "external"} else "先启动后端，再启动语音")
+        if active:
+            hint = "对准物品问「这是什么型号？」" if reverse or web_search or image_search else "可以开始说话了"
+        elif self.runtime.running or self._stopping:
+            hint = text
+        elif cloud:
+            hint = "配置百炼后点击「启动语音」"
+        else:
+            hint = "戴好耳机，点击「启动语音」" if self.backend.state in {"ready", "external"} else "先启动后端，再启动语音"
         if hint != self.console.hint:
             self.console.hint = hint
             self.console.viewport().update()
@@ -1344,9 +1366,11 @@ class MainWindow(QMainWindow):
         video = self.source_combo.currentData() or self.video_enabled_chk.isChecked()
         cloud_label = "百炼 · 语音和开口帧" if video else "百炼 · 仅发送语音"
         private = cloud_label if cloud else "原始音视频不保存"
-        if self.runtime.running and getattr(client, "consent_web_search", False) is True:
-            private = "本地语音 · 必应仅收产品关键词"
-        elif self.runtime.running and getattr(client, "consent_image_search", False) is True:
+        if reverse:
+            private = "百炼音画 · 百度识图＋必应" if cloud else "本地语音 · 百度识图＋必应"
+        elif web_search:
+            private = "百炼音画 · 必应仅收产品词" if cloud else "本地语音 · 必应仅收产品词"
+        elif image_search:
             private = "百炼 · 语音、开口帧和图搜图"
         self.privacy_label.setText(private)
         self.camera_hint.setText("640 × 480" if video else "仅语音")
@@ -1365,6 +1389,7 @@ class MainWindow(QMainWindow):
         if self.runtime.running:
             self._safe_stop_runtime()
             return
+        mode = self._search_mode()
         config = self._collect_config()
         cloud = config.omni_backend == "bailian"
         if not cloud and self.backend.state not in {'ready', 'external'}:
@@ -1384,24 +1409,25 @@ class MainWindow(QMainWindow):
                 voice = Path(config.omni_ref_audio)
                 if not (voice if voice.is_absolute() else ROOT/voice).is_file():
                     raise ValueError("参考音频文件不存在")
-            if config.phone_web_search:
-                from src.omni.phone_web import WEB_CONSENT
-                if QMessageBox.question(self, "本次允许免费网页搜索？", WEB_CONSENT,
+            if mode != "off":
+                info = self.search_notices[mode]
+                if QMessageBox.question(self, info["title"], info["body"],
                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    self.notice.setText("已取消启动。可在「设置 → 语音 → 问型号时」改选搜索方式。")
+                    self.notice.show()
+                    self.notice_timer.start(5500)
                     return
-                config.web_search_consent = True
-            elif config.phone_image_search:
-                from src.omni.phone_search import CONSENT
-                if QMessageBox.question(self, "本次允许百炼图搜图？", CONSENT,
-                                       QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-                    return
-                config.image_search_consent = True
+                config.reverse_search_consent = config.phone_reverse_search
+                config.web_search_consent = config.phone_web_search
+                config.image_search_consent = config.phone_image_search
             if config.omni_video_enabled and not config.gateway_phone_usb:
                 from src.omni.media import request_camera_permission
                 request_camera_permission(config.gateway_camera)
         except Exception as error:
             self.console.appendPlainText(f"无法启动：{error}")
             return
+        self.notice_timer.stop()
+        self.notice.hide()
         self._stop_requested = False
         self._reply_open = False
         self.config = config
@@ -1534,22 +1560,22 @@ class MainWindow(QMainWindow):
         self.option_hint.setText("设置在下次启动语音时生效" if enabled else "停止语音后可以修改设置")
 
     def _collect_config(self):
-        """收集真实生效的 Gateway 参数，保留未在界面暴露的配置。"""
-        return replace(self.config, omni_enabled=True, omni_backend=self.voice_switch.currentData(),
+        """每次启动只选中一种语音检索方式，保留界面偏好，清空上次授权。"""
+        backend = self.voice_switch.currentData()
+        phone = bool(self.source_combo.currentData())
+        mode = self._search_mode()
+        return replace(self.config, omni_enabled=True, omni_backend=backend,
             brain_model=self.brain_switch.currentData(),
             bailian_consent=False,
-            phone_web_search=bool(self.source_combo.currentData() and self.voice_switch.currentData() == "gateway"
-                                  and self.transcription_chk.isChecked() and self.web_search_chk.isChecked()),
-            phone_image_search=bool(self.source_combo.currentData() and self.voice_switch.currentData() == "bailian"
-                                    and self.image_search_chk.isChecked()),
-            web_search_consent=False, image_search_consent=False,
-            gateway_consent_devices=True, gateway_phone_usb=self.source_combo.currentData(),
+            phone_reverse_search=mode == "reverse", phone_web_search=mode == "web", phone_image_search=mode == "image",
+            reverse_search_consent=False, web_search_consent=False, image_search_consent=False,
+            gateway_consent_devices=True, gateway_phone_usb=phone,
             gateway_input_device=self.input_device_combo.currentData(),
             gateway_output_device=self.output_device_combo.currentData(),
             gateway_camera=self.camera_spin.value(), gateway_url=self.url_edit.text().strip(),
             gateway_session_seconds=self.session_spin.value(), gateway_retry_limit=self.retry_spin.value(),
             omni_mic_gain=self.mic_gain_spin.value(), omni_fps=self.fps_spin.value(),
-            omni_video_enabled=self.source_combo.currentData() or self.video_enabled_chk.isChecked(), omni_ref_audio=self.voice_edit.text().strip(),
+            omni_video_enabled=phone or self.video_enabled_chk.isChecked(), omni_ref_audio=self.voice_edit.text().strip(),
             gateway_transcription_enabled=self.transcription_chk.isChecked(),
             whisper_model_dir=self.whisper_dir_edit.text().strip(), gateway_brain_url=self.brain_url_edit.text().strip())
 

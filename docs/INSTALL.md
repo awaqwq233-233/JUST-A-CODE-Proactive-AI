@@ -718,7 +718,7 @@ GUI现有启动命令保持不变，“长期记忆”窗口提供查看来源�
 
 ## MIX 2S 有线输入与 Mac 耳机输出
 
-在 Apple Silicon Mac 完成 Gateway 环境安装后，执行可选的手机阶段。版本、来源、大小和 SHA256 见[手机组件清单](../phone.lock.json)。安装器核对 scrcpy、手机端服务、ADB 和 `PhoneLabels.swift`，编译 Vision 工具，验证合成型号卡与同图比对。Mac 系统 Tingting 预生成识物、缺图、等待和三种续播提示，存放在已忽略的 `.cache/phone/`。安装不打开摄像头、麦克风或声卡。旧机器也需更新，成功后重启工作台。
+在 Apple Silicon Mac 完成 Gateway 环境安装后，执行可选的手机阶段。版本、来源、大小和 SHA256 见[手机组件清单](../phone.lock.json)。安装器核对 scrcpy、手机端服务、ADB 和 `PhoneLabels.swift`，编译 Vision 工具，验证合成型号卡与同图比对。已配置本地后端时，先停止后端并退出工作台，安装器会按需暂时启动已锁定的 MiniCPM 生成原声。安装不打开摄像头、麦克风或声卡。旧机器也需更新，成功后重启工作台。
 
 ```bash
 python3.11 new_computer_download/setup_new_computer.py --only phone
@@ -731,9 +731,23 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 | 资源 | 用途与出处 |
 |---|---|
 | SigLIP 2 Base，INT8 | 用于手机本地查图。来自 [Google SigLIP 2](https://huggingface.co/google/siglip2-base-patch16-224)，采用 [ONNX Community 的转换](https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX)。仅用内置描述筛选候选图库。 |
-| SenseVoiceSmall，INT8 | 用于手机本地短算式和续播应答。模型由 [FunAudioLLM 团队提供](https://huggingface.co/FunAudioLLM/SenseVoiceSmall)，使用 [sherpa-onnx 的 2024-07-17 转换](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)。使用时保留 SenseVoiceSmall 署名，遵循[模型许可](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE)。 |
+| SenseVoiceSmall，INT8 | 用于本地短算式、续播应答和生成后的数列复听。模型由 [FunAudioLLM 团队提供](https://huggingface.co/FunAudioLLM/SenseVoiceSmall)，使用 [sherpa-onnx 的 2024-07-17 转换](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)。使用时保留 SenseVoiceSmall 署名，遵循[模型许可](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE)。 |
 
-仅使用百炼，或想先装桥接和提示音时，可改用下面这条。已有资源不会被删除。缺少增强资源时，本地保留 Whisper 转写和 Apple Vision 的有限品类比对，无字查图能力会受限。
+**查图浏览器。** 手机阶段按 [actions.lock.json](../actions.lock.json) 使用独立 Playwright 环境与本机 Chrome，缺 Chrome 时准备配套 Chromium。不会启用桌面操作、读取个人浏览器资料或申请控制权限。仅安装必应或百炼图搜图可加 `--skip-phone-reverse`。跳过只影响安装，已有组件不会被删除。网页改版、验证或网络不可用时，百度可能没有可用来源。
+
+**本地复刻原声。** 已保存本地 Demo、引擎和模型目录时，按 `OMNI_REF_AUDIO` 或默认的 `voices/silverwalf_voice.wav` 准备 0 至 99、算式前缀及 9 条常用句。模板、模型锁和复听版本一同决定缓存目录，私有文件留在 `.cache/phone/native/`。首次约需几分钟。未配置本地后端会跳过预制，配置完成后可单独执行下面的命令。首次生成或切换参考音前先停止后端。若工作台另选本地参考音，将其路径作为 `--reference` 参数传入，仅使用已获授权的音频。
+
+```bash
+.cache/m0/venv/bin/python new_computer_download/prepare_phone_voice.py
+```
+
+以下只校验参考音与缓存，不启动后端。
+
+```bash
+.cache/m0/venv/bin/python new_computer_download/prepare_phone_voice.py --check
+```
+
+只用百炼声音时可给手机安装加 `--skip-phone-voice`，保留本机比图能力。下面的精简方式还会跳过 SigLIP 2 和 SenseVoiceSmall 的安装，并跳过原声准备。已有资源不删除。缺少模型会削弱无字照片核对能力。没有同模板预制缓存且缺少复听模型时，本地无法验证的数列只保留文字并提示补装。完整语音测试请用不带跳过参数的命令。
 
 ```bash
 .cache/m0/venv/bin/python new_computer_download/setup_new_computer.py --only phone --skip-phone-models
@@ -763,34 +777,36 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 <a id="phone-search"></a>
 
-**按语音服务选择手机型号搜索。** 在首页选择「USB 手机后摄与麦克风」。进入「设置 → 语音服务」，勾选当前服务的查同款开关。两路均默认关闭，启动语音时另行确认。选了云端任务大脑也不会给本地手机语音开启付费查图。已有安装先退出工作台，按下面的命令更新组件。带 `phone_question=1` 的本地后端可沿用。
+**语音问型号。** 选择「USB 手机后摄与麦克风」，在设置的「问型号时」选一种方式。默认选中「百度识图＋必应」，启动语音前须确认当次授权。取消后可改为「仅必应」或「关闭联网搜索」再启动。本地需要开启「本地转写与视觉问答」。云端仍须单独同意实时音画传输。切换任务大脑不会替手机语音授权。
+
+把**一件物品**放在预览中央，直接问“这是什么型号”“这是什么手柄”或“这台手机是哪一款”。没有拍照按钮。只取本句开口画面，无须展示文字或 Logo。手柄尽量露出方向键、摇杆、功能键和面键。手机尽量保留相机台两端、镜头和边框。画面过旧、断流时不会拿后面的画面冒充原照片。
+
+| 模式 | 行为和费用 |
+|---|---|
+| 百度识图＋必应 | 两路语音均可选。经本地筛查后，将一张去掉元数据的中央 512×416 JPEG 通过独立临时浏览器提交给[百度识图](https://graph.baidu.com/pcpage/index?tpl_from=pc)。同时用必应取图，在 Mac 上核对。百度接收照片，必应接收产品词。验证、失败或超时不重传，不转百炼查图。 |
+| 仅必应 | 两路均可选。必应接收受限的品类、候选产品词或机身代号。每次最多查询三组图集、24 张公开缩略图，本机比对外形。可读代号还可查公开标题。照片、音频、原始转写及向量不发给必应。 |
+| 百炼图搜图（另计费） | 仅百炼手机语音可选，独立确认。使用 [Responses API](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-responses) 和 `qwen4-35b-a3b` 的[图搜图](https://help.aliyun.com/zh/model-studio/image-search)。每个符合条件的提问额外向同一业务空间提交一张中央裁图，不带录音、转写或历史。无权限、限流或超时不重试，也不改向其他搜索站提交。 |
+| 关闭联网搜索 | 不请求以上额外检索。普通问答和本机读标识仍可用。百炼实时音画按启动授权继续。 |
+
+百度、必应网页核对不调用付费查图模型。搜索站能看到网络地址。预览和中央裁图不能保证排除隐私，请避开私人环境。停止后在连接日志查看对应服务的计数。已发出的图片和查询无法撤回。
+
+- `phone_reverse_attempts` 记录百度尝试数，`phone_reverse_ok` 与 `phone_reverse_sites` 分别记录有响应和通过规则的主域数。`phone_reverse_missing` 时重跑完整手机安装，`phone_reverse_blocked` 表示需要验证或受限，不自动重试。
+- `phone_web_queries`、`phone_web_image_pages` 和 `phone_web_compared` 依次记录必应检索、图片列表请求和实际比对张数。`phone_web_photo` 表示具体相似款，`phone_web_photo_series` 表示只确认系列，`phone_web_photo_options` 表示两款接近、暂时无法区分。`phone_web_ambiguous`、`phone_web_miss`、`phone_web_error` 对应冲突、证据不足和网络故障。印字查询另计 `phone_web_model`、`phone_web_series`、`phone_web_appearance`。
+- `phone_search_requests`、`phone_search_calls` 和 `phone_search_tokens` 只统计付费百炼图搜图的请求、回执中的检索次数及 Token。实时语音估算不含这笔费用。请求中止或缺少回执也可能计费，以账单为准。
+
+已启动本地后端时，可在终端用下方命令授权本次百度识图和必应核对。希望只用必应时将最后一个参数换成 `--consent-web-search`。省略两者则不额外检索。
 
 ```bash
-.cache/m0/venv/bin/python new_computer_download/setup_new_computer.py --only phone
+.cache/m0/venv/bin/python main.py --phone-usb --consent-devices --transcription --consent-reverse-search
 ```
 
-把**单个物品**放在预览中央。可以直接点预览区的「拍照查同款」，无需说话。也可以说“查同款”“这是什么手柄”或“这台手机是什么型号”。按钮只取点击时的预览，语音只取本句开口画面。无需展示文字或 Logo。手柄尽量露出方向键和摇杆布局，拍背面时保留肩键和背键，手机尽量拍背面镜头和边框。画面断流、过旧或已有照片正在核对时不能重复提交。
-
-**本地语音使用免费网页搜索**
-
-1. 保留「本地转写与视觉问答」，勾选「用免费网页搜索查同款」。启动本地后端和语音，确认允许向必应发送受限产品词。关闭后仍可离线问答和读标识。
-2. 无字照片通过隐私检查后，Mac 按外形选择有限的品类和候选产品词，在线找公开图片。每次至多取三组结果、24 张缩略图。手柄背面可匹配同视角参考图。本机比较物品照片与缩略图的视觉特征，再核对来源和型号。选中哪个检索词不能决定答案。照片、向量、声音、原话和完整 OCR 行均留在 Mac。
-3. 本机明确读到型号时直接回答。若只有可靠的机身代号或系列线索，沿用网页标题核对。搜索方能看到产品词和网络地址。程序不打开商品网页，不需要 API Key 或 LM Studio。超时或无结果时不会改用百炼。
-4. 停止语音后查看「连接日志」。`phone_web_queries` 是问题数，`phone_web_image_pages` 是图片列表请求数，`phone_web_compared` 是完成比对的图片数。`phone_web_photo` 表示匹配到具体候选，`phone_web_photo_series` 表示只支持系列，`phone_web_ambiguous`、`phone_web_miss` 和 `phone_web_error` 分别记录跨款冲突、证据不足和检索故障。标题核对另计 `phone_web_model`、`phone_web_series`、`phone_web_appearance`。多数列表或多数缩略图请求失败会提示网页搜索暂时不可用，先检查网络。若相似款证据不足，再换拍更有区分度的一面。
-
-已启动本地 Gateway 且耳机已接好时，也可用以下终端命令。原来本地使用的 `--consent-image-search` 已停用，需要改为 `--consent-web-search` 并明确开启转写。
+百炼语音也可以使用同样的两种方式。下方命令会产生百炼实时用量，图像搜索使用百度与必应。
 
 ```bash
-.cache/m0/venv/bin/python main.py --phone-usb --consent-devices --transcription --consent-web-search
+.cache/m0/venv/bin/python main.py --backend bailian --phone-usb --consent-devices --consent-cloud --consent-reverse-search
 ```
 
-**百炼实时语音使用云端图搜图**
-
-1. 配好[百炼业务空间和 API Key](#bailian)，选择百炼语音，勾选「用百炼图搜图查同款」。[实时音画授权](#bailian)和额外查图分别确认。关闭图搜图后，百炼仍按实时语音授权接收音频和开口画面。
-2. 每次符合条件的拍照或追问最多额外发一张中央 512×416 裁剪图。客户端重新编码去除元数据，通过业务空间的 [Responses API](https://help.aliyun.com/zh/model-studio/qwen-api-via-openai-responses) 调用 `qwen4-35b-a3b` 的[图搜图](https://help.aliyun.com/zh/model-studio/image-search)。无文字、无标识也直接以图搜图，要求比对按键、接口、镜头排布等细节。不附送录音、转写或历史，不建图床。无权限、超时或限流不自动重试，也不改用必应。
-3. 查图可能产生模型和检索费用。停止后日志单列查图回执。终端的 `phone_search_requests`、`phone_search_calls` 和 `phone_search_tokens` 分别统计发起请求、回执中的检索次数及 Token。实时语音估算不含查图。超时、中止或没有回执也可能计费，实际金额看账单。
-
-终端的云端选项仅适用于百炼，运行下方命令会授权本次音画传输和额外图搜图，可能产生费用。
+仅当要使用额外付费的百炼图搜图时，使用下方授权。不要叠加其他检索参数。
 
 ```bash
 .cache/m0/venv/bin/python main.py --backend bailian --phone-usb --consent-devices --consent-cloud --consent-image-search
@@ -800,25 +816,27 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 - 单问“这是什么”、品牌或配色不触发额外检索。型号已明确、标识冲突、隐私检查失败、画面空白或检测到人脸、二维码、敏感行和密集文字时跳过额外检索。检查不能保证识别所有隐私，也不影响已授权的百炼实时音画上行。请主动避开私人文件、旁人和序列号。
 - “标识上写着”来自明确字段，“画面上读到”只报告印字。相似款或系列至少有两个不同主域的标题支持，图片仍可能转载或标错。外形接近的版本可能只能报系列或提示换角度。请用已知真值的物品对照，优先补拍有区别的接口、按键或镜头，不必找型号字样。
-- 搜索慢时会播一次“我查一下相似款”。可以随时插话，先听新回答。原查询若已发出，会在后台接收，确认继续后再播结果。明确喊停会丢弃旧结果。已发送的关键词或照片无法撤回。界面和终端需分别授权。
+- 搜索慢时可播一次“我查一下相似款”。可以随时插话，先听新回答。原查询若已发出，会在后台接收，确认继续后再播结果。明确喊停会丢弃旧结果。已发送的关键词或照片无法撤回。界面和终端需分别授权。
 
 <a id="phone-retest"></a>
 
-**MIX 2S 室内复测。** 两路分别测试，建议同样两件已知型号的物品，固定 Mac 蓝牙耳机和手机位置。先关闭额外检索，再用没有隐私标识的物品测试本地免费网页搜索。百炼图搜图只在愿意承担费用时另行开启对照。测试期间不需要保存原始音画。
+**MIX 2S 室内复测。** 两路分别测试，建议同样两件已知型号的物品，固定 Mac 蓝牙耳机和手机位置。两路都先测百度识图与必应核对，另用仅必应、关闭联网搜索做对照。付费图搜图须独立授权。日常工作台和终端不留存原始音画。另行确认留样的测试窗口可仅在本地保存开口 JPEG、16 kHz 手机输入与 24 kHz 声卡交付 WAV。开始前确认现场无旁人和私密内容，结束后核对保存范围。声卡回调不包含蓝牙到耳延迟。
 
 | 核对项 | 操作和判据 |
 |---|---|
-| 一张无标识照片 | 选已知型号的手柄或手机，避开字样和 Logo，单独点「拍照查同款」。换件物品改用语音问型号。对照实物检查具体版本、相似系列和查不到的提示。普通“这是什么”不应额外检索。 |
-| 数数中插话 | 让助手从一数到二十，出声后问“三加五等于多少”。应先停住，回答八，再询问是否接着数。说“继续”或“接着从一数到二十”应从断点接回，另一次说“不用了”应保持安静，随后可独立提问。 |
+| 一张无标识照片 | 手柄和手机各俯拍一次，遮住字样和 Logo。分别只问“这是什么型号”，不先说出品类。对照实物检查具体版本、相似系列和查不到的提示。普通“这是什么”不应额外检索。 |
+| 数数中插话 | 先完整听一次一到二十，留意十、十七、二十和音色。再数一次，出声后问“三加五等于多少”。应先停住，回答八，再询问是否接着数。说“继续”或“接着从一数到二十”应从断点接回，另一次说“不用了”应保持安静，随后可独立提问。 |
 | 普通问答和背景话 | 讲解中问“天空为什么是蓝色的”，答完再决定是否接着讲。也试一次插话后再提问，确认只恢复最初任务。旁白或“请不要停，继续讲”可能短暂停顿，随后应自行恢复。 |
 | 停播与换题 | 在声音实际播出时单独说“别说了”或“停一下”。确认旧声及等待中的回复都停止，随后再问仍有声音。另测“请你别停，继续讲”和“停一下，这是什么型号”，区分继续、停播和明确换题。 |
-| 搜索分流 | 本地查图看日志中的对比张数，确认无百炼查图请求。百炼模式另行授权图搜图，检查独立回执和 Token。不开检索或检测到敏感标识时应跳过额外联网。 |
-| 检索等待 | 拍照查询期间插话，听到回答后说“继续查”。只应收到最初那张图的结果。另一次改为“别查了”，旧结果不得重响。 |
+| 搜索分流 | 两路对照反搜次数、必应比图张数，确认没有额外百炼图搜图请求。另行授权付费图搜图时检查独立回执和 Token。不开检索或检测到敏感标识时应跳过额外联网。 |
+| 检索等待 | 语音查询期间插话，听到回答后说“继续查”。只应收到最初那张图的结果。另一次改为“别查了”，旧结果不得重响。 |
 | 轮换 | 观察自然轮换前已开始的声音能否播完。点击“停止语音”应撤销排队内容。连接重建时采集暂停，未形成完整句的问题可能需要重问。 |
 
 **断点和音色。** 手机语音每次保留一组尚未交付的声音或未完成的查询。明确问过后再说“好”“可以”可确认续播。复述数列时需与原来起止数字一致。45 秒内没有答复就放弃。说“停一下”或“别说了”会彻底停播。蓝牙耳机已经收到的声音无法撤回。断线与重连不会恢复旧工作。该询问只在用户打断时出现，未启用日常主动提问。
 
-本地开启转写后，普通短问默认沿用原声。插话中的短算式和简短回答优先用系统中文快速朗读，续播询问使用同一耳机中的预制提示。百炼算式优先用及时且与核算结果相符的原声，超时或夹带续数时改用系统中文。如果单问品牌却看不清，会尝试在原图核对已知商标。类似 `CR2032` 的代号会用系统中文逐字分读。`WH-1000XM5`、`MIX 2S` 等复合型号由同一系统声音按原拼写朗读。界面保留原文，复测时请同时核对耳机里的末位和连接符。短整数算式和不超过 20 项的短数列由程序计算。8 到 20 项的数列会改用 Mac 系统中文音色整段合成，避免原生短答超时或中途停顿。停播和后续回答仍走同一个耳机输出队列。
+本地短数列与算式由程序计算，优先使用同一参考音预制并复听过的音片。若正好把“十七”打断，确认继续后会从“十七”这个数的开头接起。已播完的数不重复。`phone_count_replayed_samples` 记录这段补读。云端和临时合成没有逐个数字的起点，按原音频位置继续，可能在字中间接回。没有匹配缓存时，由本次 MiniCPM 分组合成并复听，长数列可能需要几十秒。查图结果也由本次原声朗读。纯字母加数字的代号做分读，复合型号保留原拼写，界面保留完整文字。播放重叠时增加人声复核，不能完全排除背景说话。
+
+百炼使用已选的云端音色，不启动本地语音复刻模型。主回答已经正确答题和询问续播时直接播放。还缺确认、核算结果或型号播报时，可能向同区同模型的短会话提交由程序组织的短句和合成提示声，产生额外实时用量。不上传本地参考音或另传原始现场音频。成功的固定提示仅在本次启动内复用，可在日志核对 `cloud_prompt_verified`、`cloud_prompt_cache_hits` 和失败计数。两路若无法安全合成，保留文字及错误提示，不切换系统声音。
 
 终端用 `phone_warmup_ready`、`phone_ocr_matched`、`phone_ocr_printed`、`phone_ocr_conflict`、`phone_ocr_timeout` 区分预热、字段、印字、冲突和超时。识别器或提示缺失时重跑手机安装。正式启动保持耳机输出，旁人声音和外放回声仍可能被当作提问。
 
@@ -850,7 +868,7 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 **插话与续播统计。** `phone_pause_events` 和 `phone_resume_events` 表示实际交付中的暂停与恢复次数，包含背景判定期间的暂挂。用户放弃后不会有对应的恢复。`phone_resume_ms` 也包含听取提问、答复及等待确认的时间，不能当作模型响应延迟。判断耳机是否漏声仍需对照实际交付与听感。
 
 - 本地前缀为 `task_phone_`，百炼为 `phone_`。`tasks_suspended`、`resume_offers`、`tasks_resume`、`tasks_decline` 和 `tasks_expired` 依次记录挂起、提示、同意、拒绝和超时。单独喊停另计。`phone_resume_samples` 只表示确认提示入队的采样数。
-- `task_phone_short_ready` 表示本地短句模型可用。`task_phone_short_confirmed` 是命中数，不代表识别正确。弱音、短问与同音词仍有漏识别风险。明确说“三加五等于多少”比只说“三加五呢”更稳。
+- `task_phone_short_ready` 表示本地短句模型可用。`task_phone_short_confirmed` 是命中数，不代表识别正确。`task_phone_count_reviews` 和 `task_phone_product_reviews` 记录数列和实物问句重听次数，分别用 `task_phone_count_review_confirmed` 和 `task_phone_product_review_confirmed` 记录重听后采纳次数。当前数列断点应答的重听与采纳次数见 `task_phone_control_reviews` 和 `task_phone_control_review_confirmed`。弱音、短问与同音词仍有漏识别风险。明确说“三加五等于多少”比只说“三加五呢”更稳。
 - 本地 `task_phone_followups_queued`、百炼 `phone_followups_accepted` 是被接纳的问题数。背景分别看 `task_phone_interrupt_ignored` 和 `phone_background_ignored`。本地等候问题超过 6 条或 45 秒、百炼待交付超过 9 条时检查 `task_phone_followups_full`、`task_phone_followups_expired`、`phone_turn_overflow` 和 `phone_reply_overflow`。
 
 **分析本地漏答**。终端统计中的 `task_phone_visual_questions` 记录已确认的物品、品牌、全景和标识问句数。`task_phone_visual_answered` 只表示取得可用字幕，是否合成完成另看 `task_speech_visual_completed`。没有得到字幕时，`task_phone_visual_superseded_*` 记录被新话轮覆盖的数量，`task_phone_visual_closed_*` 记录会话结束时的数量。后缀表示最后观察到的阶段，可能与实际根因不同。阶段含义见[技术契约](ARCHITECTURE.md)。
@@ -913,7 +931,7 @@ python3.11 new_computer_download/setup_new_computer.py --only separation
 3. 选择 Mac 或 USB 手机输入，选定耳机作为输出。只发声音时用 Mac 输入并关闭「设置 → 输入与输出 → 启用摄像头」（Qt 在「设备」页）。手机模式同时使用后摄和手机麦克风。点击「启动语音」并同意云传输后开始连接。**麦克风音频会持续上传，包括静音和环境声。** 视频开启时，每次开口最多上传一帧 JPEG。手机仅在本机和百炼均检测到这次开口时尝试上传，旁人说话也可能触发。百炼可能按用量计费。客户端不保存原始音视频，不把本地记忆、参考音、任务或资料作为上下文发送。
 4. 「停止语音」后可切回本地，重新启动百炼须再次确认。默认启动仍选本地。百炼默认使用 Tina 音色和云端转写，语音只用于对话与画面问答。断线时暂停采集、有限次重连，不向另一模型转发，不恢复上一连接的聊天记录。
 
-**核对物品细节**。按[室内复测](#phone-retest)用无字实物与有标识照片对照。手机每次开口最多尝试向实时会话发送一张完整画面。另行同意[图搜图](#phone-search)才有额外的裁切图请求。
+**核对物品细节**。按[室内复测](#phone-retest)用无字实物与有标识照片对照。手机每次开口最多尝试向实时会话发送一张完整画面。只有另行同意[百度识图或百炼图搜图](#phone-search)才会向对应服务额外发一张裁图。补读提示可另计实时用量，详见[断点和音色](#phone-retest)。
 
 **停播与音量**。请戴好耳机。百炼保持原音量。USB 手机模式在检测到插话后先暂挂旧答，确认提问后优先回答，按[断点规则](#phone-retest)询问是否继续。Mac 独立输入不走手机断点逻辑。完整说“停一下”“先停一下”或“别说了”可让客户端停止待播内容，不额外播报确认。若转写为“听一下”，只在有实际播放重叠时按停播处理，仍可能误停。已送入声卡的音频无法撤回，服务端生成、背景和被静默的答复仍可能计费。
 

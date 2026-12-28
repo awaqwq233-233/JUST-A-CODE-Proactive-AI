@@ -14,6 +14,50 @@ RESUME_CUES = {
     "search": "要继续查刚才的型号吗？",
     "reply": "要接着刚才的内容继续说吗？",
 }
+_COUNT_CHARS = str.maketrans("繼續從數著剛斷暫兩两〇開", "继续从数着刚断暂二二零开")
+_ENDPOINT = r"[零一二三四五六七八九十0-9]{1,3}"
+_STOPPED_AT = r"从(?:刚才|之前)(?:停下|暂停|中断|断掉)?的地方"
+_RESUME_COUNT = re.compile(
+    r"(?:那就?|好[的啊]?|行|可以|嗯|要|需要)?(?:请你|请|你|麻烦你)?"
+    rf"(?:(?:继续|接着)(?:{_STOPPED_AT}|从(?P<start>{_ENDPOINT})(?:开始)?)?|{_STOPPED_AT}(?:继续|接着))"
+    rf"(?P<direction>往下|往上|往回|倒)?数到(?P<end>{_ENDPOINT})(?:吧|啊|呀)?(?:谢谢你?)?"
+)
+
+
+def _continues_count(text, sequence):
+    """省略起点时沿用原起点核对整段数列。续播仍从音频游标开始，绝不重新生成数字。"""
+    # visual_key 会去除标点，不能把“2.0”或“2、0”拼成“20”。
+    if re.search(r"\d\s*[.．,，、:：]\s*\d", text):
+        return False
+    match = _RESUME_COUNT.fullmatch(visual_key(text).translate(_COUNT_CHARS))
+    if not match:
+        return False
+    numbers = sequence.rstrip("。").split("、")
+    requested = number_answer(f"从{match['start'] or numbers[0]}数到{match['end']}")
+    if not requested or requested != sequence:
+        return False
+    start, end = int(numbers[0]), int(numbers[-1])
+    if match["direction"] in ("倒", "往回"):
+        return start > end
+    return match["direction"] != "往上" or start < end
+
+
+def control_hint(text):
+    """近音只标明值得复听的控制类型。不得绕过断点、极性和完整转写检查。"""
+    if not isinstance(text, str) or len(text) > 20 or re.search(r"\d\s*[.．,，、:：]\s*\d", text):
+        return ""
+    key = visual_key(text).translate(_COUNT_CHARS)
+    if re.fullmatch(r"(?:[继即寄]续|接着)[数述输书属树术]?", key):
+        return "control:resume"
+    if re.fullmatch(r"(?:不用|不要)(?:继续|[记机继]信)?[了啦来人任]?", key):
+        return "control:decline"
+    match = re.fullmatch(rf"(?:继续|接[着证])(?:[数述树术][到造枣要效]|塑[胶造])({_ENDPOINT})", key)
+    if match:
+        # 使用相同首末数的单项语法规范化阿拉伯数字和汉字。实际能否续播仍要核对原终点。
+        end = number_answer(f"从{match[1]}数到{match[1]}").rstrip("。")
+        if end:
+            return "control:end:" + end
+    return ""
 
 
 def continuation(text, prompted=False):
@@ -125,13 +169,10 @@ class PhoneInterruption:
         self.expire()
         if not self.saved or not text:
             return ""
-        # 复述原数列可确认继续，改变起止数字或要求从头说不应误恢复旧音频。
-        original = self.saved[0].count_sequence
-        if original:
-            key = visual_key(text).translate(str.maketrans("繼續從數著", "继续从数着"))
-            match = re.fullmatch(r"(?:那就?|好[的啊]?|请你?)?(?:继续|接着)(从.{1,12}数到.{1,8})", key)
-            if match and number_answer(match[1]).replace("，", "、") == original:
-                return "resume"
+        original = self.saved[0]
+        if (original.topic == "count" and original.suspended and original.recoverable()
+                and original.count_sequence and _continues_count(text, original.count_sequence)):
+            return "resume"
         return continuation(text, bool(self.prompt and self.prompt.consumed))
 
     def decide(self, action):
@@ -142,6 +183,8 @@ class PhoneInterruption:
         for guard in self.saved:
             if action != "resume":
                 guard.set()
+            else:
+                guard.resume_number()
             guard.paused = guard.suspended = False
         self.saved, self.answer, self.deadline = (), None, None
         self.count(**{"phone_tasks_" + action: 1})

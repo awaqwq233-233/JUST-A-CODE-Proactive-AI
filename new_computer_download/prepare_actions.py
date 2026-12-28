@@ -33,14 +33,25 @@ def build_desktop():
     (bundle.parent / 'desktop-controller.sha256').write_text(hashlib.sha256(source.read_bytes()).hexdigest()+'\n')
 
 
-def install_python(mirror):
-    """哈希锁定安装到独立3.11环境，国内镜像失败时只回退可信官方源。"""
+def prepare_browser_python():
+    """在 Homebrew 小版本升级后修复本项目失效的解释器链接，保留已校验的依赖。"""
     python = CACHE / 'venv/bin/python'
     if not python.is_file():
         interpreter = shutil.which('python3.11')
         if not interpreter:
             raise RuntimeError('需要 Python 3.11')
+        # venv 不覆盖既有的符号链接。只去掉指向不存在目标的链接，不修改目标或其他 Python。
+        for name in ('python3.11', 'python3', 'python'):
+            link = python.with_name(name)
+            if link.is_symlink() and not link.exists():
+                link.unlink()
         subprocess.run([interpreter, '-m', 'venv', str(python.parents[1])], check=True)
+    return python
+
+
+def install_python(mirror):
+    """哈希锁定安装到独立3.11环境，国内镜像失败时只回退可信官方源。"""
+    python = prepare_browser_python()
     base = [str(python), '-m', 'pip', '--disable-pip-version-check', '--no-cache-dir', 'install',
             '--only-binary=:all:', '--require-hashes', '-r', str(ROOT / 'new_computer_download/requirements-actions.txt'),
             '--timeout', '20', '--retries', '1', '--index-url']

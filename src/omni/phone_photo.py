@@ -9,6 +9,8 @@ import subprocess
 
 import numpy as np
 
+from .phone_gamepad import GAMEPAD_TERMS, gamepad_queries
+from .phone_handset import HANDSET_TERMS, CameraBar, camera_bar, safe_refinement
 from .phone_labels import asset_dir
 from .phone_models import cpu_session, model_files
 from .phone_products import TYPES
@@ -109,7 +111,7 @@ _REAR = {
     "Switch 2 Pro 手柄": "Nintendo Switch 2 Pro controller back",
     "Xbox 无线手柄": "Xbox Wireless Controller back", "Xbox Elite Series 2": "Xbox Elite Series 2 back",
 }
-_TERMS = (frozenset(TYPES[0].values()) | {term for _, term, _ in _FAMILIES if term}
+_TERMS = (GAMEPAD_TERMS | HANDSET_TERMS | frozenset(TYPES[0].values()) | {term for _, term, _ in _FAMILIES if term}
           | {term for term, _ in _DETAILS} | set(_REAR.values()))
 _PAIRS = (("Xbox 无线手柄", "Xbox Elite Series 2"), ("Switch Pro 手柄", "Switch 2 Pro 手柄"),
           ("索尼游戏手柄", "DualSense Edge"))
@@ -129,7 +131,7 @@ def check_family(queries, value, status):
             or (top in ("第三方游戏手柄", "第三方 Switch 手柄")
                 and value.startswith(("Xbox ", "Nintendo ", "Sony ")))):
         return "", "ambiguous"
-    if ((top == "Xbox 无线手柄" and value == "Xbox Elite Series 2")
+    if (((top == "Xbox 无线手柄" or top in GAMEPAD_TERMS) and value == "Xbox Elite Series 2")
             or (top == "Xbox Elite Series 2" and value == "Xbox Wireless Controller")):
         return "Xbox 手柄", "photo_series"
     return value, status
@@ -201,21 +203,47 @@ class Photo:
     kind: str
     queries: tuple
     vector: object = None
+    bar: CameraBar | None = None
 
     def scores(self, thumbnails, cancelled):
         """对每个原始位置回传相似度，拒绝跳过坏图后错配到别的商品标题。"""
+        return self.compare(thumbnails, cancelled)[0]
+
+    def compare(self, thumbnails, cancelled):
+        """只解码一次，给同一组图片的向量打分与局部布局校验共用有界像素。"""
         if self.vector is None:
             values = _vision("--compare", [self.image, *thumbnails])
-            return [1 - distance * distance / 2 if type(distance) in (float, int) and 0 <= distance <= 2
-                    else None for distance in values]
+            scores = [1 - distance * distance / 2 if type(distance) in (float, int) and 0 <= distance <= 2
+                      else None for distance in values]
+            return scores, None
         session, _ = _encoder()
         values = []
-        for raw in _vision("--pixels", thumbnails):
+        pixels = _vision("--pixels", thumbnails)
+        for raw in pixels:
             if cancelled():
-                return []
+                return [], None
             score = float((_encode(session, raw) * self.vector).sum()) if raw else None
             values.append(score if score is not None and math.isfinite(score) else None)
-        return values
+        return values, pixels
+
+
+def _layout_override(image, kind, scores, best, target):
+    """仅在手机、手柄近音冲突且类别和实物布局都有强证据时更换图库。型号仍须由网页核对。"""
+    observed, query, _ = _FAMILIES[best]
+    if {kind, observed} != {"手机", "手柄"} or scores[best] < .12:
+        return None
+    rival = max(scores[i] for i, (family, *_) in enumerate(_FAMILIES) if family == kind)
+    if scores[best] < rival + .05:
+        return None
+    if query == "苹果 iPhone 手机 图赏":
+        bar = camera_bar(image)
+        if bar:
+            return Photo(image, observed, bar.queries(), target, bar)
+    if query == "Xbox 无线手柄" and scores[-1] > scores[-2] + .01:
+        queries = gamepad_queries(image, (query,))
+        if queries[0] in GAMEPAD_TERMS:
+            return Photo(image, observed, queries, target)
+    return None
 
 
 def prepare(image, kind_hint, category):
@@ -236,7 +264,13 @@ def prepare(image, kind_hint, category):
     if not kind:
         kind = _FAMILIES[best][0] if scores[best] >= .085 else ""
         kind = kind or observed
+    elif alternate := _layout_override(image, kind, scores, best, target):
+        return alternate
     queries = tuple(_FAMILIES[i][1] for i in order if _FAMILIES[i][0] == kind and _FAMILIES[i][1])
+    if kind == "手机" and "苹果 iPhone 手机 图赏" in queries[:3]:
+        bar = camera_bar(image)
+        if bar:
+            return Photo(image, kind, bar.queries(), target, bar)
     if queries and kind == "手柄":
         # 同款正反面走不同图集，但只占一次候选位置，留空位给其他外形相近的产品。
         if queries[0] in {"八位堂 Pro 2", "八位堂 Pro 2 背面"}:
@@ -248,6 +282,8 @@ def prepare(image, kind_hint, category):
                 break
         if scores[-2] > scores[-1] + .01:
             queries = rear_queries(queries[:5])
+        else:
+            queries = gamepad_queries(image, queries)
     if queries and queries[0] in _ALBUMS:
         group = _ALBUMS[queries[0]]
         ordered = np.argsort(-scores[len(_FAMILIES):len(_FAMILIES) + len(_DETAILS)])
@@ -258,5 +294,5 @@ def prepare(image, kind_hint, category):
 
 
 def allowed_query(text):
-    """最后一道网络边界只认本机词表，不发送 OCR 行、标题、向量、原话或模型自由输出。"""
-    return bool(text) and text in _TERMS
+    """只认本机词表或从公开资料规范化的产品代际，禁止发送 OCR 行、标题或原话。"""
+    return isinstance(text, str) and bool(text) and (text in _TERMS or safe_refinement(text))

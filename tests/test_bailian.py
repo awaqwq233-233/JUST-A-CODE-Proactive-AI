@@ -5,6 +5,7 @@ import base64
 import json
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import cv2
 import numpy as np
@@ -470,11 +471,10 @@ def test_phone_unconfirmed_image_expires_before_commit(terminal):
     ("这是什么", "retry"), ("型号是什么", "retry"), ("请描述整个画面", "retry"),
 ])
 def test_cloud_absent_onset_never_plays_a_visual_guess(monkeypatch, phrase, action):
-    """开口未经确认时，闲谈静默、停词有效、语音问题正常、视觉问句仅播放本机重问提示。"""
+    """开口未经确认时，闲谈静默、停词有效、语音问题正常、视觉问句仅播放同音色重问提示。"""
     from src.omni import phone_cloud
-    monkeypatch.setattr(phone_cloud, "cue_samples", lambda *, missing_frame:
-                        np.full(1200, .5, np.float32) if missing_frame else None)
     replay = AudioReplay(phone=True)
+    monkeypatch.setattr(replay.client, "prompt_audio", AsyncMock(return_value=np.full(1200, .5, np.float32)))
     s = replay.session
     s.sent_ms, s.last_stamp = 800, .8
     replay.devices.history.append((.1, b"\xff\xd8old\xff\xd9"))
@@ -1066,8 +1066,8 @@ def test_phone_preview_never_extends_original_window(terminal):
 def test_phone_filtered_visual_question_needs_retry(monkeypatch, phrase):
     """直到提交后才识别出追问时单列误挡，不交付早到或迟到的缺图猜测。"""
     from src.omni import phone_cloud
-    monkeypatch.setattr(phone_cloud, "cue_samples", lambda *, missing_frame: np.full(1200, .5, np.float32))
     replay = preview_turn()
+    monkeypatch.setattr(replay.client, "prompt_audio", AsyncMock(return_value=np.full(1200, .5, np.float32)))
     replay.feed(preview_event("", text="你先走"))
     advance_image(replay, 1600, onset=True)
     advance_image(replay, 1800)
@@ -1106,18 +1106,27 @@ def test_phone_bailian_keep_playing_while_deciding(phrase, expected, early):
     replay.turn("b", 1190)
     np.testing.assert_array_equal(replay.render(1.3), .25)
     replay.feed({"type": "response.created", "response": {"id": "new"}})
+    caption = "十三。" if phrase == "六加七呢？" else "新回答"
     new = [audio_chunk("new", -8192, 1200), {"type": "response.audio_transcript.delta",
-                                          "response_id": "new", "delta": "新回答"}]
+                                          "response_id": "new", "delta": caption}]
     if early:
         replay.feed(*new)
         assert not replay.render(1.6).any() and not replay.client.get_reply_text()
-    replay.feed(transcript("b", phrase))
-    if not early:
-        replay.feed(*new)
-    replay.feed({"type": "response.done", "response": {"id": "new", "status": "completed",
-                 "usage": {"input_tokens": 16, "output_tokens": 4}}})
+    async def finish():
+        """以同一个事件循环交付最终转写和回执，算式必须完整核验语音字幕后才能出声。"""
+        session = replay.session
+        done = {"id": "new", "status": "completed", "usage": {"input_tokens": 16, "output_tokens": 4}}
+        session.ws = ScriptedSocket(transcript("b", phrase), *([] if early else new),
+                                    {"type": "response.done", "response": done}, EOFError())
+        with pytest.raises(EOFError):
+            await session.receive()
+        assert not session.ws.sent
+        if session.turn.check:
+            await session.turn.check
+
+    asyncio.run(finish())
     np.testing.assert_array_equal(replay.render(2.), min(0, expected))
-    assert replay.client.get_reply_text() == ("新回答" if expected < 0 else "")
+    assert replay.client.get_reply_text() == (caption if expected < 0 else "")
     assert replay.client.stats()["usage_priced"] == 1
     assert replay.client.stats().get("playback_stops", 0) == int(expected == 0)
     if expected > 0:
@@ -1357,12 +1366,16 @@ def test_cloud_phone_label_voice_waits_for_evidence(monkeypatch, labels, caption
     from src.omni import phone_cloud
     selected = []
     monkeypatch.setattr(phone_cloud, "read_labels", lambda frame: selected.append(frame) or labels)
-    monkeypatch.setattr(phone_cloud, "cue_samples", lambda **kw: np.full(1200, .5, np.float32))
     replay = AudioReplay(phone=True)
     replay.turn("q")
     session = replay.session
     session.phone.frame = b"opening"
-    monkeypatch.setattr(phone_cloud, "spoken_evidence", lambda text: np.full(1200, -.5, np.float32))
+
+    async def prompt(text, cancelled):
+        """分别给不确定提示和证据句打上可从输出回调辨认的测试波形。"""
+        return np.full(1200, .5 if text == phone_cloud.CUE else -.5, np.float32)
+
+    monkeypatch.setattr(replay.client, "prompt_audio", prompt)
 
     async def finish():
         """整句与核验使用同一事件循环，中途检查原声和字幕没有泄露。"""
@@ -1469,12 +1482,12 @@ def test_cloud_phone_late_response_keeps_its_original_slot(ignored):
     assert replay.transcripts == ["这是什么", "你在吗"]
 
 
-def test_cloud_phone_unavailable_system_speech_preserves_label_text(monkeypatch):
-    """系统音色不可用时保留标签说明并报告缺音，绝不能放行原来的猜测。"""
+def test_cloud_phone_unavailable_selected_voice_preserves_label_text(monkeypatch):
+    """同音色补句不可用时保留标签说明并报告缺音，绝不能放行原来的猜测。"""
     from src.omni import phone_cloud
     monkeypatch.setattr(phone_cloud, "read_labels", lambda _: {"model": "A3"})
-    monkeypatch.setattr(phone_cloud, "spoken_evidence", lambda _: None)
     replay = AudioReplay(phone=True)
+    monkeypatch.setattr(replay.client, "prompt_audio", AsyncMock(return_value=None))
     replay.turn("q")
     session = replay.session
 

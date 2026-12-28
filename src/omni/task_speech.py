@@ -92,15 +92,19 @@ class SpeechJob:
     memory_revision: int | None = None
     memory_refs: list = field(default_factory=list)
     pcm: list = field(default_factory=list)
+    count_tail: tuple[str, ...] = ()
+    buffered: int = 0
+    group_start: int = 0
+    attempts: int = 0
 
 
 class TaskSpeechQueue:
-    """共享任务代次锁；只保留一个播报，不积压或跨会话补播。"""
+    """共享任务代次锁。手机可挂起一份尚未发送的旧话轮，不跨会话补播。"""
 
     def __init__(self, pipeline, callbacks, clock=time.monotonic):
         """绑定任务来源和轻量状态回调，不打开设备或创建网络连接。"""
         self.pipeline, self.callbacks, self.clock = pipeline, callbacks, clock
-        self.pending = self.active = None
+        self.pending = self.active = self._held = None
         self.seen, self.guards = deque(maxlen=64), deque(maxlen=64)
         self.counters = Counter()
 
@@ -137,25 +141,81 @@ class TaskSpeechQueue:
             self.guards.append(job.cancellation)
             self._notify("queued", job)
 
-    def offer_reply(self, identifier, caption, guard):
+    def _owns_reply(self, identifier, caption, guard, *, handoff):
+        """非前台只接受当前续播提示、已恢复的查图，或已领取且查缓存期间被挂起的原声。"""
+        if guard is self.pipeline.response_guard:
+            return True
+        if not isinstance(guard, PhoneGuard) or not getattr(self.pipeline, "perception_only", False):
+            return False
+        if guard.submitted or not identifier.startswith("visual:"):
+            return False
+        state = self.pipeline.interruption
+        if guard is state.prompt and state.saved and not guard.suspended:
+            from .phone_interrupt import RESUME_CUES
+            return identifier.startswith("visual:resume:") and caption == RESUME_CUES[state.saved[0].topic]
+        if not guard.interruptible or not guard.preparing() or guard not in self.pipeline._phone_playing:
+            return False
+        if handoff and not re.fullmatch(r"visual:[0-9]+:short", identifier):
+            return False
+        if guard.suspended and (not handoff or guard not in state.saved):
+            return False
+        if guard.topic == "count":
+            return handoff and bool(guard.count_sequence) and caption.replace("，", "、") == guard.count_sequence
+        from .phone_labels import valid_evidence
+        return guard.topic == "search" and valid_evidence(caption)
+
+    def _park(self, job):
+        """只保存已被用户问题挂起的手机原声任务，并为等候用户确认留出时间。"""
+        if not job or not getattr(job.cancellation, "suspended", False) or job.cancellation.is_set():
+            return False
+        if self._held and self._held is not job and not self._held.cancellation.is_set():
+            return False
+        self._held = job
+        job.deadline = self.clock() + 60
+        job.cancellation.protect(seconds=60)
+        return True
+
+    def offer_reply(self, identifier, caption, guard, *, handoff=False):
         """问候和视觉短句共用原生合成，过期的前一句不能占用待发位。"""
         with self.pipeline.lock:
             if self.pending and self.pending.cancellation.is_set():
                 self.pending = None
-            if (guard is not self.pipeline.response_guard
-                    or guard.is_set() or not self.pipeline.current(self.pipeline.generation)):
+            if (guard.is_set() or not self.pipeline.current(self.pipeline.generation)
+                    or not self._owns_reply(identifier, caption, guard, handoff=handoff)):
                 return False
-            if self.pending or (self.active and not self.active.cancellation.is_set()):
+            if self._park(self.pending):
+                self.pending = None
+            suspended = isinstance(guard, PhoneGuard) and guard.suspended
+            running = (self.active and not self.active.cancellation.is_set()
+                       and not getattr(self.active.cancellation, "suspended", False))
+            if not suspended and (self.pending or running):
                 if isinstance(guard, PhoneGuard) and all(
                         job is None or job.cancellation is not guard for job in (self.pending, self.active)):
                     guard.generating = False
                 self.callbacks.on_task_event("reply_audio_failed", {"code": "speech_busy"})
                 return False
             purpose = "greeting" if identifier.startswith("greet:") else "visual"
+            count_tail = ()
             if isinstance(guard, PhoneGuard):
                 guard.protect(seconds=12, visual=purpose == "visual")
-            self.pending = SpeechJob(identifier, self.pipeline.generation, caption, self.clock() + 12,
-                                     purpose=purpose, cancellation=guard)
+                if guard.topic == "count":
+                    from .phone_native import count_words
+                    words = count_words(caption)
+                    if not words:
+                        guard.generating = False
+                        return False
+                    # 缺少本模板的预制语料时，也不让引擎一次生成二十个数字。
+                    groups = tuple("。".join(words[i:i+5]) + "。" for i in range(0, len(words), 5))
+                    caption, count_tail = groups[0], groups[1:]
+            job = SpeechJob(identifier, self.pipeline.generation, caption, self.clock() + 12,
+                            purpose=purpose, cancellation=guard, count_tail=count_tail)
+            # 转写确认插话时，后台缓存查找可能还未返回。旧任务不能挤占前台问题的待发位。
+            if suspended:
+                if not self._park(job):
+                    self._notify("failed", job, "speech_busy")
+                    return False
+            else:
+                self.pending = job
             self.guards.append(guard)
             return True
 
@@ -164,17 +224,21 @@ class TaskSpeechQueue:
         with self.pipeline.lock:
             for guard in self.guards:
                 guard.set()
-            for job in (self.pending, self.active):
+            for job in (self.pending, self.active, self._held):
                 if job:
                     self._notify("cancelled", job, "session_changed")
-            self.pending = self.active = None
+            self.pending = self.active = self._held = None
             self.guards.clear()
 
     def next_input(self, ready, remaining):
         """在聆听、用户静音和播放空闲时附下一秒真实音频，绝不替换 PCM。"""
         with self.pipeline.lock:
             now = self.clock()
-            for name in ("pending", "active"):
+            if self._park(self.pending):
+                self.pending = None
+            if self._held and not self._held.cancellation.suspended and not self.pending:
+                self.pending, self._held = self._held, None
+            for name in ("pending", "active", "_held"):
                 job = getattr(self, name)
                 if job and (job.cancellation.is_set() or not self.pipeline.current(job.generation) or now >= job.deadline or not self._memory_current(job)):
                     cancelled = job.cancellation.is_set() or not self.pipeline.current(job.generation)
@@ -242,7 +306,8 @@ class TaskSpeechQueue:
                 job.nonzero |= bool((abs(samples) > 1e-7).any())
                 self.counters["audio_samples"] += len(samples)
                 if job.purpose in {"visual", "greeting"}:
-                    if job.received > 12 * 24000 or len(job.pcm) >= 128:
+                    job.buffered += len(samples)
+                    if job.received > 12 * 24000 or job.buffered > 26 * 24000 or len(job.pcm) >= 128:
                         job.cancellation.set()
                         self.active = None
                         self._notify("failed", job, "speech_audio_mismatch")
@@ -252,7 +317,46 @@ class TaskSpeechQueue:
                 return job.cancellation
             return None
 
-    def event(self, event):
+    @staticmethod
+    def _complete(job, event):
+        """先核对当前组任务回执，文本和音频样本数不一致时不让复听结果替代协议校验。"""
+        count = event.get("audio_samples")
+        return (event.get("state") == "completed" and type(count) is int and count == job.received
+                and count > 0 and job.nonzero and job.transcript == job.text)
+
+    def count_audio(self, event):
+        """在锁内提取当前计数组的只读快照，耗时的声学复听交给锁外的 CPU 工作线程。"""
+        with self.pipeline.lock:
+            job = self._current(event.get("id"))
+            if job and getattr(job.cancellation, "topic", "") == "count" and self._complete(job, event):
+                return job.text, tuple(job.pcm[job.group_start:])
+
+    def _next_group(self, job, *, retry):
+        """每次发送使用独立 ID。重试仅丢弃当前组，保留此前逐组核验通过的 PCM。"""
+        if retry:
+            job.buffered -= job.received
+            del job.pcm[job.group_start:]
+            job.attempts += 1
+            separator = "，" if job.attempts == 1 else "、"
+            job.text = re.sub(r"[，。、]", separator, job.text[:-1]) + "。"
+            self.counters["count_retries"] += 1
+        else:
+            job.text, job.count_tail = job.count_tail[0], job.count_tail[1:]
+            job.group_start = len(job.pcm)
+            job.attempts = 0
+        job.identifier += ":r" if retry else ":n"
+        job.transcript, job.received, job.nonzero = "", 0, False
+        job.deadline = self.clock() + 12
+        self.active = None
+        if not self._park(job):
+            if self.pending and not self.pending.cancellation.is_set():
+                # 复听返回时前台可能已变更，旧计数不能覆盖更近的用户问题。
+                job.cancellation.set()
+                self._notify("failed", job, "speech_busy")
+            else:
+                self.pending = job
+
+    def event(self, event, *, accurate=True):
         """要求准确文字与非静音原生 PCM；完成表示收到全部音频，不代替听感验收。"""
         with self.pipeline.lock:
             job = self._current(event.get("id"))
@@ -261,9 +365,18 @@ class TaskSpeechQueue:
             if event.get("state") == "accepted":
                 self._notify("started", job)
                 return
-            count = event.get("audio_samples")
-            if (event.get("state") == "completed" and type(count) is int and count == job.received
-                    and count > 0 and job.nonzero and job.transcript == job.text):
+            if self._complete(job, event):
+                if accurate is not True:
+                    if accurate is False and job.attempts < 2:
+                        self._next_group(job, retry=True)
+                        return
+                    job.cancellation.set()
+                    self.active = None
+                    self._notify("failed", job, "count_review_failed" if accurate is False else "count_review_missing")
+                    return
+                if job.count_tail:
+                    self._next_group(job, retry=False)
+                    return
                 self._notify("completed", job)
             else:
                 job.cancellation.set()

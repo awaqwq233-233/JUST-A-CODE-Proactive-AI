@@ -134,6 +134,40 @@ def test_reverse_view_uses_three_fixed_terms_and_keeps_a_competing_model(monkeyp
     assert front.queries[0] == first and second in front.queries and back not in front.queries
 
 
+@pytest.mark.parametrize("spoken,first,detail,score,rival,rear,expected", [
+    ("手机", "Xbox 无线手柄", True, .17, .08, False, "手柄"),
+    ("手机", "Xbox 无线手柄", False, .17, .08, False, "手机"),
+    ("手机", "Xbox 无线手柄", True, .17, .14, False, "手机"),
+    ("手机", "Xbox 无线手柄", True, .11, .02, False, "手机"),
+    ("手机", "Xbox 无线手柄", True, .17, .08, True, "手机"),
+    ("手机", "第三方游戏手柄", True, .17, .08, False, "手机"),
+    ("手柄", "苹果 iPhone 手机 图赏", True, .14, .05, False, "手机"),
+    ("手柄", "苹果 iPhone 手机 图赏", False, .14, .05, False, "手柄"),
+    ("手柄", "苹果 iPhone 手机 图赏", True, .14, .12, False, "手柄"),
+    ("耳机", "苹果 iPhone 手机 图赏", True, .14, .05, False, "耳机"),
+])
+def test_misheard_product_only_changes_gallery_with_two_visual_checks(
+        monkeypatch, spoken, first, detail, score, rival, rear, expected):
+    """语音品类和画面冲突时要求强分类和同图版式同时成立，不能仅凭分类宣布型号。"""
+    prompts = [query for _, query, _ in phone_photo._FAMILIES]
+    terms = np.zeros((len(prompts) + len(phone_photo._DETAILS) + 2, 1))
+    terms[prompts.index(first), 0] = score
+    terms[next(i for i, (k, *_) in enumerate(phone_photo._FAMILIES) if k == spoken), 0] = rival
+    terms[-2 if rear else -1, 0] = .18
+    bar = phone_photo.CameraBar(2.21, "银") if detail else None
+    monkeypatch.setattr(phone_photo, "_encoder", lambda: (None, terms))
+    monkeypatch.setattr(phone_photo, "_vision", lambda *args: ["simulated"])
+    monkeypatch.setattr(phone_photo, "_encode", lambda *args: np.ones(1))
+    monkeypatch.setattr(phone_photo, "camera_bar", lambda image: bar)
+    monkeypatch.setattr(phone_photo, "gamepad_queries", lambda image, terms:
+                        tuple(sorted(phone_photo.GAMEPAD_TERMS)) if detail else terms)
+    photo = phone_photo.prepare(b"one", spoken, "")
+    assert photo.kind == expected
+    assert all(phone_photo.allowed_query(q) for q in photo.queries)
+    if spoken != expected:
+        assert photo.queries == (bar.queries() if expected == "手机" else tuple(sorted(phone_photo.GAMEPAD_TERMS)))
+
+
 def thumbnail(i, host=2):
     """构造不需要外网且格式受限的微软缩略图地址。"""
     return f"https://tse{host}.mm.bing.net/th?id=OIP.{i:024d}&pid=15.1"
@@ -265,8 +299,7 @@ def test_close_controllers_name_only_the_common_line(monkeypatch, one, two, fami
     assert choose([(a, .88), (b, .89)]) == (family, "photo_series")
     message = series_message(family)
     assert detail in message and "还分不清" in message
-    monkeypatch.setattr(phone_labels, "_synthesize", lambda text, **kwargs: text)
-    assert phone_labels.spoken_evidence(message) == message
+    assert phone_labels.valid_evidence(message) and phone_labels.readout_text(message) == message
 
 
 @pytest.mark.parametrize("series,first,second,expected", [
@@ -304,9 +337,9 @@ def test_local_no_letters_one_photo_gets_visual_neighbors_only(monkeypatch, mode
             """模拟视觉模型，重复图不能凑足两个独立证据。"""
             scores.append(len(images))
             assert all(item != frame for item in images)
-            return [(.35 if mode == "weak" else .92)] * len(images)
+            return [(.35 if mode == "weak" else .92)] * len(images), None
 
-        return SimpleNamespace(kind="手机", queries=("手机背面",), vector=object(), scores=compare)
+        return SimpleNamespace(kind="手机", queries=("手机背面",), vector=object(), compare=compare, bar=None)
 
     async def resolve(host, port):
         """只读检索入口和固定微软图床。"""
@@ -351,7 +384,7 @@ def test_lost_competitors_cannot_be_reported_as_a_match_or_bad_camera_angle(monk
     stats = Counter()
     rows = [("Sony DualSense", f"s{i}.cn", thumbnail(i)) for i in range(24)]
     photo = SimpleNamespace(kind="手柄", queries=("索尼游戏手柄", "DualSense Edge", "游戏手柄"),
-                            vector=object(), scores=forbidden)
+                            vector=object(), compare=forbidden, bar=None)
 
     async def resolve(host, port):
         """只接通受限的内存响应。"""
@@ -432,42 +465,29 @@ def test_cloud_camera_only_requires_real_image_tool_and_independent_support(monk
     assert answer.search == ("model" if mode == "agreed" else "unverified")
 
 
-@pytest.mark.parametrize("state", ["good", "stopped", "different", "late", "revoked"])
-def test_single_click_pins_exactly_one_frame_and_one_connection(state):
-    """按一次只借用当时一张。重复点击、延迟消费、撤回权限或换连接都不能重发。"""
+@pytest.mark.parametrize("question", ["这是什么型号", "这个手机是哪一款", "查一下这是什么手柄", "帮我拍照查同款"])
+def test_voice_start_pins_one_frame_and_has_no_photo_button(question):
+    """语音入口只在开口时取图，转写完不能另取较新的图，也没有可绕过话轮的按钮接口。"""
+    from src.omni.task_pipeline import TaskPipeline
     client = GatewayClient(phone_usb=True, transcription_enabled=True, consent_web_search=True)
-    frames = [b"newer", b"at-click"]
-    device = SimpleNamespace(preview_photo=frames.pop)
-    client._devices = device
-    assert client.request_photo() and not client.request_photo() and len(frames) == 1
-    guard = client._photo_guard
-    if state == "late":
-        client._pending_photo = (device, b"at-click", 0, guard)
-    elif state == "stopped":
-        client._stop.set()
-    elif state == "revoked":
-        client.consent_web_search = False
-    result = client.take_photo(None if state == "different" else device)
-    if state == "good":
-        assert result == (b"at-click", guard) and not client.request_photo()
-        guard.set()
-        assert client.request_photo() and client.take_photo(device)[0] == b"newer"
-    else:
-        assert not result and guard.is_set()
-    assert not client.take_photo(device)
+    assert not hasattr(client, "request_photo") and not hasattr(PhoneDevices, "preview_photo")
+    pipeline = TaskPipeline(client.callbacks)
+    pipeline.perception_only = pipeline.phone_question_enabled = True
+    pipeline.begin_session()
+    pipeline.segmenter = SimpleNamespace(speech_started_at=7.)
+    calls = []
 
+    def opening(stamp):
+        """把时间戳和采集次数绑定在同一个模拟画面上。"""
+        calls.append(stamp)
+        return b"onset" if len(calls) == 1 else b"later"
 
-def test_stale_preview_and_disabled_photo_never_capture():
-    """授权关、旧预览、断开和上一张仍在处理时都不应访问设备。"""
-    client = GatewayClient(phone_usb=True, transcription_enabled=True)
-    client._devices = SimpleNamespace(preview_photo=forbidden)
-    assert not client.photo_available and not client.request_photo()
-    clock = [1.]
-    devices = PhoneDevices(input_device=None, output_device=None, camera=0, clock=lambda: clock[0])
-    client._devices, client.consent_web_search = devices, True
-    devices._preview_photo = (1., b"frame")
-    assert client.photo_available
-    clock[0] += .51
-    assert not client.request_photo()
-    devices._preview_photo, devices.disconnected = (clock[0], b"recent"), True
-    assert not client.request_photo()
+    pipeline.frame_at = opening
+    sequence = pipeline._phone_started()
+    pipeline.segmenter.speech_started_at = 8.
+    with pipeline.lock:
+        pipeline._activate_phone(question)
+    assert pipeline.take_label_request() == (sequence, pipeline.response_guard, ("model",), b"onset")
+    assert not pipeline.take_label_request() and calls == [7.]
+    assert not pipeline.tasks.qsize()
+    pipeline.invalidate()

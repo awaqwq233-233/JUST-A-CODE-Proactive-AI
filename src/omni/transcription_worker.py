@@ -16,7 +16,9 @@ DEFAULT_MODEL_DIR = Path.home() / ".cache/jac/models/whisper-small"
 TRANSCRIPTION_VOCABULARY = "查询 电池 电量 CPU 内存 Python GitHub Lightroom Classic Safari Word DOCX Excel 文档 停"
 PHONE_VOCABULARY = "物品 牌子 品牌 型号 配色 全景 眼前 颜色 手机 鼠标 停"
 PHONE_PLAYBACK_VOCABULARY = "继续 播报 暂停 停止"
-PHONE_NUMBER_VOCABULARY = "数学 算术 加减乘除 等于几 多少 继续 停止 数数"
+PHONE_NUMBER_VOCABULARY = "数学 算术 加减乘除 等于几 多少 继续 停止 数数 从 数到"
+PHONE_PRODUCT_VOCABULARY = "这是什么 型号 品牌 机型 手柄 手机 什么 哪个"
+PHONE_CONTROL_VOCABULARY = "继续 暂停 停止 数数 继续数 接着数到 不用继续了 不用了 不要 不行 可以 好的"
 
 
 class StableMelProduct:
@@ -54,17 +56,20 @@ def verify_resources(model_dir):
     return directory
 
 
-def decode_segments(model, samples, *, mobile=False, playback_review=False, number_review=False):
-    """手机复核只切换到相互竞争的播放词汇，不注入整句指令或沿用首轮文字。"""
+def decode_segments(model, samples, *, mobile=False, playback_review=False, number_review=False,
+                    product_review=False, control_review=False):
+    """复听只切换到相互竞争的固定词表，不注入目标型号或沿用首轮文字。"""
     words = PHONE_VOCABULARY if mobile else TRANSCRIPTION_VOCABULARY
-    if playback_review:
+    reviews = [vocabulary for enabled, vocabulary in (
+        (playback_review, PHONE_PLAYBACK_VOCABULARY), (number_review, PHONE_NUMBER_VOCABULARY),
+        (product_review, PHONE_PRODUCT_VOCABULARY), (control_review, PHONE_CONTROL_VOCABULARY),
+    ) if enabled]
+    if reviews:
         if not mobile:
-            raise ValueError("播放复核仅限手机转写")
-        words = PHONE_PLAYBACK_VOCABULARY
-    if number_review:
-        if not mobile or playback_review:
-            raise ValueError("数列复核仅限独立手机短句")
-        words = PHONE_NUMBER_VOCABULARY
+            raise ValueError("复听词表仅限手机转写")
+        if len(reviews) != 1:
+            raise ValueError("每次复听只能选择一种词表")
+        words = reviews[0]
     segments, _ = model.transcribe(samples, language="zh", beam_size=2 if mobile else 5,
         temperature=0, condition_on_previous_text=False, vad_filter=False,
         hotwords=words)
@@ -114,9 +119,10 @@ def worker_main(directory, *, mobile=False):
             samples = np.frombuffer(raw, dtype="<f4")
             if not 4800 <= len(samples) <= 192000 or not np.isfinite(samples).all():
                 raise ValueError("Whisper input")
+            hint = ""
             if short and request.get("phone_turn") is True:
                 try:
-                    text = short.decode(samples, controls=request.get("controls") is True)
+                    text, hint = short.turn(samples, controls=request.get("controls") is True)
                 except Exception:
                     short, text = None, ""
                 if text:
@@ -124,7 +130,11 @@ def worker_main(directory, *, mobile=False):
                     continue
             result = decode_segments(model, samples, mobile=mobile,
                                      playback_review=request.get("playback_review") is True,
-                                     number_review=request.get("number_review") is True)
+                                     number_review=request.get("number_review") is True,
+                                     product_review=request.get("product_review") is True,
+                                     control_review=request.get("control_review") is True)
+            if hint and len(result) == 1:
+                result[0]["phone_hint"] = hint
             print(json.dumps({"segments": result}, ensure_ascii=False), flush=True)
     except Exception as error:
         print(json.dumps({"error": type(error).__name__}), flush=True)
@@ -208,9 +218,11 @@ class WhisperProcess:
         self.process.stdin.flush()
         return self._receive(30)
 
-    def transcribe(self, samples, *, playback_review=False, number_review=False):
+    def transcribe(self, samples, *, playback_review=False, number_review=False, product_review=False,
+                   control_review=False):
         """普通转写及停词复核始终使用 Whisper 原始质量指标。"""
-        return self._decode(samples, playback_review=playback_review, number_review=number_review)["segments"]
+        return self._decode(samples, playback_review=playback_review, number_review=number_review,
+                            product_review=product_review, control_review=control_review)["segments"]
 
     def phone_turn(self, samples, *, controls):
         """手机优先返回通过双端语法检查的短句，其他内容保留独立 Whisper 质量回执。"""

@@ -584,6 +584,16 @@ def step_m0(args):
          "from src.omni.phone_web import Product, verify_titles, web_search_note; "
          "web = GatewayClient(phone_usb=True, transcription_enabled=True, consent_web_search=True); "
          "assert web.consent_web_search and '免费网页搜索' in web_search_note({}); "
+         "from src.omni.phone_handset import safe_refinement; "
+         "from src.omni.phone_match import verify_sources; "
+         "from src.omni.phone_native import count_words; "
+         "from src.omni.bailian_prompt import permitted; "
+         "from src.omni.phone_interrupt import RESUME_CUES; "
+         "assert count_words(number_answer('从一数到二十'))[-1] == '二十' and permitted(RESUME_CUES['count']); "
+         "assert safe_refinement('iPhone 18 Pro 银色 实拍') and not safe_refinement('用户原话'); "
+         "rev = GatewayClient(phone_usb=True, transcription_enabled=True, consent_reverse_search=True); "
+         "assert rev.consent_reverse_search and not rev.consent_web_search and not hasattr(rev, 'request_photo'); "
+         "assert label_fields('这是什么型号') == ('model',) and not verify_sources('苹果18Pro', [], '手机').rows; "
          "titles = [dict(title='索尼 WH-1000XM5 耳机', url='https://' + host) "
          "for host in ('one.example', 'two.example')]; "
          "assert verify_titles(Product(code='WH-1000XM5'), titles)[1] == 'model'; "
@@ -717,7 +727,9 @@ def parse_args():
     p.add_argument("--insecure", action="store_true", help="联网下载关闭 SSL 校验（仅可信内网，有中间人风险）")
     p.add_argument("--dry-run", action="store_true", help="只打印将做什么，不改动")
     p.add_argument("--skip-transcription-model", action="store_true", help="跳过仓库外 Whisper 资源，仍安装转写依赖")
-    p.add_argument("--skip-phone-models", action="store_true", help="phone 阶段只装桥接、Vision 与提示音，跳过两个增强模型")
+    p.add_argument("--skip-phone-models", action="store_true", help="跳过手机图像与短句模型，同时跳过依赖短句核验的本地原声预制")
+    p.add_argument("--skip-phone-reverse", action="store_true", help="跳过百度识图的独立浏览器环境，仍可选仅必应")
+    p.add_argument("--skip-phone-voice", action="store_true", help="仅用云端语音或稍后单独预制本地原声")
     p.add_argument("--whisper-model-dir", default=os.environ.get("JAC_WHISPER_MODEL_DIR", os.path.expanduser("~/.cache/jac/models/whisper-small")),
                    help="锁定 Whisper 模型的仓库外目录")
     return p.parse_args()
@@ -727,11 +739,16 @@ def main():
     """主"""
     args = parse_args()
     if args.only == 'phone':
-        from prepare_phone import install
+        from prepare_phone import install, prepare_reverse, prepare_voice
         install(dry_run=args.dry_run)
+        if not args.skip_phone_reverse:
+            prepare_reverse(OFFICIAL_PIP_INDEX if args.no_mirror else (args.mirror or DEFAULT_PIP_INDEX),
+                            dry_run=args.dry_run)
         if not args.skip_phone_models:
             from prepare_phone_models import install as install_phone_models
             install_phone_models(dry_run=args.dry_run)
+            if not args.skip_phone_voice:
+                prepare_voice(dry_run=args.dry_run)
         return
     if args.only == 'separation':
         from prepare_separation import install

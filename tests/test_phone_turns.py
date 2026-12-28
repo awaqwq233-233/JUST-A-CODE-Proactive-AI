@@ -693,7 +693,7 @@ def test_phone_stop_never_matches_a_substring(text):
 
 
 def test_phone_short_arithmetic_queues_in_order(mobile):
-    """旧答仍在生成时，两个简短算式按开口顺序保留，不卡断正在播放的回答。"""
+    """数列尚未合成时，先交付两条插问，按开口顺序回答后才询问是否继续。"""
     pipe = mobile.pipe
     mobile.start(b"first")
     mobile.finish("从一数到二十")
@@ -702,14 +702,17 @@ def test_phone_short_arithmetic_queues_in_order(mobile):
     for question in ("三加五呢？", "6加7呢"):
         mobile.start(b"next")
         mobile.finish(question, overlap=True)
-    assert len(pipe._phone_questions) == 2 and not old.paused
-    old.submitted, old.consumed, old.generating = 24000, 1200, False
+    assert len(pipe._phone_questions) == 1 and old.paused and old.suspended
+    old.submitted, old.generating = 24000, False
     for expected in ("3加5等于8。", "6加7等于13。"):
         pipe.advance_phone()
         _, answer, guard = pipe.take_prepared_reply()
-        assert answer == expected and not old.is_set() and not old.paused
+        assert answer == expected and not old.is_set() and old.paused and not old.consumed
+        assert not pipe.take_resume_offer()
         guard.generating = False
+        guard.submitted = guard.consumed = 1200
     assert not pipe._phone_questions and pipe.tasks.empty()
+    assert pipe.take_resume_offer()[0] == "count" and not pipe.take_resume_offer()
 
 
 @pytest.mark.parametrize("text,answer", [
@@ -751,7 +754,7 @@ def test_native_question_does_not_repeat_the_prompt(mobile, rest, expected):
 
 @pytest.mark.parametrize("outcome", ["stop", "disconnect", "missing", "ready"])
 def test_count_checks_cancellation_after_background_synthesis(monkeypatch, outcome):
-    """模拟慢合成。喊停、断开绝不回流旧声音，系统失败才转原生，成功只交付一次。"""
+    """模拟原声准备较慢。喊停、断开绝不回流旧声音，缺项转同模板实时合成，成功只交付一次。"""
     from src.omni.gateway_client import GatewayClient
     from src.omni.phone_dialogue import PhoneGuard
     client = GatewayClient(phone_usb=True, transcription_enabled=True)
@@ -759,7 +762,7 @@ def test_count_checks_cancellation_after_background_synthesis(monkeypatch, outco
     old.protect()
     spoken, fallback = [], []
     samples = np.ones(24000, dtype=np.float32)
-    client._speech = SimpleNamespace(offer_reply=lambda *args: fallback.append(args), stats=dict)
+    client._speech = SimpleNamespace(offer_reply=lambda *args, handoff: fallback.append((*args, handoff)), stats=dict)
     sink = SimpleNamespace(enqueue_complete_reply=lambda *args: spoken.append(args))
     text = "1、2、3、4、5、6、7、8。"
 
@@ -770,11 +773,11 @@ def test_count_checks_cancellation_after_background_synthesis(monkeypatch, outco
             old.set()
         if outcome == "disconnect":
             client._stop.set()
-        return None if outcome == "missing" else samples
+        return (None if outcome == "missing" else samples), ()
 
-    monkeypatch.setattr(phone_labels, "spoken_count", slow_count)
+    monkeypatch.setattr(client._native, "count_audio", slow_count)
     asyncio.run(client._speak_count((9, text, old), sink))
-    assert fallback == ([("visual:9:short", text, old)] if outcome == "missing" else [])
+    assert fallback == ([("visual:9:short", text, old, True)] if outcome == "missing" else [])
     if outcome == "ready":
         assert len(spoken) == 1 and spoken[0][0] is samples and spoken[0][1] is old
         assert not old.generating and client.stats()["phone_count_samples"] == len(samples)

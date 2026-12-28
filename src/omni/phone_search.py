@@ -13,8 +13,8 @@ from .phone_labels import CUE, SEARCH_FAILED, SEARCH_MISS, label_answer, read_la
 
 MODEL = "qwen4-35b-a3b"
 PATH = "/compatible-mode/v1/responses"
-CONSENT = ("本次手机语音中，问型号、问“这是什么手柄”等具体产品或查同款时，包括点「拍照查同款」，"
-           "若本机没有可靠型号，会把开口或点击时一张照片的中央区域"
+CONSENT = ("本次手机语音中，问型号、问“这是什么手柄”等具体产品或查同款时，"
+           "若本机没有可靠型号，会把开口时一张照片的中央区域"
            "额外发给百炼 Qwen4 图搜图。可能包含旁人或私人物品，可能计费。")
 PROMPT = (
     "给定一张实物照片，必须直接对照片调用一次 image_search 以图搜图。没有文字、商标或型号也要搜。"

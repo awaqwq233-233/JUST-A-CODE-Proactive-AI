@@ -114,7 +114,8 @@ def main(argv=None) -> int:
     parser.add_argument("--bailian-vad", choices=VAD_MODES,
                         help=f"仅供百炼终端会话对照开口检测方式，默认 {DEFAULT_VAD}")
     parser.add_argument("--consent-devices", action="store_true", help="同意使用设备且已戴耳机")
-    parser.add_argument("--consent-cloud", action="store_true", help="同意百炼接收持续音频和开启视频时的开口帧，可能产生费用")
+    parser.add_argument("--consent-cloud", action="store_true",
+                        help="同意百炼接收持续音频和开启视频时的开口帧。手机续播、算式和型号等短句可能另发给百炼合成并计费")
     parser.add_argument("--gui", action="store_true", help="打开工作台，点击启动语音才开启设备")
     parser.add_argument("--url", default="ws://127.0.0.1:8006")
     parser.add_argument("--input-device", type=int)
@@ -122,7 +123,9 @@ def main(argv=None) -> int:
     parser.add_argument("--phone-usb", action="store_true", help="使用 USB 手机后摄和麦克风，播放设备独立选择")
     search = parser.add_mutually_exclusive_group()
     search.add_argument("--consent-web-search", action="store_true",
-                        help="本地手机语音问型号或查同款时，允许向必应发送产品词取图并在 Mac 比对，不上传照片或语音")
+                        help="手机语音问型号或查同款时，允许向必应发送受限产品词取图并在 Mac 比对，不向必应上传照片或语音")
+    search.add_argument("--consent-reverse-search", action="store_true",
+                        help="手机语音问型号或查同款时，允许把开口帧中央区域发给百度识图，并向必应发送受限产品词核对")
     search.add_argument("--consent-image-search", action="store_true",
                         help="百炼手机语音问型号或查同款时，允许额外上传一张开口画面中央区域给百炼图搜图，可能计费")
     parser.add_argument("--camera", type=int, default=0)
@@ -150,8 +153,9 @@ def main(argv=None) -> int:
     parser.add_argument('--memory-dir', type=Path, help='显式隔离记忆目录；文件回放仅指定此项才接入记忆')
     args = parser.parse_args(argv)
     cloud = args.backend == "bailian"
-    if args.consent_web_search and (cloud or args.gui or not args.phone_usb or args.transcription is not True):
-        parser.error("--consent-web-search 仅限本地终端会话，需同时指定 --phone-usb --transcription")
+    if (args.consent_web_search or args.consent_reverse_search) and (
+            args.gui or not args.phone_usb or (not cloud and args.transcription is not True)):
+        parser.error("网页查型号仅限 --phone-usb 终端会话，本地还需指定 --transcription")
     if args.consent_image_search and (not cloud or args.gui or not args.phone_usb):
         parser.error("--consent-image-search 仅限 --backend bailian --phone-usb 终端会话，"
                      "本地请用 --phone-usb --transcription --consent-web-search")
@@ -229,11 +233,13 @@ def main(argv=None) -> int:
             request_camera_permission(args.camera)
     name = "百炼" if cloud else "Gateway"
     kwargs.update(callbacks=ConsoleCallbacks(name), phone_usb=args.phone_usb, consent_devices=True,
+                  consent_reverse_search=args.consent_reverse_search,
                   input_device=args.input_device, output_device=args.output_device, camera=args.camera,
                   video_enabled=video_enabled, session_seconds=args.session_seconds, video_fps=args.fps,
                   mic_gain=args.mic_gain, retry_limit=args.retry_limit)
     if cloud:
         client = BailianClient(settings=settings, consent_cloud=True, consent_image_search=args.consent_image_search,
+                               consent_web_search=args.consent_web_search,
                                vad_mode=args.bailian_vad or DEFAULT_VAD, **kwargs)
     else:
         client = GatewayClient(url=args.url, ref_audio_path=args.voice, consent_web_search=args.consent_web_search,
@@ -271,7 +277,7 @@ def main(argv=None) -> int:
             print(f"\n[{name}] {note}")
     else:
         report["m0_acceptance"] = "user_approved_30min_waived"
-    if args.consent_web_search:
+    if args.consent_web_search or args.consent_reverse_search:
         from .phone_web import web_search_note
         print(web_search_note(report["stats"]))
     elif args.consent_image_search:

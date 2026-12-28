@@ -58,7 +58,6 @@ class VoiceClient:
                                   video_enabled=video_enabled)
         self.device_factory, self.session_seconds, self.retry_limit = device_factory, session_seconds, retry_limit
         self._devices = None
-        self._pending_photo = self._photo_guard = None
         self._thread = self._loop = self._task = None
         self._stop = threading.Event()
         self._ready = threading.Event()
@@ -73,70 +72,14 @@ class VoiceClient:
         with self._lock:
             self._stats.update(counts)
 
-    @property
-    def photo_enabled(self):
-        """只接受当前手机会话已经独立授权的检索方式，设置页开关不能直接授予权限。"""
-        return self.phone_usb and (getattr(self, "consent_web_search", False) is True
-                                   or getattr(self, "consent_image_search", False) is True)
-
-    def _capture_frame(self, devices):
-        """先检查会话与在途请求，再只读取一次当前设备的不可变预览。"""
-        if (not self.photo_enabled or self._stop.is_set() or self._pending_photo
-                or (self._photo_guard and self._photo_guard.recoverable())):
-            return None
-        snapshot = getattr(devices, "preview_photo", None)
-        return snapshot() if snapshot else None
-
-    @property
-    def photo_available(self):
-        """只在有新鲜预览且上一张查图已结束时允许下一次点击。"""
-        return bool(self._capture_frame(self._devices))
-
-    def request_photo(self):
-        """界面点击时立即固定一张内存 JPEG，既不另开摄像头也不在主线程识别。"""
-        from .phone_dialogue import PhoneGuard
-        with self._lock:
-            devices = self._devices
-            image = self._capture_frame(devices)
-            if not image:
-                return False
-            self._photo_guard = PhoneGuard()
-            self._photo_guard.protect(seconds=55)
-            self._pending_photo = (devices, image, time.monotonic(), self._photo_guard)
-            self._stats["phone_photo_clicks"] += 1
-            return True
-
-    def take_photo(self, devices):
-        """会话线程只领一次。旧连接、延迟送达和停止后的请求一律作废。"""
-        if not self._pending_photo:
-            return None
-        with self._lock:
-            pending, self._pending_photo = self._pending_photo, None
-        if not pending:
-            return None
-        owner, image, stamp, guard = pending
-        if (owner is not devices or not self.photo_enabled or self._stop.is_set()
-                or guard.is_set() or time.monotonic() - stamp > 1.):
-            guard.set()
-            return None
-        return image, guard
-
-    def photo_status(self, guard, accepted):
-        """告知界面按钮动作是否被接纳，不伪造用户语音转写或工具回执。"""
-        if not accepted:
-            guard.set()
-        self.callbacks.on_task_event("phone_photo", {"code": "accepted" if accepted else "busy"})
-
     async def _warm_labels(self):
         """在连接建立时并行预热，普通问答和输入设备不等待 Vision。"""
-        from .phone_labels import resume_audio, warm_labels
-        if not self.resume_audio:
-            self.resume_audio = await asyncio.to_thread(resume_audio)
+        from .phone_labels import warm_labels
         status = await warm_labels()
         self.count(**{"phone_warmup_" + status: 1})
 
     def offer_resume(self, devices, offer):
-        """同一声卡排在新答案之后，确认时可以单独撤销提示，不消耗模型请求。"""
+        """将当前语音服务确认过的提示排在新答案后，确认时可以单独撤销。"""
         from .phone_interrupt import RESUME_CUES
         if not offer or self._stop.is_set():
             return
@@ -194,7 +137,7 @@ class VoiceClient:
             self._stats["camera_frames"] += devices.captured_frames
             if self.phone_usb:
                 for name in ("onset_frames", "onset_sharper_frames", "phone_pause_events",
-                             "phone_resume_events", "phone_resume_ms"):
+                             "phone_resume_events", "phone_resume_ms", "phone_count_replayed_samples"):
                     self._stats[name] += getattr(devices, name, 0)
                 self._stats["phone_resume_max_ms"] = max(
                     self._stats["phone_resume_max_ms"], getattr(devices, "phone_resume_max_ms", 0))
@@ -203,9 +146,7 @@ class VoiceClient:
             self._stats["audio_queue_max"] = max(self._stats["audio_queue_max"], devices.audio_queue_max)
             self._stats["playback_queue_max"] = max(self._stats["playback_queue_max"], devices.playback_queue_max)
             self._stats["cleanup_failures"] += not cleaned
-            if self._photo_guard:
-                self._photo_guard.set()
-            self._pending_photo = self._photo_guard = self._devices = None
+            self._devices = None
         if not cleaned:
             raise RuntimeError("采集线程未完整退出")
 

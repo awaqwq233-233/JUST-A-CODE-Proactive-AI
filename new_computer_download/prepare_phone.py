@@ -21,12 +21,43 @@ FILES = LOCK["files"]
 DEST = ROOT / ".cache/phone" / BUNDLE
 
 
+def prepare_reverse(mirror, *, dry_run=False):
+    """只复用锁定的 Playwright 和浏览器，不构建桌面操作组件、不申请权限或打开外部网页。"""
+    if dry_run:
+        print("依据 actions.lock.json 与 requirements-actions.txt 安装独立 Playwright 和 Chrome 或 Chromium。")
+        return
+    if __package__:
+        from .prepare_actions import install_python
+    else:
+        from prepare_actions import install_python
+    install_python(mirror)
+    directory = ROOT / ".cache/actions"
+    versions = json.loads((ROOT / "actions.lock.json").read_text(encoding="utf-8"))["packages"]
+    expected = {item["name"]: item["version"] for item in versions}
+    probe = subprocess.run([directory / "venv/bin/python", "-I", "-B", "-c",
+                            "import json,sys,playwright.async_api; from importlib.metadata import version; "
+                            "print(json.dumps({key: version(key) for key in sys.argv[1:]}))", *expected],
+                           check=True, capture_output=True, timeout=20)
+    if json.loads(probe.stdout) != expected:
+        raise ValueError("浏览器依赖版本与 actions.lock.json 不符")
+    print("手机查图浏览器依赖已就绪，未打开用户浏览器或联网查图")
+
+
+def prepare_voice(*, dry_run=False):
+    """从已配置的本地后端生成固定词表，只有云端配置时不拉起任何本地模型。"""
+    if dry_run:
+        print("已有本地后端配置时，校验或预制手机复刻原声，仅读当前参考音和固定短句。")
+        return
+    python = ROOT / ".cache/m0/venv/bin/python"
+    subprocess.run([python, Path(__file__).with_name("prepare_phone_voice.py"), "--if-configured"],
+                   cwd=ROOT, check=True)
+
+
 def prepare_labels():
     """构建 Vision 小工具，核对合成型号、品类分类、图像比对和固定尺寸解码。"""
     sys.path.insert(0, str(ROOT))
     try:
-        from src.omni.phone_labels import SOURCE, CUE, NO_FRAME_CUE, SEARCH_CUE, asset_dir
-        from src.omni.phone_interrupt import RESUME_CUES
+        from src.omni.phone_labels import SOURCE, asset_dir
     finally:
         sys.path.pop(0)
     if hashlib.sha256(SOURCE.read_bytes()).hexdigest() != LOCK["label_reader_sha256"]:
@@ -35,9 +66,6 @@ def prepare_labels():
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as work:
         binary = Path(work) / "read-labels"
-        cues = {Path(work) / "cue.caf": CUE, Path(work) / "no-frame.caf": NO_FRAME_CUE,
-                Path(work) / "search.caf": SEARCH_CUE}
-        cues.update({Path(work) / f"resume-{topic}.caf": text for topic, text in RESUME_CUES.items()})
         subprocess.run(["/usr/bin/xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "5",
                         "-target", "arm64-apple-macosx14.0",
                         "-module-cache-path", target.parent / "modules", SOURCE, "-o", binary],
@@ -52,16 +80,9 @@ def prepare_labels():
             raise ValueError("Vision 合成型号识别超时，请检查 macOS 图像服务后重试手机安装") from None
         if positive.returncode or not positive.stdout:
             raise ValueError(f"Vision 未读对内置测试型号，识别器退出码 {positive.returncode}")
-        for cue, phrase in cues.items():
-            subprocess.run(["/usr/bin/say", "-v", "Tingting", "-o", cue, "--data-format=LEI16@24000", phrase],
-                           check=True, timeout=15)
-            if not 9600 < cue.stat().st_size < 256000 or cue.read_bytes()[:4] != b"caff":
-                raise ValueError("手机提示音自检失败")
         target.mkdir(exist_ok=True, mode=0o700)
         binary.replace(target / binary.name)
-        for cue in cues:
-            cue.replace(target / cue.name)
-    print("手机标识识别器与本机提示音已准备")
+    print("手机标识识别器已准备")
 
 
 def verify(folder):
@@ -77,7 +98,7 @@ def install(dry_run=False):
     """校验官方或离线归档，在同一文件系统内一次性发布完整安装。"""
     if dry_run:
         print(f"手机桥接 5.0.1（macOS arm64）→ {DEST}；SHA256 {ARCHIVE_SHA}")
-        print("本机 swiftc 构建 Vision 识别器，核对合成型号和同图比对，say 生成识物与续播提示音，不录音或播放。")
+        print("本机 swiftc 构建 Vision 识别器，核对合成型号和同图比对，不录音或播放。")
         return
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise SystemExit("手机桥接当前支持 macOS Apple Silicon")

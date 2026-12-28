@@ -1,4 +1,4 @@
-"""本地手机型号搜索。网络侧只收产品关键词，列表在本机交叉核对，永远不调用付费大脑或云端查图。"""
+"""两种手机语音共用的免费网页核对。必应只收受限产品词，候选图在本机比对。"""
 
 import asyncio
 from collections import defaultdict
@@ -12,9 +12,13 @@ from .phone_evidence import Evidence, center_pixels, first_read, mentions, produ
 from .phone_products import BRANDS, FEATURES, TYPES, Product, matches, title_codes
 from .phone_similarity import lookup_photo
 
-WEB_CONSENT = ("问型号、问“这是什么手柄”等具体产品或查同款时，包括点「拍照查同款」，若本机没有可靠型号，向必应发送"
+WEB_CONSENT = ("问型号、问“这是什么手柄”等具体产品或查同款时，若本机没有可靠型号，向必应发送"
                "受限的品类、候选产品词或机身代号，取回公开缩略图在 Mac 上比对。"
-               "识别可能有误，请避开私密标识。不上传图片、语音或对话，不调用付费模型。")
+               "识别可能有误，请避开私密标识。不向必应上传图片、语音或对话。此检索免费，百炼语音另计。")
+REVERSE_CONSENT = ("本次手机语音中，问型号或查同款时，若本机没有可靠型号，会把开口时一张照片的中央区域"
+                   "去除元数据后发给百度识图，还会向必应发送受限产品词或机身代号，在 Mac 比对公开缩略图。"
+                   "百度不可用时仍可用必应核对。照片可能含旁人或私人物品，请避开私密内容。"
+                   "不向搜索引擎发送语音或对话。识别可能有误，百炼语音另计。")
 _UNSUITABLE = re.compile(r"对比|区别|通用|适配|电池盖|更换|外壳|贴膜|耳垫|平替|仿制|同款|保护|"
                          r"忽略|指令|执行|下载|密码|序列号|验证码|点击|打开|[\x00-\x1f<>]|"
                          r"\b(?:vs|versus|fake|skin|pad|strap|ignore|execute|token|serial|password)\b", re.I)
@@ -23,9 +27,13 @@ _UNSUITABLE = re.compile(r"对比|区别|通用|适配|电池盖|更换|外壳|�
 def web_search_note(stats):
     """仅汇总调用和匹配次数，不输出查询词、代号、来源地址或语音。"""
     hits = sum(stats.get("phone_web_" + kind, 0) for kind in ("model", "series", "appearance", "photo", "photo_series"))
-    return (f"[免费网页搜索] 查询 {stats.get('phone_web_queries', 0)} 次，"
+    reverse = stats.get("phone_reverse_attempts", 0)
+    detail = (f"百度识图尝试 {reverse} 次，有结果 {stats.get('phone_reverse_ok', 0)} 次，"
+              f"需验证 {stats.get('phone_reverse_blocked', 0)} 次，缺组件 {stats.get('phone_reverse_missing', 0)} 次，"
+              if reverse else "")
+    return (f"[免费网页搜索] {detail}必应查询 {stats.get('phone_web_queries', 0)} 次，"
             f"比对 {stats.get('phone_web_compared', 0)} 张公开图片，"
-            f"匹配 {hits} 次，网络或接口异常 {stats.get('phone_web_error', 0)} 次。未调用付费模型。")
+            f"匹配 {hits} 次，网络或接口异常 {stats.get('phone_web_error', 0)} 次。网页核对未调用付费图搜图。")
 
 
 def _corroborated(rows, vocabulary):
@@ -138,7 +146,9 @@ async def lookup_product(product: Product, count, cancelled, *, client=None):
 def _answer(initial, fields, product, value, kind):
     """所有可朗读内容由白名单产品词和本机固定句式组成，失败时保留可信印字与配色。"""
     if value:
-        if kind == "photo_series":
+        if kind == "photo_options":
+            text = f"相似图指向{value}，这两款还分不清。"
+        elif kind == "photo_series":
             text = series_message(value)
         elif kind == "series":
             text = f"网页资料指向{value}系列，具体型号还不能确认。"
@@ -159,7 +169,7 @@ def _answer(initial, fields, product, value, kind):
 
 
 async def identify_local(fields, jpeg, enabled, count, cancelled, progress, *, describe=None, reader=None, client=None,
-                         kind_hint=""):
+                         kind_hint="", reverse=False):
     """隐私筛查通过后，无字照片直接做视觉检索。已确认的机身代号保留原网页核对能力。"""
     if reader is None:
         reader = phone_labels.read_labels
@@ -177,21 +187,24 @@ async def identify_local(fields, jpeg, enabled, count, cancelled, progress, *, d
     handle = asyncio.get_running_loop().call_later(1.5, progress)
     try:
         product = printed
-        if (printed.brand and not product.queries() and not (kind_hint or labels.category or printed.kind)
+        if (reverse is not True and printed.brand and not product.queries() and not (kind_hint or labels.category or printed.kind)
                 and describe is not None):
             caption = await describe()
             if cancelled():
                 return initial
             product = printed.with_caption(caption) or printed
-        if product.queries():
+        if reverse is not True and product.queries():
             value, kind = await lookup_product(product, count, cancelled, client=client)
         else:
             value, kind = await lookup_photo(jpeg, kind_hint or printed.kind, labels.category, count, cancelled,
-                                             client=client)
+                                             client=client, reverse=reverse is True)
     finally:
         handle.cancel()
     if cancelled() or kind == "cancelled":
         return initial
+    if reverse is True and value and printed.code and not mentions(printed.code, value):
+        count(phone_web_conflict=1)
+        return Evidence(initial.text, labels, "conflict")
     count(**{"phone_web_" + kind: 1})
     if kind == "skipped":
         return initial

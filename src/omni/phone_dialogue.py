@@ -121,8 +121,13 @@ _NUMBER = r"[零〇一二两三四五六七八九十百千万点0-9]{1,12}"
 _ARITHMETIC = re.compile(rf"((?:请问|请算|帮我算一下|你能告诉我|能不能告诉我|请告诉我)?({_NUMBER})"
                          rf"(加上?|减去?|乘以?|除以?)({_NUMBER}))"
                          r"(?:(?:等[于余](?:[几幾级級解]|多少)|是多少)[呢啊呀吗嗎]?|呢)")
-_COUNT = re.compile(r"(?:请你|请|你能不能|麻烦你|你)?(?:帮我|给我)?(?:慢慢地?)?从([一二三四五六七八九十零0-9]{1,3})"
-                    r"(?:开始)?数到([一二三四五六七八九十零0-9]{1,3})(?:慢一?点儿?|可以吗|吧)?")
+_COUNT_PREFIX = r"(?:请你|请|你能不能|麻烦你|你)?(?:帮我|给我)?(?:慢慢地?)?"
+_COUNT_SUFFIX = r"(?:慢一?点儿?|可以吗|吧)?"
+_ENDPOINT = r"[一二三四五六七八九十零0-9]{1,3}"
+_COUNT = re.compile(rf"{_COUNT_PREFIX}从({_ENDPOINT})(?:开始)?数到({_ENDPOINT}){_COUNT_SUFFIX}")
+# 只能请求重听，所有语速、数字、否定和操作仍由整句核对。缺首数时必须已经听见完整动作。
+_COUNT_ECHO = re.compile(rf"{_COUNT_PREFIX}(?:[从重同丛]({_ENDPOINT})(?:开始)?(?:数到|塑胶)|"
+                         rf"[从重同丛][移宜以义](?:数到|速较))({_ENDPOINT}){_COUNT_SUFFIX}")
 _REQUEST = re.compile(r"^(?:请你|请|你能不能|你能|能不能|麻烦你)?(?:帮我|给我)?(?:讲个|讲一个|说一个|解释一下|"
                       r"介绍一下|说说|告诉我|回答|算一下|从[0-9一二三四五六七八九十]+数到)")
 
@@ -141,6 +146,52 @@ def number_key(text):
     key = key.translate(str.maketrans({"+": "加", "-": "减", "×": "乘", "÷": "除以", "=": "等于",
                                       "從": "从", "數": "数", "減": "减", "於": "于"}))
     return re.sub(r"^(?:等一下|先等等|等一等|稍等一下|打断一下|我插一句|我问一下|先问你个问题)", "", key)
+
+
+def count_review_key(text):
+    """只构造原音复听的候选，不能直接作为识别结果或触发数列。"""
+    key = re.sub(r"[树术速处處书输竖][到造照]", "数到", number_key(text))
+    return key[:-1] + "十" if key.endswith("树") else key
+
+
+def count_hint(first, scores, replay, new_scores, *, corroboration=None):
+    """两次 CTC 只为 Whisper 提供复听线索，端点位置、置信和速度约束均在整句上核对。"""
+    left, right = count_review_key(first), count_review_key(replay)
+    a, b = _COUNT.fullmatch(left), _COUNT.fullmatch(right)
+    if (not a or not b or len(scores) != len(left) or len(new_scores) != len(right)
+            or not all(0 <= p <= 1 for seq in (scores, new_scores) for p in seq)
+            or ("慢" in left) != ("慢" in right) or not number_answer(right)):
+        return ""
+    for pos in (1, 2):
+        start, end = b.span(pos)
+        strength = min(new_scores[start:end])
+        if not strength >= .60:
+            return ""
+        if a[pos] != b[pos]:
+            start, end = a.span(pos)
+            previous = min(scores[start:end])
+            if previous >= .60 or strength <= previous:
+                return ""
+            if min(new_scores) < .5 or sum(new_scores) < .83 * len(new_scores):
+                # 首遍数字很弱且重听的动词也不清，要求第三遍整句和数字均能独立确认。
+                if (not corroboration or count_review_key(corroboration[0]) != right
+                        or count_hint(replay, new_scores, *corroboration) != right):
+                    return ""
+    return right
+
+
+def corroborated_count(text, hint):
+    """首遍没听清动作时只允许复听已有数字的短句，绝不改动明确的端点、顺序或语速。"""
+    key = count_review_key(text)
+    match = _COUNT.fullmatch(hint) if isinstance(hint, str) and len(hint) <= 24 else None
+    echo = _COUNT_ECHO.fullmatch(key)
+    if not match or not echo or ("慢" in key) != ("慢" in hint):
+        return ""
+    start, end = (_SMALL_NUMBERS.get(value) for value in match.groups())
+    first, last = echo.groups()
+    if _SMALL_NUMBERS.get(last) == end and (_SMALL_NUMBERS.get(first) if first else 1) == start:
+        return number_answer(hint)
+    return ""
 
 
 def number_answer(text):
@@ -234,6 +285,9 @@ class PhoneGuard(threading.Event):
         self.suspended = self.interruptible = False
         self.topic = "reply"
         self.count_sequence = ""
+        self.number_clips = ()
+        self.number_prefix = None
+        self.number_replayed = 0
         self.product_kind = ""
         self.progress = None
         self.visual = self.reviewing = self.generating = False
@@ -245,6 +299,20 @@ class PhoneGuard(threading.Event):
         if answer and "等于" not in answer:
             self.topic = "count"
             self.count_sequence = answer.replace("，", "、")
+
+    def resume_number(self):
+        """同意续数时，补齐被截断的数字开头。词间、收尾和没有精确词界的回复保留原断点。"""
+        if self.topic != "count" or not self.suspended or self.is_set() or not self.number_clips:
+            return
+        for start, clip in self.number_clips:
+            played = self.consumed - start
+            if played <= 0:
+                break
+            # 短促尾音和淡出不重读。暂停在“十七”中间时补上已播的“十”，避免只剩一个“七”。
+            # 24 kHz 下预留末尾 80 毫秒，较短的数最多预留三分之一。
+            if len(clip) - played >= max(1, min(1920, len(clip) // 3)):
+                self.number_prefix = clip[:played]
+                break
 
     def progress_marker(self):
         """给等待提示单独的播放游标。旧提示不能冒充查询结果或在确认继续后补播。"""

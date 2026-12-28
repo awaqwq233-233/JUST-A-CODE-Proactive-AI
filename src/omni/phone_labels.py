@@ -6,10 +6,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
-import tempfile
 import unicodedata
-
-from .phone_interrupt import RESUME_CUES
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path(__file__).with_name("PhoneLabels.swift")
@@ -27,9 +24,8 @@ _FINISH = re.compile(r"[\u4e00-\u9fff]{0,5}[红橙黄绿青蓝紫白灰黑粉金
 
 
 def asset_dir():
-    """安装和运行使用同一份源码摘要，更新识别器或提示语后旧版本不再复用。"""
-    phrases = "\n".join((CUE, NO_FRAME_CUE, SEARCH_CUE, *RESUME_CUES.values()))
-    key = hashlib.sha256(SOURCE.read_bytes() + phrases.encode()).hexdigest()[:20]
+    """识别器按源码摘要隔离，与两种语音服务的音色缓存相互独立。"""
+    key = hashlib.sha256(SOURCE.read_bytes()).hexdigest()[:20]
     return ROOT / ".cache" / "phone" / "labels" / key
 
 
@@ -120,9 +116,9 @@ def _fields(views, sensitive):
     for lines in views:
         if sum(bool(re.match(r"^(?:型号|机型|model)", line.strip(), re.I)) for line in lines) > 1:
             return LabelReading("conflict")
-        if any(re.search(r"(?:序列号|密码|验证码|密钥|身份证|账号|手机号|邮箱|IMEI|serial|password|"
-                         r"\bS/?N\b|\bPIN\b|[0-9]{8,}|\S+@\S+\.\S+)",
-                         unicodedata.normalize("NFKC", line), re.I) for line in lines):
+        scan = unicodedata.normalize("NFKC", " ".join(lines))
+        if re.search(r"序列[号號]|密[码碼钥鑰]|[验驗][证證][码碼]|身份[证證]|[账帳][号號]|手[机機][号號]|[邮郵]箱|"
+                     r"IMEI|serial|password|\bS/?N\b|\bPIN\b|[0-9](?:[\s()‐‑‒–—−-]*[0-9]){7}|\S+@\S+\.\S+", scan, re.I):
             sensitive = True
     printed = [_printed_codes(lines) for lines in views]
     if any(len(group) > 1 for group in printed) or len({code.casefold() for group in printed for code in group}) > 1:
@@ -222,71 +218,13 @@ def matches_labels(text, fields, labels):
     return bool(re.fullmatch(r"(?:(?:标识|标签)上(?:显示|写着)|这是|是)?" + "(?:和)?".join(values), clean))
 
 
-def _read_pcm(path, seconds):
-    """仅接收有限、单声道、24 kHz 的本机合成语音。"""
-    import numpy as np
-    import soundfile as sf
-    try:
-        with sf.SoundFile(path) as clip:
-            if clip.channels == 1 and clip.samplerate == 24000 and 4800 <= len(clip) <= seconds * 24000:
-                pcm = clip.read(dtype="float32")
-                if np.isfinite(pcm).all() and .001 < np.abs(pcm).max() <= 1.:
-                    return pcm
-    except (OSError, ValueError, RuntimeError):
-        pass
-    return None
-
-
-def cue_samples(*, missing_frame=False, searching=False):
-    """只读安装时预制的固定中文提示，播放仍走唯一的可取消声卡队列。"""
-    name = "no-frame.caf" if missing_frame else "search.caf" if searching else "cue.caf"
-    return _read_pcm(asset_dir() / name, 5)
-
-
-def resume_audio():
-    """启动时后台读三条固定续播提示。已有安装缺少提示时只在本机合成。"""
-    result = {}
-    for topic, text in RESUME_CUES.items():
-        pcm = _read_pcm(asset_dir() / f"resume-{topic}.caf", 6)
-        if pcm is None:
-            pcm = _synthesize(text, seconds=6)
-        if pcm is not None:
-            result[topic] = pcm
-    return result
-
-
-def spoken_calculation(text):
-    """仅在插话或会话尾部快速朗读已经核算的两数整算，绝不直接合成用户原话。"""
-    if re.fullmatch(r"\d{1,2}(?:加上?|减去?|乘以?|除以?)\d{1,2}等于负?\d{1,4}。", text):
-        return _synthesize(text, seconds=8)
-    return None
-
-
-def spoken_interruption(text):
-    """仅朗读已由本地问答核对的简短回复，排除控制符、标记语法和过长内容。"""
-    if isinstance(text, str) and re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 ，。！？、,.!?%％-]{1,42}", text):
-        return _synthesize(text)
-    return None
-
-
-def _synthesize(text, *, seconds=12, faster=False):
-    """使用私有临时目录和标准输入合成本机受限短句，不把文字、音频交给另一条网络连接。"""
-    try:
-        with tempfile.TemporaryDirectory(prefix="jac-label-") as work:
-            clip = Path(work) / "answer.caf"
-            command = ["/usr/bin/say", "-v", "Tingting", "-o", clip, "--data-format=LEI16@24000"]
-            if faster:
-                command.extend(["-r", "210"])
-            subprocess.run(command,
-                           input=text.encode("utf-8"), stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, check=True, timeout=4)
-            return _read_pcm(clip, seconds)
-    except (OSError, subprocess.SubprocessError):
-        return None
+def fixed_label_notice(text):
+    """只接受本机预设的缺图、证据不足和网络故障短句，不对用户原话启用快速朗读。"""
+    return text in (CUE, NO_FRAME_CUE, SEARCH_MISS, WEB_FAILED)
 
 
 def needs_code_speech(text):
-    """系统音色保留独立长代号和大写系列的版本尾码，避免把短代际与字母连成英文单词。"""
+    """保留独立长代号和大写系列的版本尾码，避免把短代际与字母连成英文单词。"""
     return bool(re.search(r"(?<![A-Za-z0-9.-])[A-Z]{1,4}(?: ?[0-9]{3,5}|-?[0-9]{4,5}[A-Z]{1,3}[0-9]"
                           r"| ?[0-9]{1,3}[A-Z]|-[A-Z][0-9]{3,5})"
                           r"(?![A-Za-z0-9.-])", text))
@@ -300,25 +238,13 @@ def readout_text(text):
         separator = " 杠 " if dash else " "
         return " ".join(prefix) + separator + digits.translate(str.maketrans("0123456789", "零一二三四五六七八九"))
 
+    text = text.replace("Xbox Wireless Controller", "微软 Xbox 无线手柄")
     return re.sub(r"(?<![A-Za-z0-9.-])([A-Z]{1,4})(-?)([0-9]{2,5})(?![A-Za-z0-9.-])", pronounce, text)
 
 
-def spoken_evidence(text):
-    """百炼原声与证据不符或本地原声来不及派发时，只合成程序组好的短句。"""
-    if (not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 .，。-]{1,100}", text)
-            or (text not in (SEARCH_MISS, SEARCH_FAILED, WEB_FAILED)
-                and not text.startswith(("标识上写着", "画面上读到", "搜到的相似款", "相似图指向", "网页资料指向")))):
-        return None
-    return _synthesize(readout_text(text))
-
-
-def is_long_count(text):
-    """只有本机生成的 8 到 20 项纯整数数列需要绕开原生短答的 12 秒音频上限。"""
-    return bool(re.fullmatch(r"[0-9]{1,2}(?:[，、][0-9]{1,2}){7,19}。", text))
-
-
-def spoken_count(text):
-    """整段合成长数列，避免多次原生合成在数字之间留下数秒空白。"""
-    if not is_long_count(text):
-        return None
-    return _synthesize(text, seconds=26, faster="，" not in text)
+def valid_evidence(text):
+    """两种音色均只朗读本机限定的证据短句，禁止直接朗读网页标题或用户指令。"""
+    return (isinstance(text, str)
+            and (text in (CUE, NO_FRAME_CUE, SEARCH_CUE, SEARCH_MISS, SEARCH_FAILED, WEB_FAILED)
+                 or (text.startswith(("标识上写着", "画面上读到", "搜到的相似款", "相似图指向", "网页资料指向"))
+                     and re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 .，。-]{1,100}", text) is not None)))

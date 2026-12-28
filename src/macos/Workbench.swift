@@ -45,6 +45,11 @@ enum Panel: String, Identifiable {
     var id: String { rawValue }
 }
 
+/// 单选保证本次语音最多只请求一种联网检索授权。
+enum ModelSearch: String, CaseIterable {
+    case reverse, web, image, off
+}
+
 struct Entry: Identifiable {
     let id = UUID()
     let role: String
@@ -68,6 +73,9 @@ final class Workbench: ObservableObject {
     }
     @Published var panel: Panel?
     @Published var config: Fields = [:]
+    // 检索偏好只在界面生效。宿主下发的默认关闭和上次授权均不决定本次选择。
+    @Published var searchChoice: ModelSearch = .reverse
+    private var phoneNotices: Fields = [:]
     @Published var profile: Fields = [:]
     @Published var state: Fields = [:]
     @Published var devices: [Fields] = []
@@ -92,19 +100,43 @@ final class Workbench: ObservableObject {
     private var streaming = false
     private var reading = false
     private var clearNotice: Task<Void, Never>?
-    var cloudVoice: Bool { config.text("omni_backend") == "bailian" }
+    /// 离开百炼时将付费检索切到仅必应，避免改成向另一家服务传图。
+    var cloudVoice: Bool {
+        get { config.text("omni_backend") == "bailian" }
+        set {
+            if !newValue && searchChoice == .image { searchChoice = .web }
+            config["omni_backend"] = newValue ? "bailian" : "gateway"
+        }
+    }
     var phone: Bool { config.flag("gateway_phone_usb") }
     var video: Bool { phone || config.flag("omni_video_enabled") }
-    var webSearch: Bool {
-        phone && !cloudVoice && config.flag("gateway_transcription_enabled") && config.flag("phone_web_search")
+    var canSearch: Bool { phone && (cloudVoice || config.flag("gateway_transcription_enabled")) }
+    /// 隐藏的设置不得产生联网授权或改变传输说明。
+    var searchMode: ModelSearch {
+        guard canSearch, cloudVoice || searchChoice != .image else { return .off }
+        return searchChoice
     }
-    var imageSearch: Bool { phone && cloudVoice && config.flag("phone_image_search") }
+    /// 与 Qt 共用各模式的名称、说明和授权文本。
+    func searchOption(_ mode: ModelSearch) -> Fields { phoneNotices.object(mode.rawValue) }
+    var searchHint: String {
+        searchOption(searchMode).text("hint") + (cloudVoice ? "百炼实时语音仍会接收声音和开口画面。" : "")
+    }
+    /// 等到手机会话已就绪，再提示用户直接说出问题。
+    var conversationHint: String {
+        if phase == "idle" { return cloudVoice || ready ? "戴好耳机，点击「启动语音」" : "先启动本地后端，再启动语音" }
+        guard phase == "live", state.text("state") == "ready" else { return status }
+        return searchMode == .off ? "可以开始说话了" : "对准物品问「这是什么型号？」"
+    }
     /// 绑定当前生效的输入与语音服务，隐藏的检索开关不能改变传输说明。
     var mediaNotice: String {
-        if webSearch { return "本地语音 · 必应仅收产品关键词" }
-        if imageSearch { return "百炼 · 语音、开口帧和图搜图" }
-        if cloudVoice { return video ? "百炼 · 语音与开口帧" : "百炼 · 仅语音" }
-        return "音视频不落盘"
+        switch searchMode {
+        case .reverse: return cloudVoice ? "百炼音画 · 百度识图＋必应" : "本地语音 · 百度识图＋必应"
+        case .web: return cloudVoice ? "百炼音画 · 必应仅收产品词" : "本地语音 · 必应仅收产品词"
+        case .image: return "百炼 · 语音、开口帧和图搜图"
+        case .off:
+            if cloudVoice { return video ? "百炼 · 语音与开口帧" : "百炼 · 仅语音" }
+            return "音视频不落盘"
+        }
     }
     var phase: String { state.text("phase", "idle") }
     var unlocked: Bool { connected && phase == "idle" && !quitting }
@@ -165,6 +197,8 @@ final class Workbench: ObservableObject {
         switch kind {
         case "setup":
             config = data.object("config")
+            if !cloudVoice && searchChoice == .image { searchChoice = .web }
+            phoneNotices = data.object("phoneNotices")
             profile = data.object("profile")
             connected = true
             send("devices")
@@ -246,23 +280,41 @@ final class Workbench: ObservableObject {
         send("brain", ["model":model, "consent":index > 0])
     }
 
-    /// 每次单独确认云端音画授权，模型选择不代替设备授权。
+    /// 只有用户确认本次会话需要的所有传输后，才把启动命令交给宿主。
     func toggleVoice() {
         if phase != "idle" { send("stop"); return }
         guard unlocked else { return }
-        let picture = phone ? "手机画面仅在本机和百炼都检测到这次开口时尝试发送一张。旁人讲话也可能触发。" :
-            (video ? "检测到说话时还会尝试发送一张开口画面。" : "摄像头已关闭。")
-        if cloudVoice && !confirm("启动百炼实时语音？",
-            "麦克风音频将持续发送到百炼，可能产生费用。" + picture + "请戴好耳机。停止语音后结束传输。", "同意并启动") { return }
+        if let request = voiceRequest(authorize: { confirm($0, $1, $2) }) {
+            clearNotice?.cancel()
+            notice = ""
+            send("start", request)
+        }
+    }
+
+    /// 固定本次选择，分别确认百炼音画与一种检索方式，取消时不产生启动参数。
+    func voiceRequest(authorize: (String, String, String) -> Bool) -> Fields? {
         var values = config
-        if webSearch && !confirm("本次允许免费网页搜索？",
-            "问型号、问「这是什么手柄」等具体产品或查同款时，包括点「拍照查同款」，若本机没有可靠型号，会向必应发送受限的品类、候选产品词或代号，取回公开图在 Mac 比对。识别可能有误，请避开私密信息。不上传照片、语音或对话，不调用付费模型。", "允许本次搜索") { return }
-        if imageSearch && !confirm("本次允许百炼图搜图？",
-            "问型号、问「这是什么手柄」等具体产品或查同款时，包括点「拍照查同款」，若本机没有可靠型号，会把开口或点击时一张照片的中央区域额外发给百炼 Qwen4 检索。可能包含旁人或私人物品，可能计费。", "允许本次检索") { return }
-        values["phone_web_search"] = webSearch
-        values["phone_image_search"] = imageSearch
+        let cloud = cloudVoice, mode = searchMode
+        let picture = phone ? phoneNotices.text("cloud") :
+            (video ? "检测到说话时还会尝试发送一张开口画面。" : "摄像头已关闭。")
+        let notice = searchOption(mode)
+        if (cloud && picture.isEmpty) || (mode != .off && (notice.text("title").isEmpty || notice.text("body").isEmpty)) {
+            toast("缺少本次授权说明，请重新启动工作台。")
+            return nil
+        }
+        let action = mode == .off ? "同意并启动" : "同意并继续"
+        if cloud && !authorize("启动百炼实时语音？",
+            "麦克风音频将持续发送到百炼，可能产生费用。" + picture + "请戴好耳机。停止语音后结束传输。", action) { return nil }
+        if mode != .off && !authorize(notice.text("title"), notice.text("body"), "允许本次检索") {
+            toast("已取消启动。可在「设置 → 问型号时」改选搜索方式。")
+            return nil
+        }
+        values["phone_reverse_search"] = mode == .reverse
+        values["phone_web_search"] = mode == .web
+        values["phone_image_search"] = mode == .image
         for name in ["gateway_input_device", "gateway_output_device"] where values[name] as? Int == -1 { values[name] = NSNull() }
-        send("start", ["config":values, "consent":cloudVoice, "imageConsent":imageSearch, "webConsent":webSearch])
+        return ["config":values, "consent":cloud, "reverseConsent":mode == .reverse,
+                "webConsent":mode == .web, "imageConsent":mode == .image]
     }
 
     /// 在没有本机目录配置时引导用户选择安装位置。

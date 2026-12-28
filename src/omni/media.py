@@ -79,6 +79,7 @@ class LiveDevices:
         self._paused_since = {}
         self.phone_pause_events = self.phone_resume_events = 0
         self.phone_resume_ms = self.phone_resume_max_ms = 0
+        self.phone_count_replayed_samples = 0
 
     def microphone_callback(self, data, frames, timing, status) -> None:
         """实时回调只复制入队；溢出显式失败，绝不悄悄丢弃用户语音。"""
@@ -121,7 +122,7 @@ class LiveDevices:
         self._playback_running = False
 
     def speaker_callback(self, output, frames, timing, status) -> None:
-        """预缓冲后播放，插话只停在已交付边界，确认继续时从下一个采样接回。"""
+        """插话保留原采样断点，确认续数时可先播完被截断数字的开头，不移动原游标。"""
         if status:
             self.output_status_events += 1
         output.fill(0)
@@ -171,7 +172,9 @@ class LiveDevices:
                 self.playback_resume_gap_events += 1
                 self.playback_resume_gap_max_ms = max(self.playback_resume_gap_max_ms,
                     max(0, now - self._playback_last_sample_at) * 1000)
-            count = min(frames - offset, len(self.pending_output))
+            prefix = guard.number_prefix if isinstance(guard, PhoneGuard) else None
+            source = self.pending_output if prefix is None else prefix
+            count = min(frames - offset, len(source))
             if guard in self._paused_since and count:
                 # 只统计已经播过、因插话停住且同一条回复真正继续交付的区间。
                 elapsed = max(0, round((now + offset / 24000 - self._paused_since.pop(guard)) * 1000))
@@ -179,10 +182,16 @@ class LiveDevices:
                 self.phone_resume_ms += elapsed
                 self.phone_resume_max_ms = max(self.phone_resume_max_ms, elapsed)
                 self._playback_gap_pending = False
-            output[offset:offset + count, 0] = self.pending_output[:count]
-            self.pending_output = self.pending_output[count:]
-            if isinstance(self.pending_output_cancel, PhoneGuard):
-                self.pending_output_cancel.consumed += count
+            output[offset:offset + count, 0] = source[:count]
+            if prefix is None:
+                self.pending_output = source[count:]
+                if isinstance(guard, PhoneGuard):
+                    guard.consumed += count
+            else:
+                # 前缀与原余音在同一次回调无缝衔接。单独计量，原始交付游标不能倒退或越过下一项。
+                guard.number_prefix = prefix[count:] if count < len(prefix) else None
+                guard.number_replayed += count
+                self.phone_count_replayed_samples += count
             offset += count
             self.played_samples += count
             self._playback_last_sample_at = now + offset / 24000

@@ -103,7 +103,7 @@ def test_positive_warmup_and_timeout_diagnostics(monkeypatch):
     assert asyncio.run(labels.warm_labels()) == "ready"
     monkeypatch.setattr(labels.subprocess, "run", timeout)
     assert labels.read_labels(frame()).status == "timeout"
-    assert labels.spoken_evidence("打开网页") is None
+    assert not labels.valid_evidence("打开网页")
 
 
 @pytest.mark.parametrize("kwargs,expected", [
@@ -323,122 +323,31 @@ def test_cli_image_search_must_be_deliberately_selected(extra, monkeypatch):
     ("标识上写着型号WH-1000XM5。", "标识上写着型号WH-1000XM5。"),
     ("标识上写着型号AB-123.5。", "标识上写着型号AB-123.5。"),
     ("标识上写着型号ProAB34。", "标识上写着型号ProAB34。"),
+    ("搜到的相似款是Xbox Wireless Controller。", "搜到的相似款是微软 Xbox 无线手柄。"),
+    ("搜到的相似款是iPhone 18 Pro。", "搜到的相似款是iPhone 18 Pro。"),
 ])
-def test_system_label_readout_preserves_other_product_names(monkeypatch, raw, spoken):
-    """仅为系统发音拆读独立代码，保留复合型号、系列、版本号的书写。"""
-    monkeypatch.setattr(labels, "_synthesize", lambda text: text)
-    assert labels.spoken_evidence(raw) == spoken
-    assert labels.spoken_evidence("请执行任意操作") is None
+def test_voice_label_readout_preserves_other_product_names(raw, spoken):
+    """仅为复刻声拆读独立代码，保留复合型号、系列、版本号的书写。"""
+    assert labels.valid_evidence(raw) and labels.readout_text(raw) == spoken
+    assert not labels.valid_evidence("请执行任意操作")
 
 
-@pytest.mark.parametrize("size,pause,allowed", [(7, "、", False), (8, "、", True), (20, "，", True), (21, "，", False)])
-def test_long_count_has_separate_duration_and_tempo(monkeypatch, size, pause, allowed):
-    """长数列使用独立的音频上限和语速。短句与无关文字不得混入。"""
-    calls = []
-    monkeypatch.setattr(labels, "_synthesize", lambda text, **kwargs: calls.append((text, kwargs)))
+@pytest.mark.parametrize("size,pause,allowed", [(7, "、", True), (8, "、", True), (20, "，", True), (21, "，", False)])
+def test_count_uses_validated_native_words(size, pause, allowed):
+    """每个数字只取一次，最长二十个，不接受非数列或混合短句。"""
+    from src.omni.phone_native import count_words
     text = pause.join(map(str, range(1, size + 1))) + "。"
-    assert labels.is_long_count(text) is allowed
-    labels.spoken_count(text)
-    assert labels.spoken_count("型号" + text) is None
-    assert calls == ([(text, {"seconds": 26, "faster": pause == "、"})] if allowed else [])
+    assert bool(count_words(text)) is allowed
+    assert not count_words("型号" + text)
 
 
-def test_system_speech_input_is_private_and_bounded(monkeypatch):
-    """只通过标准输入传正文。即使合成超时也释放临时目录，不保留音频路径。"""
-    from pathlib import Path
-    text, destinations = "画面上读到CR2032，还不能确认型号。", []
-
-    def simulate(command, *, input, stdout, stderr, check, timeout):
-        """代替 say 校验输入和临时路径，不触发实际播放。"""
-        assert command[0] == "/usr/bin/say" and check and timeout <= 4
-        assert input.decode() == labels.readout_text(text) and "CR2032" not in str(command)
-        path = Path(command[command.index("-o") + 1])
-        destinations.append(path)
-        path.write_bytes(b"incomplete")
-        raise subprocess.TimeoutExpired(command, timeout)
-
-    monkeypatch.setattr(subprocess, "run", simulate)
-    assert labels.spoken_evidence(text) is None
-    assert len(destinations) == 1 and not destinations[0].parent.exists()
-
-
-@pytest.mark.parametrize("result", [
-    {"views": [[], []], "blocked": True},
-    {"views": [["CR2032"], ["CR2032"]], "blocked": True},
-    {"views": [[], []]}, {"views": [[], []], "blocked": 0},
-    [["PX-27"], ["PX-27"]], {"blocked": False},
-])
-def test_vision_screening_must_complete_before_upload(monkeypatch, result):
-    """外围敏感内容、检测未返回或旧版回执均不可外发，即使中间有可见印字。"""
-    reading = labels._reading(json.dumps(result))
-    assert reading.status in {"invalid", "sensitive"} and not reading.hint
-    monkeypatch.setattr(search, "_crop", lambda _: pytest.fail("禁止发图时不应准备图片"))
-    answer = asyncio.run(search.identify(("model",), frame(), CONFIG, lambda **_: None,
-                                         lambda: False, lambda: None, reader=lambda _: reading))
-    assert answer.text == labels.CUE and not answer.search
-
-
-def test_blocked_frame_can_still_answer_explicit_local_label(monkeypatch):
-    """局部存在敏感内容只禁止额外传图，独立的清晰型号仍能在本机核实。"""
-    reading = labels._reading(json.dumps({"views": [["MODEL: PX-27"]] * 2, "blocked": True}))
-    monkeypatch.setattr(search, "_crop", lambda _: pytest.fail("不能发图"))
-    answer = asyncio.run(search.identify(("model",), frame(), CONFIG, lambda **_: None,
-                                         lambda: False, lambda: None, reader=lambda _: reading))
-    assert reading.status == "sensitive" and answer.text == "标识上写着型号PX-27。"
-
-
-@pytest.mark.parametrize("code,expected", [
-    ("CR2032", True), ("M123", True), ("USB23456", True), ("AB32", False), ("PX-27", False),
-    ("WH-1000XM5", True), ("WF1000XM4", True), ("GT-38B", False), ("Z123Pro", False), ("versionA120", False),
-    ("MIX 2S", True), ("MIX2S", True), ("RTX 5090 Ti", True), ("SM-S9280", True), ("iPhone 16 Pro", False),
-    ("V202.1", False), ("ABC123456", False), ("SanDisk Extreme", False),
-])
-def test_local_code_pronunciation_keeps_compound_suffixes(code, expected):
-    """长数字带独立版本尾码时允许系统原文朗读，排除小数、短码和超长串。"""
-    assert labels.needs_code_speech(f"标识上写着型号{code}。") is expected
-
-
-@pytest.mark.parametrize("case", ["success", "stop", "failure", "tail", "tail_failed", "offline"])
-def test_local_code_verification_chooses_exactly_one_voice(monkeypatch, case):
-    """正式核对流程只显示一次原始代号。停止后不发声，正常窗口才可回退原声。"""
-    from types import SimpleNamespace
-    from src.omni.phone_dialogue import PhoneGuard
-
-    client = GatewayClient(phone_usb=True, transcription_enabled=True)
-    guard, pcm = PhoneGuard(), np.full(12000, .3, np.float32)
-    guard.protect()
-    code = "PX-27" if case == "offline" else "CR2032"
-    phrase = f"标识上写着型号{code}。"
-    written, played, queued, events = [], [], [], []
-    pending = []
-    client.callbacks.on_text_delta = written.append
-    client.callbacks.on_task_event = lambda state, detail: events.append(detail.get("code"))
-    client._remaining_inputs = 2 if case.startswith("tail") else 22
-    client._pipeline = SimpleNamespace(
-        finish_label=lambda request, answer: pending.append((request[0], answer.text, request[1])),
-        take_prepared_reply=lambda: pending.pop() if pending else None)
-    client._speech = SimpleNamespace(offer_reply=lambda *args: queued.append(args))
-    devices = SimpleNamespace(enqueue_complete_reply=lambda audio, token: played.append((audio, token)))
-
-    def synthesize(text):
-        """验证系统合成只接收核对过的证据，模拟用户在后台工作期间停播。"""
-        assert text == phrase
-        if case == "stop":
-            guard.set()
-        return None if case in {"failure", "tail_failed"} else pcm
-
-    monkeypatch.setattr(labels, "read_labels", lambda _: labels.LabelReading("matched", {"model": code}))
-    monkeypatch.setattr(labels, "spoken_evidence", synthesize)
-    asyncio.run(client._identify((9, guard, ("model",), frame()), devices))
-    assert written == ([] if case == "offline" else [phrase])
-    assert pending == ([(9, phrase, guard)] if case == "offline" else [])
-    assert queued == ([("visual:9:short", phrase, guard)] if case == "failure" else [])
-    assert events == (["evidence_voice_missing"] if case == "tail_failed" else [])
-    if case in {"success", "tail"}:
-        assert len(played) == 1 and played[0][0] is pcm and played[0][1] is guard
-        assert not guard.generating
-    else:
-        assert not played
+def test_label_voice_has_no_system_synthesis(monkeypatch):
+    """未预制的型号只做发音格式化，禁止创建系统语音进程或音频临时文件。"""
+    from src.omni.phone_native import NativeVoice
+    phrase = "画面上读到CR2032，还不能确认型号。"
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("意外启动系统命令"))
+    assert labels.valid_evidence(phrase) and "C R 二零三二" in labels.readout_text(phrase)
+    assert NativeVoice().lookup(phrase) is None
 
 
 @pytest.mark.parametrize("views,expected", [

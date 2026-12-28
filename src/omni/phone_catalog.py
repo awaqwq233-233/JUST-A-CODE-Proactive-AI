@@ -4,7 +4,7 @@ import re
 import unicodedata
 
 from .phone_evidence import ACCESSORY, mentions
-from .phone_products import title_codes
+from .phone_products import BRANDS, TYPES, matches, title_codes
 
 _BAD = re.compile(
     r"适配|通用|配对|外壳|保护|支架|贴膜|摇杆帽|充电座|维修|拆解|硅胶套|耳垫|替代|平替|仿制|"
@@ -21,7 +21,7 @@ _PAD_NAMES = (
     ("Xbox Elite Series 2", r"xbox\s*elite\s*(?:(?:wireless\s*)?controller\s*)?[- ]*series\s*2|"
                             r"xbox\s*精英(?:无线)?手柄\s*(?:二|2)代"),
     ("Xbox Wireless Controller", r"xbox\s*wireless\s*controller|xbox\s*series\s*[xs]?\s*(?:无线)?手柄|"
-                                 r"xbox\s*(?:新型)?无线手柄"),
+                                 r"xbox\s*(?:新型)?无线(?:蓝牙)?手柄"),
     ("Xbox 360", r"xbox\s*360\s*(?:无线|有线|wireless)?\s*(?:controller|手柄)"),
     ("Steam Controller", r"steam\s*controller"),
     ("ROG 雷切 Pro", r"(?:ROG\s*)?(?:雷切|raikiri)\s*pro"),
@@ -113,10 +113,15 @@ def named_model(title, kind=""):
     if _BAD.search(title) or ACCESSORY.search(title):
         return ""
     controllers, phones = _controllers(title), set(_phones(title))
-    if (kind == "手机" and controllers) or (kind == "手柄" and phones):
+    if (controllers and kind and kind != "手柄") or (phones and kind and kind != "手机"):
+        return ""
+    if phones and re.search(r"耳机|耳塞|充电器|电池|数据线|皮套|镜头膜|手机套|防摔|钢化膜|"
+                            r"\b(?:earbuds|headphones|power bank|battery|screen protector)\b", title, re.I):
         return ""
     models = controllers | phones
-    if not models and kind and kind not in {"手机", "手柄"} and kind in title:
+    # 中英文同类目可以互证新代号，跨品牌、套装或没有明确类目的标题不用于推断。
+    if (not models and kind and kind not in {"手机", "手柄"}
+            and matches(TYPES, title) == {kind} and len(matches(BRANDS, title)) <= 1):
         models = {code for code in title_codes(title) if mentions(code, title)}
     return next(iter(models)) if len(models) == 1 else ""
 
@@ -145,4 +150,6 @@ def series_message(name):
     """说明哪一处差异仍缺证据，避免把标准款和同名系列混在一起。"""
     detail = {"Sony DualSense": "标准版和 Edge 版还分不清", "Xbox 手柄": "标准版和精英版还分不清",
               "Nintendo Switch 手柄": "两代 Pro 手柄还分不清"}
+    if re.fullmatch(r"iPhone [0-9]{2} Pro", name):
+        return f"相似图指向{name}系列，Pro 和 Pro Max 还分不清。"
     return f"相似图指向{name}系列，{detail.get(name, '具体型号还不能确认')}。"

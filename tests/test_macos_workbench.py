@@ -106,29 +106,86 @@ def test_native_locked_routes_and_voice_events(host):
     assert events == [('user','测试原话'),('delta','回复'),('end',None)]
 
 
-def test_native_camera_button_uses_current_authorized_client(host):
-    """原生管道只发送一次动作，界面不得提供任意文件、授权另一条通路或复用旧连接。"""
-    from types import SimpleNamespace
+def test_native_voice_search_receives_current_consent_texts(host, monkeypatch):
+    """原生与 Qt 复用检索服务说明，首次握手不预先同意任何检索。"""
+    from src.omni import phone_search, phone_web
     instance, events = host
-    runtime, clicks = instance.runtime, []
+    monkeypatch.setattr(instance, "background", lambda _: None)
+    instance.command({"cmd": "hello"})
+    kind, setup = events[0]
+    assert kind == "setup"
+    assert not any(setup["config"][name] for name in (
+        "phone_web_search", "web_search_consent", "phone_image_search", "image_search_consent",
+        "phone_reverse_search", "reverse_search_consent"))
+    notices = setup["phoneNotices"]
+    assert notices["web"]["body"] == phone_web.WEB_CONSENT and notices["image"]["body"] == phone_search.CONSENT
+    assert notices["reverse"]["body"] == phone_web.REVERSE_CONSENT
+    assert "音色" in notices["cloud"] and "计费" in notices["cloud"]
+    assert "拍照查同款" not in str(notices)
+
+
+@pytest.mark.parametrize("cloud,mode", [
+    (False, "reverse"), (False, "web"), (True, "reverse"), (True, "web"), (True, "image"),
+])
+def test_native_voice_search_requires_fresh_permissions(host, monkeypatch, cloud, mode):
+    """界面选择不能替代授权，云端免费检索不依赖本地转写，重启不沿用上次授权。"""
+    instance, _ = host
+    if cloud:
+        bailian_config.BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "dummy-private").save()
+    changes = dict(omni_backend="bailian" if cloud else "gateway", gateway_phone_usb=True,
+                   gateway_transcription_enabled=not cloud, bailian_consent=True)
+    modes = ("reverse", "web", "image")
+    for name in modes:
+        changes[f"phone_{name}_search"] = name == mode
+        changes[f"{name}_search_consent"] = True
+    approved = {f"{mode}_consent": True}
+    for name in modes:
+        if name != mode:
+            with pytest.raises(ValueError):
+                settings_for_start(instance.config, changes, MODEL, cloud, **{f"{name}_consent": True})
+    with pytest.raises(ValueError):
+        settings_for_start(instance.config, changes, MODEL, cloud, **{f"{mode}_consent": 1})
+    if cloud:
+        with pytest.raises(ValueError):
+            settings_for_start(instance.config, changes, MODEL, False, **approved)
+    cfg = settings_for_start(instance.config, changes, MODEL, cloud, **approved)
+    assert all(getattr(cfg, f"{name}_search_consent") is (name == mode) for name in modes)
+    with pytest.raises(ValueError):
+        settings_for_start(cfg, changes, MODEL, cloud)
+    with pytest.raises(ValueError, match="单独"):
+        settings_for_start(cfg, changes, MODEL, cloud, reverse_consent=True, web_consent=True)
+    with pytest.raises(ValueError):
+        settings_for_start(cfg, dict(changes, phone_reverse_search=True, phone_web_search=True), MODEL, cloud, **approved)
+    # 走实际的 Swift 消息字段和宿主分派，截住请求设备和建立网络连接前的最后一步。
+    starts = []
+    monkeypatch.setattr(instance, "start", lambda: starts.append(instance.config))
+    instance.backend.state = "external"
+    packet = dict(cmd="start", config=changes, consent=cloud)
+    with pytest.raises(ValueError):
+        instance.command(packet)
+    packet[mode + "Consent"] = True
+    instance.command(packet)
+    instance.start_thread.join(timeout=2)
+    assert starts == [cfg]
+
+
+def test_native_preview_no_longer_accepts_capture_commands(host):
+    """原生管道即使收到旧版点击指令，也不能读取图像或触发检索。"""
+    instance, events = host
+    runtime = instance.runtime
     instance.config.gateway_phone_usb = True
     instance.encoding = True
     client = SimpleNamespace(stats=lambda: {}, get_latest_mic_level=lambda: 0., playing_now=lambda: False,
-                             photo_enabled=True, photo_available=True, request_photo=lambda: clicks.append(1) or True,
+                             photo_enabled=True, photo_available=True, request_photo=lambda: pytest.fail("触发了旧检索"),
                              stop=lambda: None)
     runtime.omni_client = client
     runtime.running, runtime.state = True, "ready"
-    instance.command({"cmd": "photo"})
-    assert not clicks and events[-1][0] == "error"
     instance.phase = "live"
     instance.update()
-    assert instance.last_state["canCapture"]
+    assert "canCapture" not in instance.last_state and not hasattr(runtime, "capture_product")
+    events.clear()
     instance.command({"cmd": "photo"})
-    assert clicks == [1]
-    client.photo_enabled = client.photo_available = False
-    instance.update()
-    instance.command({"cmd": "photo"})
-    assert clicks == [1] and not instance.last_state["canCapture"] and events[-1][0] == "error"
+    assert not events
     runtime.omni_client, runtime.running = None, False
 
 

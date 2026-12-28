@@ -70,14 +70,15 @@ struct Preferences: View {
                     TextField("本机 Gateway", text: model.binding("gateway_url", ""))
                     Button("后端路径设置") { model.panel = .backend }.disabled(model.state.flag("owned"))
                 }
-                if model.phone && model.cloudVoice {
-                    Toggle("用百炼图搜图查同款", isOn: model.binding("phone_image_search", false))
-                    Text("每次启动单独确认。问型号或点「拍照查同款」时可额外上传一张照片的中央区域，可能计费。")
-                        .foregroundStyle(.secondary)
-                } else if model.phone && model.config.flag("gateway_transcription_enabled") {
-                    Toggle("用免费网页搜索查同款", isOn: model.binding("phone_web_search", false))
-                    Text("每次启动单独确认。问型号或点「拍照查同款」时用产品词向必应取图，照片留在 Mac 比对。")
-                        .foregroundStyle(.secondary)
+                if model.canSearch {
+                    Picker("问型号时", selection: $model.searchChoice) {
+                        ForEach(ModelSearch.allCases, id: \.self) { mode in
+                            if mode != .image || model.cloudVoice {
+                                Text(model.searchOption(mode).text("label")).tag(mode)
+                            }
+                        }
+                    }
+                    Text(model.searchHint).foregroundStyle(.secondary)
                 }
                 number("会话轮换（秒）", "gateway_session_seconds", 5...240)
                 number("异常重连次数", "gateway_retry_limit", 0...10)

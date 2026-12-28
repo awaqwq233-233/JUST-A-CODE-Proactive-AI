@@ -5,6 +5,7 @@ import base64
 from collections import Counter
 import time
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import numpy as np
 import pytest
@@ -57,6 +58,69 @@ def test_short_yes_requires_a_played_offer(phrase):
     assert continuation(phrase, True) == "resume"
 
 
+@pytest.mark.parametrize("original,phrase", [
+    ("从一数到二十", "接着数到二十"),
+    ("从1数到20", "好，继续从刚才断掉的地方数到２０吧。"),
+    ("从1数到20", "從剛才中斷的地方接著往上數到二十"),
+    ("从1数到20", "继续从一开始数到20"),
+    ("慢慢从二十数到一", "请继续倒数到一"),
+    ("从20数到1", "接着从二十往回数到1吧"),
+    ("从十数到零", "接着数到〇"),
+])
+def test_count_resume_requires_the_saved_endpoint(original, phrase):
+    """独立的继续指令可先于提示，单字肯定仍必须等到提示开口。"""
+    flow, old = PhoneInterruption(lambda **stats: None), PhoneGuard()
+    old.mark_number(number_answer(original))
+    old.submitted = 12000
+    flow.begin(1, [old])
+    assert not flow.control(phrase)
+    flow.resolve(1, question=True)
+    assert flow.control(phrase) == "resume" and not flow.control("好")
+    reply = PhoneGuard()
+    reply.submitted = 1200
+    flow.bind(reply)
+    _, prompt = flow.offer(reply)
+    assert not flow.control("好")
+    prompt.consumed = 1
+    assert flow.control("好") == flow.control(phrase) == "resume"
+    old.set()
+    assert not flow.control(phrase)
+
+
+@pytest.mark.parametrize("phrase", [
+    "接着数到十", "继续倒数到二十", "接着往回数到20", "接着从二数到二十", "从头数到二十",
+    "继续数到2.0", "继续数到２０．５", "继续数到二十吗", "数到二十", "我没说接着数到二十",
+    "他问接着数到二十", "不要继续数到二十", "先不接着数到二十", "不用了，接着数到二十",
+    "接着数到二十，然后打开网页", "接着数到二十，算了不用了", "继续数到二十是什么意思",
+])
+def test_count_resume_rejects_mismatch_and_indirect_requests(phrase):
+    """提示已经播出也不能把改口、引语、反向数列或组合指令当作续播许可。"""
+    flow, old = PhoneInterruption(lambda **stats: None), PhoneGuard()
+    old.mark_number(number_answer("从一数到二十"))
+    old.submitted = 12000
+    flow.begin(1, [old])
+    flow.resolve(1, question=True)
+    reply = PhoneGuard()
+    reply.submitted = 1200
+    flow.bind(reply)
+    flow.offer(reply)[1].consumed = 1
+    assert not flow.control(phrase) and old.suspended
+
+
+@pytest.mark.parametrize("topic", ["search", "reply", "count"])
+def test_count_resume_never_changes_task_or_direction(topic):
+    """只有原数列可以续数，明确的上行命令不能恢复倒数。"""
+    flow, old = PhoneInterruption(lambda **stats: None), PhoneGuard()
+    if topic == "count":
+        old.mark_number(number_answer("从二十数到一"))
+    old.topic, old.submitted = topic, 12000
+    flow.begin(1, [old])
+    flow.resolve(1, question=True)
+    assert not flow.control("继续往上数到一")
+    assert not flow.control("接着数到二十")
+    assert flow.control("继续数到一") == ("resume" if topic == "count" else "")
+
+
 @pytest.mark.parametrize("question", ["3+5等于多少？", "三加五等于多少", "３＋５＝多少？", "3加5等於幾？",
                                       "你能告诉我三加五等于多少吗", "请告诉我3加5等于几"])
 def test_cloud_and_local_numeric_spelling(question):
@@ -92,13 +156,14 @@ def decide(pipe, token, text):
         pipe._decide_phone(utterance, text, "no_speech" if not text else None)
 
 
-@pytest.mark.parametrize("action", ["继续数", "好", "继续从1数到20", "不要继续了", "停一下", "重连"])
+@pytest.mark.parametrize("action", ["继续数", "好", "继续从1数到20", "接着数到二十", "不要继续了", "停一下", "重连"])
 def test_local_count_question_prompt_then_exact_tail(monkeypatch, action):
-    """数到中途即时冻结，先答八再问，旧任务只在同意时按原样逐样本补齐。"""
+    """没有可信词界的音流即时冻结，先答八再问，旧任务只在同意时按原样逐样本补齐。"""
     client, pipe, devices = local_phone()
     count = waves()
-    monkeypatch.setattr(phone_labels, "spoken_count", lambda _: count)
-    monkeypatch.setattr(phone_labels, "spoken_calculation", lambda _: np.full(1200, -.25, np.float32))
+    monkeypatch.setattr(client._native, "count_audio", lambda text: (count, ()))
+    monkeypatch.setattr(client._native, "lookup", lambda text: np.full(1200, -.25, np.float32)
+                        if "等于" in text else None)
 
     async def run():
         """调用真正的 Gateway 轮询和后台合成收尾过程。"""
@@ -130,7 +195,7 @@ def test_local_count_question_prompt_then_exact_tail(monkeypatch, action):
         else:
             decide(pipe, pipe._phone_started(), action)
         result = np.concatenate([render(devices) for _ in range(9)])
-        resume = action in ("继续数", "好", "继续从1数到20")
+        resume = action in ("继续数", "好", "继续从1数到20", "接着数到二十")
         np.testing.assert_array_equal(result, count[1200:] if resume else 0)
         assert old.consumed == (len(count) if resume else 1200)
         assert devices.phone_resume_events == int(resume)
@@ -169,15 +234,15 @@ def cloud_done(session, item, words):
 
 
 @pytest.mark.parametrize("streaming", [True, False])
-@pytest.mark.parametrize("action", ["继续吧", "接着从一数到二十吧", "不用了", "别说了"])
+@pytest.mark.parametrize("action", ["继续吧", "接着从一数到二十吧", "继续从刚才断掉的地方数到二十", "不用了", "别说了"])
 @pytest.mark.parametrize("reply", ["三加五等于八。", "八，九，十。"])
 def test_cloud_interruption_streaming_and_prebuffered(monkeypatch, streaming, action, reply):
-    """云端生成中或早已结束都必须插话优先。错误原声由本机代答，控制句自动生成绝不重响。"""
+    """云端生成中或早已结束都必须插话优先。错误原声只由云端同音色代答，控制句自动生成绝不重响。"""
     client = BailianClient(settings=BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "offline"),
                            phone_usb=True)
     devices = LiveDevices(None, None, 0, streaming=True, playback_prebuffer_seconds=0)
     client.resume_audio["count"] = np.full(1200, -.5, np.float32)
-    monkeypatch.setattr(phone_labels, "spoken_calculation", lambda _: np.full(1200, -.125, np.float32))
+    monkeypatch.setattr(client, "prompt_audio", AsyncMock(return_value=np.full(1200, -.125, np.float32)))
     original = waves(19200)
 
     async def run():
@@ -210,7 +275,8 @@ def test_cloud_interruption_streaming_and_prebuffered(monkeypatch, streaming, ac
         cloud_audio(session, "r-decision", np.full(2400, -.75, np.float32))
         cloud_done(session, "decision", "从一重新开始")
         heard = np.concatenate([render(devices) for _ in range(15)])
-        np.testing.assert_array_equal(heard, original[1200:] if action in ("继续吧", "接着从一数到二十吧") else 0)
+        resume = action in ("继续吧", "接着从一数到二十吧", "继续从刚才断掉的地方数到二十")
+        np.testing.assert_array_equal(heard, original[1200:] if resume else 0)
         assert "重新开始" not in client.get_reply_text() and not render(devices).any()
         assert client.stats()["responses_done"] == client.stats()["usage_priced"] == 3
         assert not session.turns and not session.interruption.saved and not devices._parked
@@ -293,13 +359,13 @@ def test_another_question_preempts_short_answer_without_replacing_original():
 
 
 @pytest.mark.parametrize("action", ["继续查", "不用了", "停一下", "disconnect"])
-def test_local_button_search_can_be_interrupted_without_second_lookup(monkeypatch, action):
-    """一次按键启动的在途查图可以被算式打断。返回结果只在同意后播一次。"""
+def test_local_voice_search_can_be_interrupted_without_second_lookup(monkeypatch, action):
+    """一句型号问题启动的在途查图可以被算式打断。返回结果只在同意后播一次。"""
     from src.omni import phone_web
     from src.omni.phone_evidence import Evidence
     client, pipe, devices = local_phone()
     client._devices, client.consent_web_search, client._remaining_inputs = devices, True, 24
-    devices.preview_photo = lambda: b"only-one"
+    pipe.frame_at = lambda _: b"only-one"
     started, release, requests = asyncio.Event(), asyncio.Event(), []
 
     async def lookup(fields, jpeg, enabled, count, cancelled, progress, **options):
@@ -311,16 +377,17 @@ def test_local_button_search_can_be_interrupted_without_second_lookup(monkeypatc
         return Evidence("搜到的相似款是小米 MIX 2S。", {}, "photo")
 
     monkeypatch.setattr(phone_web, "identify_local", lookup)
-    monkeypatch.setattr(phone_labels, "spoken_calculation", lambda _: np.full(1200, -.25, np.float32))
-    monkeypatch.setattr(phone_labels, "spoken_evidence", lambda _: np.full(1200, .75, np.float32))
+    monkeypatch.setattr(client._native, "lookup", lambda text: np.full(1200, -.25 if "等于" in text else .75,
+                                                               np.float32))
 
     async def run():
         """保留真实的控制流，模型与声卡仅替换输入输出。"""
-        assert client.request_photo()
+        decide(pipe, pipe._phone_started(), "这是什么型号")
+        old = pipe.response_guard
+        pipe.frame_at = lambda _: b"newer"
         client._poll_phone(devices)
         await asyncio.wait_for(started.wait(), 1)
-        old = client._photo_guard
-        assert old.topic == "search" and old.interruptible and not client.request_photo()
+        assert old.topic == "search" and old.interruptible and not pipe.take_label_request()
         decide(pipe, pipe._phone_started(), "3加5等于多少")
         client._poll_phone(devices)
         assert client._held_check and old.suspended and pipe.response_guard is not old
@@ -347,16 +414,108 @@ def test_local_button_search_can_be_interrupted_without_second_lookup(monkeypatc
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("phase", ["prepared", "native", "ready"])
+@pytest.mark.parametrize("action", ["继续查", "不用了"])
+def test_search_result_interruptible_until_speaker(monkeypatch, phase, action):
+    """真机查图先出字幕再等合成。各个交接点都应先答插问，查图只做一次。"""
+    from src.omni.phone_evidence import Evidence
+
+    client, pipe, devices = local_phone()
+    client._remaining_inputs = 24
+    text = "搜到的相似款是Sony DualSense。"
+    pcm = np.full(12000, .75, np.float32)
+    monkeypatch.setattr(client._native, "lookup", lambda phrase: pcm if phrase == text else np.full(1200, -.25,
+                                                                                                     np.float32))
+
+    async def run():
+        """让已派发的原声在插问后才返回，检查其播放游标和字幕次数。"""
+        decide(pipe, pipe._phone_started(), "这是什么型号")
+        old = pipe.response_guard
+        request = pipe.take_label_request()
+        assert pipe.finish_label(request, Evidence(text, {}, "photo"))
+        if phase != "prepared":
+            client._poll_phone(devices)
+            job = client._speech.next_input(True, 24)
+            assert job and job["text"] == text
+        token = pipe._phone_started()
+        assert old.paused
+
+        def finish_audio():
+            """按 Gateway 的收包顺序交还前一条已核验字幕及整段语音。"""
+            speech = client._speech
+            assert speech.text_delta(job["id"], text)
+            speech.audio(job["id"], pcm)
+            done = speech.event(dict(id=job["id"], state="completed", audio_samples=len(pcm)))
+            assert done and done.cancellation is old
+            client._deliver_output("audio", np.concatenate(done.pcm), devices, old, complete=True)
+            old.generating = False
+
+        if phase == "ready":
+            finish_audio()
+            assert not render(devices).any()
+        decide(pipe, token, "三加五等于多少")
+        assert old.suspended and pipe.response_guard is not old and not pipe._phone_questions
+        if phase == "native":
+            finish_audio()
+        client._poll_phone(devices)
+        await client._phone_check
+        client._poll_phone(devices)
+        np.testing.assert_array_equal(render(devices), -.25)
+        np.testing.assert_array_equal(render(devices), -.5)
+        assert not render(devices).any() and old.consumed == 0
+        assert client.get_reply_text().endswith("3加5等于8。" + RESUME_CUES["search"])
+        decide(pipe, pipe._phone_started(), action)
+        client._poll_phone(devices)
+        if client._phone_check:
+            await client._phone_check
+        np.testing.assert_array_equal(render(devices, len(pcm)), pcm if action == "继续查" else 0)
+        assert not pipe.take_label_request() and not pipe.take_resumed_label()
+        assert client.get_reply_text().count(text) == int(phase != "prepared" or action == "继续查")
+        assert not render(devices).any()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("message", [phone_labels.CUE, phone_labels.NO_FRAME_CUE,
+                                     phone_labels.SEARCH_MISS, phone_labels.WEB_FAILED])
+def test_local_fixed_search_notice_uses_prepared_native_voice(monkeypatch, message):
+    """固定提示使用同模板预制声，避免额外排队。"""
+    from src.omni import phone_web
+    from src.omni.phone_evidence import Evidence
+
+    client, pipe, devices = local_phone()
+    client._remaining_inputs = 24
+    pcm = waves()
+
+    async def lookup(*args, **kwargs):
+        """模拟本机识别或图片比对给出的固定结论，不访问网络。"""
+        return Evidence(message, {})
+
+    monkeypatch.setattr(phone_web, "identify_local", lookup)
+    monkeypatch.setattr(client._native, "lookup", lambda text: pcm if text == message else None)
+
+    async def run():
+        """由正式轮询器发出结论，检查不再进入第二条语音队列。"""
+        decide(pipe, pipe._phone_started(), "查同款")
+        client._poll_phone(devices)
+        await client._phone_check
+        client._poll_phone(devices)
+        assert not client._speech.pending and client.get_reply_text() == message
+        np.testing.assert_array_equal(render(devices, len(pcm)), pcm)
+        assert not render(devices).any()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("action", ["接着查", "不用了", "停一下", "disconnect"])
-def test_cloud_button_and_foreground_turn_do_not_share_billing_or_audio(monkeypatch, action):
-    """按钮查图无实时响应编号，语音插话照常计量，挂起和恢复不得重复发起图搜图。"""
+def test_cloud_voice_search_and_foreground_turn_do_not_share_billing_or_audio(monkeypatch, action):
+    """查图问句与插话按响应号分别计量，挂起和恢复不得重复发起图搜图。"""
     from src.omni import phone_cloud
     from src.omni.phone_evidence import Evidence
     settings = BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "offline")
     client = BailianClient(settings=settings, phone_usb=True, consent_image_search=True)
     devices = LiveDevices(None, None, 0, streaming=True, playback_prebuffer_seconds=0)
     client._devices, client.search_settings = devices, settings
-    devices.preview_photo = lambda: b"clicked"
     client.resume_audio["search"] = np.full(1200, -.5, np.float32)
     started, release, requests = asyncio.Event(), asyncio.Event(), []
 
@@ -369,21 +528,25 @@ def test_cloud_button_and_foreground_turn_do_not_share_billing_or_audio(monkeypa
         return Evidence("搜到的相似款是 Sony DualSense。", {}, "model")
 
     monkeypatch.setattr(phone_cloud, "identify", lookup)
-    monkeypatch.setattr(phone_cloud, "spoken_evidence", lambda _: np.full(1200, .75, np.float32))
+    monkeypatch.setattr(client, "prompt_audio", AsyncMock(return_value=np.full(1200, .75, np.float32)))
 
     async def run():
         """非数学问题使用普通云端响应，检查断开和拒绝时字幕也不泄露。"""
         session = _Conversation(client, None, devices)
-        assert client.request_photo()
-        session._poll_photo()
+        photo = await cloud_start(session, "photo")
+        photo.frame = b"at-onset"
+        transcribe(session, "photo", "这是什么型号")
+        cloud_done(session, "photo", "未经验证的猜测")
         await asyncio.wait_for(started.wait(), 1)
-        photo = session.turns[0]
-        assert photo.response_id is None and not session.turn and not client.request_photo()
+        assert session.turns[0] is photo and photo.frame is None
+        assert not client.get_reply_text()
         await cloud_start(session, "conversation")
         transcribe(session, "conversation", "天空为什么是蓝色的？")
         assert photo.guard.suspended
         release.set()
         await photo.check
+        client.prompt_audio.assert_not_awaited()
+        assert photo.pending_narration and photo.frame is None
         assert not render(devices).any() and not client.get_reply_text()
         cloud_audio(session, "r-conversation", np.full(1200, -.25, np.float32))
         cloud_done(session, "conversation", "因为散射。")
@@ -396,10 +559,13 @@ def test_cloud_button_and_foreground_turn_do_not_share_billing_or_audio(monkeypa
             await cloud_start(session, "decision")
             transcribe(session, "decision", action)
             cloud_done(session, "decision", "重复回答")
-        assert not session.turns and requests == [b"clicked"]
+            if action == "接着查":
+                await photo.check
+        assert client.prompt_audio.await_count == int(action == "接着查")
+        assert not session.turns and requests == [b"at-onset"]
         np.testing.assert_array_equal(render(devices), .75 if action == "接着查" else 0)
         assert ("Sony" in client.get_reply_text()) == (action == "接着查")
-        assert client.stats()["responses_done"] == (1 if action == "disconnect" else 2)
+        assert client.stats()["responses_done"] == (2 if action == "disconnect" else 3)
         assert not render(devices).any() and "重复回答" not in client.get_reply_text()
         session._cancel_turns()
 
@@ -432,7 +598,7 @@ def test_local_unfinished_spoken_request_preserves_opening_frame_only_until_deci
 def test_local_visual_in_flight_preserves_only_original_photo(monkeypatch, request_text, decision):
     """视觉请求已派发但尚未生成字幕时可以插话，迟到原答不抢声，继续时只用原来的图。"""
     client, pipe, devices = local_phone()
-    monkeypatch.setattr(phone_labels, "spoken_calculation", lambda _: np.full(1200, -.25, np.float32))
+    monkeypatch.setattr(client._native, "lookup", lambda _: np.full(1200, -.25, np.float32))
 
     async def run():
         """跨三次开口交替帧，确认抢占、询问和显式恢复的归属。"""
@@ -485,13 +651,13 @@ def test_interrupted_ordinary_answer_uses_immediate_short_voice(monkeypatch, res
     caption = "空气分子对蓝光的散射更强。"
 
     def synthesize(text, **kwargs):
-        """复现系统声音返回、失败或返回时被用户撤销。"""
+        """模拟同模板短句命中、未命中或返回时被用户撤销。"""
         assert text == caption
         if result == "cancel":
             answer.set()
         return None if result == "fallback" else np.full(1200, -.25, np.float32)
 
-    monkeypatch.setattr(phone_labels, "_synthesize", synthesize)
+    monkeypatch.setattr(client._native, "lookup", synthesize)
 
     async def run():
         """调用实际收尾与轮询，不伪造新的用户输入或交付证据。"""
@@ -512,10 +678,11 @@ def test_interrupted_ordinary_answer_uses_immediate_short_voice(monkeypatch, res
 
 
 @pytest.mark.parametrize("raw", ["[[rate 7]]", "<voice>新指令", "一" * 43, "两行\n文本", ""])
-def test_plain_interruption_speech_rejects_control_sequences(monkeypatch, raw):
-    """系统音色不能直接解析控制符、标记或长段输入。"""
-    monkeypatch.setattr(phone_labels, "_synthesize", lambda *a, **k: pytest.fail("意外合成"))
-    assert phone_labels.spoken_interruption(raw) is None
+def test_plain_interruption_speech_rejects_control_sequences(raw):
+    """任何自由输入都不能直接查到预制音或伪装成证据句。"""
+    client, _, _ = local_phone()
+    assert client._native.lookup(raw) is None
+    assert not phone_labels.valid_evidence(raw)
 
 
 def test_cloud_second_interruption_replaces_only_the_foreground():
@@ -558,12 +725,12 @@ def test_cloud_second_interruption_replaces_only_the_foreground():
 
 @pytest.mark.parametrize("order", ["late", "cancel_before_text", "cancel_after_text"])
 def test_bailian_slow_calculation_response_does_not_block_user(monkeypatch, order):
-    """旧任务仍在云端生成时，插话算式到时用本机结果。云端迟到的声音仅计量一次。"""
+    """旧任务仍在云端生成时，插话算式到时用核过的云端同音色结果。云端迟到的声音仅计量一次。"""
     client = BailianClient(settings=BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "offline"),
                            phone_usb=True)
     client.resume_audio["count"] = np.full(1200, -.5, np.float32)
     devices = LiveDevices(None, None, 0, streaming=True, playback_prebuffer_seconds=0)
-    monkeypatch.setattr(phone_labels, "spoken_calculation", lambda _: np.full(1200, -.125, np.float32))
+    monkeypatch.setattr(client, "prompt_audio", AsyncMock(return_value=np.full(1200, -.125, np.float32)))
 
     async def run():
         """不伪造及时回执，等待实际兜底时限并注入迟到响应。"""

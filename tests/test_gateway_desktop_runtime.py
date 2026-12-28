@@ -169,24 +169,24 @@ def test_local_terminal_status_releases_brain_busy(state):
 
 
 @pytest.mark.skipif(sys.version_info[:2] != (3, 11), reason="生产 Gateway GUI 使用 Python 3.11")
-@pytest.mark.parametrize("cloud", [False, True])
-def test_phone_session_keeps_files_memory_and_desktop_voice_separate(monkeypatch, cloud):
+@pytest.mark.parametrize("cloud,mode", [
+    (False, "reverse"), (False, "web"), (True, "reverse"), (True, "web"), (True, "image"),
+])
+def test_phone_session_keeps_files_memory_and_desktop_voice_separate(monkeypatch, cloud, mode):
     """手机问答不消费桌面待交的文件或接收桌面记忆，语音用量单独进入原生日志。"""
     captured, logs, words = {}, [], []
 
-    class Phone:
-        """手机只有问答能力，若复用了桌面管线，object 上的调用会立即失败。"""
-        phone_usb = True
-        consent_image_search = cloud
-        consent_web_search = not cloud
-        _pipeline = object()
+    class Phone(desktop.BailianClient if cloud else desktop.GatewayClient):
+        """保留真实客户端构造与授权校验，用空管线拦截桌面操作。"""
 
         def __init__(self, **kwargs):
-            """仅记录授权和各入口，不打开设备。"""
+            """两个构造器只读内存配置，不连接设备或网络。"""
+            super().__init__(**kwargs)
             captured.update(kwargs)
+            self._pipeline = object()
 
         def start(self, timeout):
-            """模拟已就绪的本地会话。"""
+            """跳过启动设备和连接服务。"""
             return True
 
         def stop(self):
@@ -198,7 +198,9 @@ def test_phone_session_keeps_files_memory_and_desktop_voice_separate(monkeypatch
 
         def stats(self):
             """只允许用量字段出现在日志。"""
-            return {"phone_search_requests": 2, "phone_search_tokens": 90, "transcript": "不可进入日志",
+            return {"omni_cny_min": 0.123, "omni_cny_max": 0.123,
+                    "phone_search_requests": 2, "phone_search_tokens": 90, "transcript": "不可进入日志",
+                    "phone_reverse_attempts": int(mode == "reverse"),
                     "phone_web_queries": 3, "phone_web_model": 1, "phone_web_series": 1}
 
     monkeypatch.setattr(desktop, "BailianClient" if cloud else "GatewayClient", Phone)
@@ -207,13 +209,16 @@ def test_phone_session_keeps_files_memory_and_desktop_voice_separate(monkeypatch
     runtime.diagnostic_callback = logs.append
     runtime.transcript_callback = words.append
     runtime.set_task_inputs({"file": "保留"})
-    cfg = Config(gateway_consent_devices=True, gateway_phone_usb=True, gateway_transcription_enabled=True,
+    cfg = Config(gateway_consent_devices=True, gateway_phone_usb=True, gateway_transcription_enabled=not cloud,
                  omni_backend="bailian" if cloud else "gateway", bailian_consent=cloud,
-                 phone_image_search=cloud, image_search_consent=cloud,
-                 phone_web_search=not cloud, web_search_consent=not cloud)
+                 **{f"phone_{mode}_search": True, f"{mode}_search_consent": True})
     runtime.start(cfg)
-    assert captured["consent_image_search" if cloud else "consent_web_search"] is True
-    assert ("consent_web_search" if cloud else "consent_image_search") not in captured
+    assert captured["consent_web_search"] is (mode == "web")
+    assert captured["consent_reverse_search"] is (mode == "reverse")
+    if cloud:
+        assert captured["consent_image_search"] is (mode == "image")
+    else:
+        assert "consent_image_search" not in captured
     assert all(captured.get(key) is None for key in ("context_provider", "task_submitter", "memory_provider"))
     assert runtime.task_inputs == {"file": "保留"}
     runtime.set_task_inputs({"file": "待交"})
@@ -223,8 +228,13 @@ def test_phone_session_keeps_files_memory_and_desktop_voice_separate(monkeypatch
     runtime._memory_changed(12, True)
     runtime.stop()
     assert runtime.task_inputs == {"file": "待交"} and not runtime.running
-    assert len(logs) == 1 and "不可进入日志" not in logs[0]
+    assert "不可进入日志" not in "".join(logs)
     if cloud:
-        assert "2 次请求" in logs[0] and "90 Token" in logs[0] and "免费网页" not in logs[0]
+        assert len(logs) == 2 and "0.123000 元" in logs[0]
     else:
-        assert "查询 3 次" in logs[0] and "匹配 2 次" in logs[0] and "Token" not in logs[0]
+        assert len(logs) == 1
+    if mode == "image":
+        assert "2 次请求" in logs[-1] and "90 Token" in logs[-1] and "免费网页" not in logs[-1]
+    else:
+        assert "查询 3 次" in logs[-1] and "匹配 2 次" in logs[-1] and "Token" not in logs[-1]
+        assert ("百度识图尝试 1 次" in logs[-1]) == (mode == "reverse")

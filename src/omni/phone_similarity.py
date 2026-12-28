@@ -12,6 +12,9 @@ import subprocess
 from src.tools.web_search import SearchCancelled, SearchError, WebSearchClient, bing_thumbnail_id
 from .phone_catalog import model_family, named_model
 from .phone_evidence import cloud_crop, product_source
+from .phone_gamepad import gamepad_match
+from .phone_handset import pro_family, refinement, title_tone
+from .phone_match import Sources, reconcile, verify_sources
 from .phone_photo import allowed_query, check_family, prepare
 
 MAX_IMAGES = 24
@@ -24,6 +27,7 @@ class Candidate:
     model: str
     site: str
     url: str
+    tone: str = ""
 
 
 class _ImageList(HTMLParser):
@@ -50,7 +54,7 @@ class _ImageList(HTMLParser):
             return
         source = product_source({"title": row.get("t"), "url": row.get("purl")})
         if source and (name := named_model(source[1], self.kind)):
-            self.items.append(Candidate(name, source[0], row["turl"]))
+            self.items.append(Candidate(name, source[0], row["turl"], title_tone(source[1]) if pro_family(name) else ""))
 
 
 def candidates(data, kind):
@@ -138,13 +142,18 @@ async def _download(photo, client, count, cancelled):
 
     pages = await asyncio.gather(*(index(query) for query in photo.queries))
     if cancelled():
-        return "", "cancelled"
+        return "", "cancelled", ()
+    if photo.bar:
+        if query := refinement(photo.bar, pages):
+            pages.insert(0, await index(query))
+        # 全宽三摄台与旧式方形模组冲突。不要把 24 个候选名额耗在外形矛盾的产品上。
+        pages = [None if page is None else [row for row in page if pro_family(row.model)] for page in pages]
     # 多数列表因网络故障失去时，留下的单一款可能只是唯一能连通的那组。
     if sum(page is None for page in pages) * 2 > len(pages):
-        return "", "error"
+        return "", "error", ()
     rows = shortlist([page for page in pages if page])
     if not rows:
-        return "", "error" if None in pages else "miss"
+        return "", "error" if None in pages else "miss", ()
     count(phone_web_candidates=len(rows))
     slots = asyncio.Semaphore(4)
 
@@ -172,10 +181,10 @@ async def _download(photo, client, count, cancelled):
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
     if cancelled():
-        return "", "cancelled"
+        return "", "cancelled", ()
     if sum(not image for image in images) * 2 > len(images):
         # 大半参考图取不到时不能归咎于取景，也不能用少量幸存图片排除近似版本。
-        return "", "error"
+        return "", "error", ()
     # 两个不同的 CDN 编号也可能返回同一张文件，不能让它为自己作证。
     unique, conflicts = {}, set()
     for row, image in zip(rows, images):
@@ -186,32 +195,86 @@ async def _download(photo, client, count, cancelled):
     for digest in conflicts:
         unique.pop(digest)
     if not unique:
-        return "", "error"
+        return "", "error", ()
     items, images = zip(*unique.values())
-    scores = await asyncio.to_thread(photo.scores, images, cancelled)
+    scores, pixels = await asyncio.to_thread(photo.compare, images, cancelled)
     if cancelled():
-        return "", "cancelled"
+        return "", "cancelled", ()
     if len(scores) != len(items) or all(value is None for value in scores):
-        return "", "error"
+        return "", "error", ()
     count(phone_web_compared=sum(value is not None for value in scores))
     value, status = choose(zip(items, scores), fallback=photo.vector is None)
-    return check_family(photo.queries, value, status) if photo.vector is not None else (value, status)
+    if photo.kind == "手柄" and pixels:
+        match = await asyncio.to_thread(gamepad_match, photo.image, photo.queries, items, images, scores,
+                                        pixels=pixels, cancelled=cancelled)
+        if cancelled():
+            return "", "cancelled", ()
+        if match is not None:
+            value, status = match
+    return value, status, tuple(zip(items, scores))
 
 
-async def lookup_photo(jpeg, kind_hint, category, count, cancelled, *, client=None):
-    """只比较本次问话的中央物品。无任何品牌、代号、OCR 行或模型描述也可查询。"""
+async def _gallery(photo, count, cancelled, client):
+    """图库不可用时保留另一路已经获得的证据，查询总量与旧版一致。"""
+    if not photo.queries:
+        return "", "skipped", ()
+    count(phone_web_queries=1, phone_web_visual_queries=1, phone_web_vision_fallback=int(photo.vector is None))
     try:
-        async with asyncio.timeout(18):
-            image = await asyncio.to_thread(cloud_crop, jpeg)
-            if not image or cancelled():
-                return "", "skipped"
-            photo = await asyncio.to_thread(prepare, image, kind_hint, category)
-            if cancelled() or not photo.queries:
-                return "", "skipped"
-            count(phone_web_queries=1, phone_web_visual_queries=1, phone_web_vision_fallback=int(photo.vector is None))
+        async with asyncio.timeout(16):
             async with (client or WebSearchClient()).image_batch() as batch:
                 return await _download(photo, batch, count, cancelled)
     except SearchCancelled:
-        return "", "cancelled"
+        return "", "cancelled", ()
+    except (TimeoutError, OSError, SearchError, ValueError, subprocess.SubprocessError, RuntimeError):
+        return "", "error", ()
+
+
+async def _reverse(photo, count, cancelled):
+    """仅提交一次。无匹配返回空证据，服务不可用返回 None，二者不能给出相同的拍摄建议。"""
+    from .phone_reverse import reverse_image
+
+    try:
+        summary, rows, status = await reverse_image(photo.image, count, cancelled)
+    except (TimeoutError, OSError, ValueError, subprocess.SubprocessError, RuntimeError):
+        # 浏览器无法启动或临时目录不可用时，已授权的必应路径仍可独立完成。
+        count(phone_reverse_error=1)
+        return None
+    if status == "miss":
+        return Sources()
+    if status != "ok" or cancelled():
+        return None
+    result = verify_sources(summary, rows, photo.kind)
+    count(phone_reverse_sites=len({site for _, site in result.rows}))
+    return result
+
+
+async def lookup_photo(jpeg, kind_hint, category, count, cancelled, *, client=None, reverse=False):
+    """同一张隐私筛查过的开口图并行核对。仅必应模式不创建浏览器、也不上传图片。"""
+    try:
+        image = await asyncio.to_thread(cloud_crop, jpeg)
+        if not image or cancelled():
+            return "", "skipped"
+        photo = await asyncio.to_thread(prepare, image, kind_hint, category)
+        if cancelled():
+            return "", "cancelled"
+        if not photo.queries and reverse is not True:
+            return "", "skipped"
+        task = asyncio.create_task(_reverse(photo, count, cancelled)) if reverse is True else None
+        try:
+            value, status, pairs = await _gallery(photo, count, cancelled, client)
+            if cancelled() or status == "cancelled":
+                return "", "cancelled"
+            sources = await task if task else Sources()
+        finally:
+            if task:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        if cancelled():
+            return "", "cancelled"
+        # 没有可用的本地品类时，反搜是唯一检索路径。浏览器或网络故障与镜头角度无关。
+        if task is not None and status == "skipped":
+            status = "error" if sources is None else "miss"
+        value, status = reconcile(photo, value, status, pairs, sources or Sources())
+        return check_family(photo.queries, value, status) if photo.vector is not None else (value, status)
     except (TimeoutError, OSError, ValueError, subprocess.SubprocessError, RuntimeError):
         return "", "error"

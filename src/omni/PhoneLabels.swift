@@ -112,11 +112,17 @@ func distances(_ pictures: [Data]) throws -> [Float?] {
     }
 }
 
+/// 手机号、卡号常被 OCR 拆成带空格或横线的多段，在当前视区内一起检查。
+func privateNumber(_ text: String) -> Bool {
+    let value = text.precomposedStringWithCompatibilityMapping
+    return value.range(of: #"[0-9](?:[\s()‐‑‒–—−-]*[0-9]){7}"#, options: .regularExpression) != nil
+}
+
 /// 整幅图先查敏感标记，不能只看型号区域。文字过密或过长时也不允许额外传图。
 func privateLine(_ text: String) -> Bool {
     let value = text.precomposedStringWithCompatibilityMapping
-    let pattern = #"序列[号號]|密[码碼钥鑰]|[验驗][证證][码碼]|身份[证證]|[账帳]号|手机号|邮箱|IMEI|serial|password|\bS/?N\b|\bPIN\b|[0-9]{8,}|\S+@\S+\.\S+"#
-    return value.utf8.count > 100 || value.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    let pattern = #"序列[号號]|密[码碼钥鑰]|[验驗][证證][码碼]|身份[证證]|[账帳][号號]|手[机機][号號]|[邮郵]箱|IMEI|serial|password|\bS/?N\b|\bPIN\b|\S+@\S+\.\S+"#
+    return value.utf8.count > 100 || privateNumber(value) || value.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
 }
 
 /// 倾斜标签按文字左边缘估计字高。只有首个全图请求同时检查人脸和二维码的存在。
@@ -145,6 +151,10 @@ func readLines(_ image: Data, region: CGRect, enlarged: CGImage? = nil,
     let scale: CGFloat = enlarged == nil ? 1 : 0.8
     let width = region.width * scale, height = region.height * scale
     if (request.results?.count ?? 13) > 12 { reading.blocked = true }
+    if !reading.blocked, let items = request.results {
+        let scan = items.compactMap { $0.topCandidates(1).first?.string }.joined(separator: " ")
+        if privateNumber(scan) { reading.blocked = true }
+    }
     for result in request.results ?? [] {
         let rect = result.boundingBox
         guard let item = result.topCandidates(1).first else { reading.blocked = true; continue }
@@ -201,6 +211,8 @@ guard input.count <= 512 * 1024, input.starts(with: [0xff, 0xd8]) else { exit(2)
 do {
     var reading = try inspect(input, latin: false)
     if probe {
+        guard privateLine("123 4567 8901"), privateLine("００００-００００-００００"), !privateLine("PX-27")
+        else { exit(4) }
         _ = try category(input)
         guard let same = try distances([input, input])[0], same < 0.01, pixels(input)?.count == 224 * 224 * 4
         else { exit(5) }
