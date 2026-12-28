@@ -289,7 +289,7 @@ class _Conversation:
         text = "" if failed else text.strip()
         turn.cancel_deadline()
         turn.waiting = False
-        stop = playback_stop(text, interrupting=turn.overlap)
+        stop = playback_stop(text, interrupting=turn.overlap, mobile=self.client.phone_usb)
         switch = followup_text(text)
         if stop or switch:
             self._stop_before(turn)

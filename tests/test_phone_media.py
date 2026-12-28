@@ -17,6 +17,25 @@ from src.omni.visual_reply import VisualReply
 from src.omni.voice_client import VoiceClient
 
 
+@pytest.mark.parametrize("offset,overlap", [(-.25, False), (0., True), (.16, True), (.35, True)])
+def test_phone_audio_overlap_uses_arrival_bound_without_moving_frame_time(offset, overlap):
+    """解码预读造成的未来时间戳不能漏掉正在播放的插话，已过去的帧也不能移到现在。"""
+    now = [10.]
+    device = PhoneDevices(input_device=None, output_device=None, camera=0, clock=lambda: now[0])
+    guard = PhoneGuard()
+    device.enqueue_complete_reply(np.full(24000, .2, np.float32), guard)
+    device.speaker_callback(np.empty((1200, 1), np.float32), 1200, None, False)
+    now[0] += .12
+    device.origin = 9.
+    frames = np.zeros((1, 320), np.float32)
+    end = now[0] + offset
+    pcm = SimpleNamespace(time=end - device.origin - .02, to_ndarray=lambda: frames)
+    observed = []
+    device.audio_tap = lambda samples, active, *, ended_at: observed.append((active, ended_at))
+    device._receive_audio(pcm)
+    assert observed == [(overlap, pytest.approx(end))]
+
+
 def test_phone_resume_stats_across_audio_blocks_and_sessions():
     """跨 PCM 块暂停只计一次，重连合并次数、累计等待和最长等待，不复用原音频。"""
     client = VoiceClient(phone_usb=True)

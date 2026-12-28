@@ -1093,6 +1093,7 @@ def test_phone_filtered_visual_question_needs_retry(monkeypatch, phrase):
 @pytest.mark.parametrize("phrase,expected", [
     ("对面往前冲了", .25), ("右边还有人", .25), ("停一下", 0), ("这是什么", -.25),
     ("请你不要停一下", .25), ("停一下这个词怎么写", .25), ("停止播報", 0),
+    ("别说了，停", 0), ("停，别说了", 0), ("六加七呢？", -.25),
     ("这是一个什么东西", -.25), ("你看到的是什么", -.25),
     ("请描述整个画面", -.25), ("你在吗", -.25),
 ])
@@ -1117,6 +1118,7 @@ def test_phone_bailian_keep_playing_while_deciding(phrase, expected, early):
     np.testing.assert_array_equal(replay.render(2.), min(0, expected))
     assert replay.client.get_reply_text() == ("新回答" if expected < 0 else "")
     assert replay.client.stats()["usage_priced"] == 1
+    assert replay.client.stats().get("playback_stops", 0) == int(expected == 0)
     if expected > 0:
         assert replay.devices.phone_pause_events == replay.devices.phone_resume_events == 0
         assert replay.transcripts == ["这是什么"]

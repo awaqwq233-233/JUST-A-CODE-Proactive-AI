@@ -91,12 +91,12 @@ def _keep_reply(key):
     # 明说“这个词”或“这几个字”时允许短问句末字错听。没有引语标记仍只认读写和释义。
     mention = re.fullmatch(r'[“「"]?(.{1,12}?)[”」"]?(?:这(?:个词|[几两二三四五六2-6]?个字)'
                            r'(?:怎么|如何|是?什么)[\u4e00-\u9fff]{1,3}|怎么(?:写|读|念)|是什么意思)[啊呀呢]?', key)
-    return bool(mention and playback_stop(mention[1], interrupting=True))
+    return bool(mention and playback_stop(mention[1], interrupting=True, mobile=True))
 
 
 _NUMBER = r"[零〇一二两三四五六七八九十百千万点0-9]{1,12}"
 _ARITHMETIC = re.compile(rf"((?:请问|请算|帮我算一下)?({_NUMBER})(加上?|减去?|乘以?|除以?)({_NUMBER}))"
-                         r"(?:等[于於余][几幾级級]|等于多少|是多少)[呢啊]?")
+                         r"(?:(?:等[于於余][几幾级級解]|等于多少|是多少)[呢啊]?|呢)")
 _COUNT = re.compile(r"(?:请你|请|你能不能|麻烦你)?(?:帮我)?从([一二三四五六七八九十零0-9]{1,3})"
                     r"数到([一二三四五六七八九十零0-9]{1,3})(?:慢一?点儿?|可以吗)?")
 _REQUEST = re.compile(r"^(?:请你|请|你能不能|你能|能不能|麻烦你)?(?:帮我|给我)?(?:讲个|讲一个|说一个|解释一下|"
@@ -157,7 +157,7 @@ def directed_turn(text):
     key = visual_key(text)
     if _keep_reply(key):
         return False
-    return bool(playback_stop(text) or visual_turn(text) or followup_text(text) or greeting_answer(text)
+    return bool(playback_stop(text, mobile=True) or visual_turn(text) or followup_text(text) or greeting_answer(text)
                 or re.match(r"^(?:jac|贾维斯|助手|请你|请问|帮我看看|麻烦你|换个问题)", key)
                 or re.fullmatch(r"(?:请|你)?(?:等一下|等等|不要说了|换一个|说错了|不对|先别说|"
                                 r"再说一遍|重说一遍|继续(?:讲|说)?|慢一点|快一点|(?:再)?(?:讲|说|描述)?"

@@ -152,7 +152,10 @@ class PhoneDevices(LiveDevices):
         self.mic_rms_max = max(self.mic_rms_max, self.mic_rms_current)
         samples = np.clip(samples * self.mic_gain, -1, 1)
         if self.audio_tap is not None:
-            self.audio_tap(samples, self.playing_at(end, len(samples) / 16000), ended_at=end)
+            # 容器预读可能让按首帧推算的时间超前。已收到的声音最迟发生在当前时刻。
+            # 只校正与 Mac 播放的重叠判断，VAD 分句和开口选帧仍用原始音画时钟。
+            overlap = self.playing_at(min(end, self._clock()), len(samples) / 16000)
+            self.audio_tap(samples, overlap, ended_at=end)
         self._publish_audio(samples, end)
 
     def finish_input(self):

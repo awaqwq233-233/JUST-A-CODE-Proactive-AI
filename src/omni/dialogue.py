@@ -39,11 +39,14 @@ def normalize_transcript(text):
     return re.sub(r"[\s，。！？、,.!?：:；;]", "", text.translate(table)).replace("记忆体", "内存")
 
 
-def playback_stop(text, *, interrupting=False):
-    """仅匹配整句停止词，调用方确认播报重叠后才容忍孤立的同音转写。"""
+def playback_stop(text, *, interrupting=False, mobile=False):
+    """仅匹配完整停词。手机允许连喊，孤立同音词仍须确认播报重叠。"""
     if not text:
         return False
     key = normalize_transcript(text).translate(str.maketrans("別說聽", "别说听"))
+    # 手机分句可能把连续两次不同的停词合成一句，不从否定、转述或其他问题中截取。
+    if mobile and re.fullmatch(r"(?:停一下|停一停|停下|停|别说了|别讲了|别查了|打住){2,4}", key):
+        return True
     return bool(re.fullmatch(r"停{1,4}|(?:停一下){1,4}|(?:请你|请|麻烦你|你能不能|能不能|你)?(?:先)?"
                              r"(?:停一下|停一停|停下|暂停|暂停一下|停止|停止播报|停止播放|停止说话|暂停播报|"
                              r"(?:别|不用|不要)再?(?:说|讲|念|查)了|打住|停止查询)[吧啊]?", key)

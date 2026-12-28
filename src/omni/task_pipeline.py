@@ -481,7 +481,7 @@ class TaskPipeline:
     def _decide_phone(self, utterance, text, reason):
         """转写线程只排入文本与开口图。明确喊停优先清场，普通问题按确认顺序接话。"""
         candidate = utterance.response_sequence in self._phone_candidates
-        stop = playback_stop(text, interrupting=candidate and utterance.overlap)
+        stop = playback_stop(text, interrupting=candidate and utterance.overlap, mobile=True)
         changed = followup_text(text) if text else ""
         stale = time.monotonic() - utterance.ended_at > 15
         if candidate:

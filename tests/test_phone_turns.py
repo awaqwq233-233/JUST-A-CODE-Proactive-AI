@@ -651,8 +651,58 @@ def test_phone_explicit_stop_and_followup_retains_the_new_frame(mobile):
     assert pipe.tasks.empty()
 
 
+@pytest.mark.parametrize("text", ["别说了，停！", "停，别说了", "停一下，停", "別說了，停一下。"])
+def test_phone_combined_stop_drops_audio_and_queued_questions(mobile, text):
+    """两次喊停被切成同一句时，仍须撤销正在交付的声音和等待中的问题。"""
+    pipe = mobile.pipe
+    mobile.start(b"first")
+    mobile.finish("从一数到二十")
+    old = pipe.response_guard
+    old.submitted, old.consumed = 24000, 1200
+    mobile.start(b"next")
+    mobile.finish("这是什么牌子", overlap=True)
+    assert pipe._phone_questions and not old.is_set()
+    mobile.start(b"stop")
+    mobile.finish(text, overlap=True)
+    assert old.is_set() and not pipe._phone_questions and not pipe.take_prepared_reply()
+    assert pipe.counters["phone_playback_stops"] == 1
+    mobile.start(b"after")
+    mobile.finish("现在看到什么")
+    assert pipe.visual_intent[1] == "scene" and pipe.turn_jpeg == b"after"
+
+
+@pytest.mark.parametrize("text", ["我没说别说了，停", "别说了停这个词怎么写", "别说了，停不下来",
+                                  "听一下，听一下", "不要停，别停", "停，别说了然后打开文件"])
+def test_phone_stop_never_matches_a_substring(text):
+    """否定、引用、连续近音和夹带其他动作均不能触发停播。"""
+    from src.omni.dialogue import playback_stop
+    assert not playback_stop(text, interrupting=True, mobile=True)
+
+
+def test_phone_short_arithmetic_queues_in_order(mobile):
+    """旧答仍在生成时，两个简短算式按开口顺序保留，不卡断正在播放的回答。"""
+    pipe = mobile.pipe
+    mobile.start(b"first")
+    mobile.finish("从一数到二十")
+    old = pipe.response_guard
+    assert pipe.take_prepared_reply()[2] is old
+    for question in ("三加五呢？", "6加7呢"):
+        mobile.start(b"next")
+        mobile.finish(question, overlap=True)
+    assert len(pipe._phone_questions) == 2 and not old.paused
+    old.submitted, old.consumed, old.generating = 24000, 1200, False
+    for expected in ("3加5等于8。", "6加7等于13。"):
+        pipe.advance_phone()
+        _, answer, guard = pipe.take_prepared_reply()
+        assert answer == expected and not old.is_set() and not old.paused
+        guard.generating = False
+    assert not pipe._phone_questions and pipe.tasks.empty()
+
+
 @pytest.mark.parametrize("text,answer", [
     ("三加5等余级", "3加5等于8。"), ("十七加二十五等于几", "17加25等于42。"),
+    ("三加五等于解", "3加5等于8。"), ("六加七呢", "6加7等于13。"),
+    ("三加五等于一", ""), ("三加五", ""), ("你问三加五呢", ""), ("1.5加5呢", ""),
     ("请算4减去6等于多少", "4减去6等于负2。"), ("九十九乘以两等于几", "99乘以2等于198。"),
     ("十二除以四是多少", "12除以4等于3。"), ("从三数到一", "3、2、1。"),
     ("从一数到二十慢一点", "，".join(map(str, range(1, 21))) + "。"),
