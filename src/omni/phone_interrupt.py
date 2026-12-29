@@ -21,20 +21,20 @@ _PAST = r"(?:刚才|刚刚|之前|先前|前面|上面|原先|原来|方才)"
 _VERB = r"(?:数数?|报数(?:字)?|说|讲|念|读|播报|播放|播)"
 _TOPIC = r"(?:数列|数字|数数?|任务|工作|话题|问题|故事|讲解|内容|回答|查询|搜索|播放|播报|那段|结果)"
 _CONTINUE = r"(?:继续|接着|接下去|接上|续上|恢复)"
-_PAUSE_AT = r"(?:(?:被我)?(?:打断|停住|暂停|停下来?|停在|中断|断掉|断开|停|断))"
+_PAUSE_AT = r"(?:(?:被我)?(?:打断|打住|停住|暂停|停下来?|停在|中断|断掉|断开|停|断))"
 _BREAK = (rf"(?:(?:从?你?{_PAST}你?(?:{_PAUSE_AT}|{_VERB}到)?|从你?{_PAUSE_AT})"
           rf"的?(?:那个)?(?:地方|位置|那儿|那里|那段)|从?{_PAST}?的?断点(?:那儿|那里)?)(?:开始|起)?")
 _AFTER = rf"从{_PAST}的?(?:[那这]一?[个段句])?(?:数[字列]?|话|句子|内容)的?(?:后面|后边|下一句)"
-_OLD_PART = (rf"(?:{_PAST}你?(?:还?没{_VERB}完|{_VERB}到|未完成|没完成|被我打断|中断|暂停|停下)?"
+_OLD_PART = (rf"(?:你?{_PAST}你?(?:还?没{_VERB}完|{_VERB}到|未完成|没完成|被我打断|中断|暂停|停下)?"
              rf"的?(?:[这那]一?[个段件项])?(?:{_TOPIC}|型号|同款)?|(?:上|前)一?[个段件项]{_TOPIC})")
-_REST = rf"(?:(?:剩下|余下|后面|还?没{_VERB}完)(?:的|那[些个段]?)(?:{_TOPIC}|部分)?)"
+_REST = rf"(?:(?:剩下|余下|后面|还?没{_VERB}完)(?:的?[这那][些个段]?|的)(?:{_TOPIC}|部分)?)"
 _NO_RESTART = re.compile(
     r"(?:前面|之前|已经(?:说|数|讲|念|读)过)的?(?:不用|不要|别)(?:再)?(?:重复|重讲|重读|重数|重说)了?|"
     r"(?:不用|不要|别)再?从头(?:开始|算|数|说|讲|念|读)了?"
 )
 _YES = r"(?:没问题|当然可以|可以的?|好[的啊呀吧哇嘞]?|行[啊呀吧]?|嗯嗯?|要的?|需要的?|是的|对[的啊]?)"
 _ACK = re.compile(r"^(?:好[的啊呀吧]?|行[啊吧]?|知道了|明白了)(?:那就?|那么)?")
-_LEAD = re.compile(rf"^(?:好啦|当然听|{_YES}|那就|那么|那|就|接下来|当然|知道了|明白了){{0,3}}")
+_LEAD = re.compile(rf"^(?:好啦|当然听|(?:要|需要)的?[啊呀]|{_YES}|还是|那就|那么|那|就|接下来|当然|知道了|明白了){{0,3}}")
 _END = r"(?:就行|就好|一下)?(?:吧|啊|呀|呗|了|啦)?(?:谢谢你?)?"
 
 # 声明了新数字的请求必须先核对起终点。省略数字时只允许承接原话题及断点。
@@ -42,7 +42,7 @@ _RESUME_COUNT = re.compile(
     rf"(?:{_CONTINUE}(?:{_BREAK}|从(?P<start>{_ENDPOINT})(?:开始)?)?|{_BREAK}{_CONTINUE})"
     rf"(?P<direction>往下|往上|往回|倒)?数到(?P<end>{_ENDPOINT}){_END}"
 )
-_RESUME_ACTION = (rf"(?:(?:往下|接着|继续)?(?:{_VERB}|查|讲述|来|说话)"
+_RESUME_ACTION = (rf"(?:(?:往[下后]|接着|继续)?(?:{_VERB}|查|讲述|来|说话)"
                   rf"(?:下去|完{_REST}?|{_REST}|查(?:到|出来)的(?:结果|内容))?|往下)")
 _RESUME = re.compile(
     rf"(?:再)?(?:(?:继续){{2,3}}|"
@@ -68,6 +68,30 @@ _PROMPT_END = re.compile(
 _PROMPT_RESUME = re.compile(rf"再?(?:往下{_VERB}|把?{_REST}{_VERB}完|{_VERB}完{_REST}|"
                             rf"(?:把|将){_OLD_PART}(?:查|搜)完|我想(?:继续|接着)听你{_VERB}){_END}")
 
+# 临时停顿和放弃只用于前台。这里的对象不能是后台任务、查询、文档或任意应用。
+_VOICE = r"(?:数数?|报数(?:字)?|说|讲|念|读|朗读|播报|播放|播)"
+_SUBJECT = r"(?:数字|数列|数数?|报数|故事|讲解|内容|回答|朗读|播报)"
+_SEGMENT = rf"(?:[这那](?:一?[段句个]|些){_SUBJECT}?|{_SUBJECT})"
+_PASSAGE = (rf"(?:(?:你?(?:正(?:在)?|{_PAST}){_VOICE}的|{_PAST}我?(?:让|叫|请)你{_VOICE}的){_SEGMENT}?|"
+            rf"(?:剩下|余下|后面|后边|还?没{_VOICE}完)的?{_SEGMENT}?|{_PAST}的?{_SEGMENT}|{_SEGMENT})")
+_HERE = rf"(?:{_VOICE}到这[儿里]?|停在这[儿里]?)"
+_SHORT_PAUSE = r"(?:暂停(?:一?下|一?会儿?)?|(?:歇|休息)(?:一?下|一?会儿?|一歇)|稍停一?下|停一?会儿?)"
+_AFTER_PAUSE = (rf"(?:(?:后边|后面|剩下的|我)?(?:待会儿?|稍后|之后|等会儿?|过一会儿?|"
+                rf"等我(?:说(?:继续|可以)?|让你|叫你|通知你|准备好|回来)(?:了|以后|之后)?)"
+                rf"(?:你|我)?再(?:继续|接着)?(?:{_VOICE}|听|继续|接着)|等我(?:说(?:继续|可以)?|通知你|叫你))")
+_PAUSE_ONLY = re.compile(
+    rf"(?:把?(?:{_HERE}|{_PASSAGE})先?)?(?:先|暂时)?"
+    rf"(?:{_SHORT_PAUSE}(?:{_PASSAGE}|{_VOICE})?[吧啊啦]?{_AFTER_PAUSE}?|"
+    rf"(?:停一?下|停在这[儿里]?|打住){_AFTER_PAUSE})(?:吧|啊)?"
+)
+_FINISH = (rf"(?:(?:就|直接)?(?:结束|打住|停止|(?:{_VOICE})?到这[儿里]?"
+           r"(?:为止|就(?:挺好|可以|好|够|行)))[了啦吧]?)")
+_ABANDON_VOICE = re.compile(
+    rf"(?:算[啦了]|我?改主意了|够了|可以了)?{_PASSAGE}?(?:我(?=(?:就|都|也)?不(?:想|需要)?再?听)|你)?(?:就|都|也)?"
+    rf"(?:不用|不要|不必|不需要|不想|别|不)再?(?:{_CONTINUE}|往[下后])?"
+    rf"(?:{_VOICE}|听|{_PASSAGE}|接上|继续|接着)(?:下去)?[了啦吧]?{_FINISH}?"
+)
+
 
 def _decision_key(text):
     """只合并完全相同的重说，保留前后相反的决定、转述和其他操作，供整句语法拒绝。"""
@@ -78,6 +102,13 @@ def _decision_key(text):
         return ""
     key = parts[0] if len(set(parts)) == 1 else "".join(parts)
     return key.translate(_COUNT_CHARS)
+
+
+def _matches_voice(topic, key):
+    """显式限定了内容时只能操作该类播报，不能用别的数列终止故事或让搜索恢复读数。"""
+    return not ("数" in key and topic != "count"
+                or re.search("查|搜|型号|同款", key) and topic != "search"
+                or re.search("故事|讲解", key) and topic != "reply")
 
 
 def _resume_body(key):
@@ -128,7 +159,7 @@ def continuation(text, prompted=False):
         return ""
     # “好，那就不用了”中的“好”只在确认提示后当作应答语气。不能去掉“要”而把反问变成拒绝。
     refusal = re.sub(r"^(?:那就|算了)(?=.+)", "", _ACK.sub("", key) if prompted else key)
-    if any(_DECLINE.fullmatch(part) or prompted and _PROMPT_END.fullmatch(part)
+    if any(_DECLINE.fullmatch(part) or _ABANDON_VOICE.fullmatch(part) or prompted and _PROMPT_END.fullmatch(part)
            for part in (key, refusal)):
         return "decline"
     parts = spoken_clauses(text)
@@ -280,6 +311,20 @@ class PhoneInterruption:
         cue = RESUME_CUES.get(self.saved[0].topic)
         return bool(cue and visual_key(text) == visual_key(cue))
 
+    def playback_action(self, key, text):
+        """只给本次开口冻结的单个前台播报判停顿或放弃。入口仍按原次序核对有效期和提交动作。"""
+        self.expire()
+        active = tuple(g for g in self.reviews.get(key, ())
+                       if g.recoverable() and not g.receipt_only and not g.suspended)
+        if self.saved or len(active) != 1:
+            return ""
+        body = request_body(_decision_key(text))
+        if not body or not _matches_voice(active[0].topic, body):
+            return ""
+        if _PAUSE_ONLY.fullmatch(body):
+            return "pause"
+        return "decline" if _ABANDON_VOICE.fullmatch(body) else ""
+
     def control(self, text):
         """把续播决定限定在当前断点。无断点时不吞掉正常对话中的肯定语。"""
         self.expire()
@@ -294,13 +339,12 @@ class PhoneInterruption:
                 and original.count_sequence and _continues_count(text, original.count_sequence)):
             return "resume"
         action = continuation(text, prompted)
+        key = _decision_key(text)
+        if action == "decline" and _ABANDON_VOICE.fullmatch(key) and not _matches_voice(original.topic, key):
+            return ""
         if action == "resume":
-            key = visual_key(text).translate(_COUNT_CHARS)
             # “接着查”不能接回数列，反之也不可以。口头说“继续说”仍适用于当前的播报。
-            if (not original.suspended or not original.recoverable()
-                    or "数" in key and original.topic != "count"
-                    or re.search("查|搜|型号|同款", key) and original.topic != "search"
-                    or re.search("故事|讲解", key) and original.topic != "reply"):
+            if not original.suspended or not original.recoverable() or not _matches_voice(original.topic, key):
                 return ""
         return action
 

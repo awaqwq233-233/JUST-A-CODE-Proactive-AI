@@ -145,7 +145,7 @@ def step_m0(args):
         log("[dry-run] 自检百炼实时语音、复刻音色模板和 Qwen4 三档模型，不读取密钥或发起连接。")
         log("[dry-run] 使用合成画面和静音自检手机开口选帧、连续取景、JPEG 编码、本机有声判断与手机词表，不打开设备。")
         log("[dry-run] 以模拟转写检查百炼手机发图、无字查同款、插话算术和续播控制。")
-        log("[dry-run] 检查手机任务独立授权、画面转清单与中文 CSV 回读，不运行真实任务。")
+        log("[dry-run] 检查手机任务独立授权、画面转清单、中文 CSV 和 PPTX 回读，不运行真实任务。")
         log("[dry-run] 离线核对本地免费网页搜索的产品词、跨站标题与百炼图搜图回执格式，不访问搜索服务。")
         log("[dry-run] 用模拟回执核对百炼分项估算，导入本地说话人对照工具，不读取音频。")
         log("[dry-run] macOS 26+ 使用系统 swiftc 构建并自检 SwiftUI Liquid Glass 工作台。")
@@ -242,6 +242,10 @@ def step_m0(args):
          "assert plan_turn('把眼前的物品列成一份清单').view and plan_turn('这是什么型号') is None; "
          "from src.brain.agent.phone_delivery import required_files; "
          "from src.brain.agent.office_output import csv_bytes, read_csv_artifact; "
+         "from src.brain.agent.presentation import presentation_bytes, read_presentation; "
+         "slides = [{'title':'读书会','points':['一起讨论作品']}]; "
+         "assert read_presentation(presentation_bytes(slides)) == slides; "
+         "assert plan_turn('交给你个任务，做一份四页的读书会演示文稿').kind == 'assistant'; "
          "assert required_files('汇总我选的两个 CSV，以 Word 文档的形式输出') == {'.docx'}; "
          "sample = csv_bytes([['项目','内容'], ['中文','=1+1']]); "
          "assert read_csv_artifact(sample)['rows'] == [['中文', \"'=1+1\"]]; "
@@ -303,7 +307,7 @@ def step_m0(args):
         log("[自检失败] Gateway 或 GUI 依赖未就绪，请检查安装输出。")
         log(verification.stderr or verification.stdout)
         return False
-    log("[自检通过] Gateway、百炼适配器、GUI、后端控制和独立 Qwen 依赖已就绪。手机任务授权和 CSV 回读通过，未联网或打开设备。")
+    log("[自检通过] Gateway、百炼适配器、GUI、后端控制和独立 Qwen 依赖已就绪。手机任务授权、CSV 和 PPTX 回读通过，未联网或打开设备。")
     if "optional-voice-template-missing" in verification.stdout:
         log("[提示] 可选的银狼参考音校验失败，无法新建复刻音色。百炼预设 Tina 仍可用。")
     else:

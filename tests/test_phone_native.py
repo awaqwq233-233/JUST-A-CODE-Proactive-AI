@@ -90,7 +90,7 @@ def test_every_twenty_item_sequence(voice):
 
 @pytest.mark.parametrize("text", [
     "0、2。", "01、2。", "0、1，2。", "2、2。", "1、2、1。", "收到1、2。",
-    "、".join(map(str, range(21))) + "。", "99、100。", "3加5等于9。", "7除以2等于3。",
+    "、".join(map(str, range(51))) + "。", "99、100。", "3加5等于9。", "7除以2等于3。",
     "型号等于8。", "3加5等于8。继续。", "等于", "一", "搜到的相似款是手机。",
 ])
 def test_no_arbitrary_phrase_or_invalid_answer(voice, text):
@@ -205,6 +205,63 @@ def render_sequence(output, size):
     block = np.empty((size, 1), dtype=np.float32)
     output.speaker_callback(block, size, None, False)
     return block[:, 0]
+
+
+@pytest.mark.parametrize("text", native.WORK_NOTICES)
+def test_task_status_clips_play_once_without_waiting_for_a_model(voice, text):
+    """固定工作回执只提交一次，下一次声卡回调即能发声。取消后余音不可继续交付。"""
+    client, pipe, queue = queue_client()
+    client._native = voice
+    guard = pipe.response_guard
+    guard.protect()
+    speaker = LiveDevices(None, None, 0)
+    assert client._work_voice("visual:1:task", text, guard, speaker)
+    assert not guard.generating and not queue.pending
+    assert not client._work_voice("visual:1:task", text, guard, speaker)
+    np.testing.assert_array_equal(render_sequence(speaker, 1200), voice.clips[text][:1200])
+    guard.set()
+    assert not render_sequence(speaker, 1200).any()
+
+
+@pytest.mark.parametrize("mode", ["dynamic", "missing", "withdraw", "superseded", "stopped"])
+def test_work_voice_never_substitutes_another_response(voice, mode):
+    """未预制的回执只交给原会话，撤权或过期时连模型请求也不能重发。"""
+    client, pipe, queue = queue_client()
+    client._native = voice
+    guard = pipe.response_guard
+    guard.protect()
+    text = native.WORK_NOTICES[0]
+    if mode == "missing":
+        del voice.clips[text]
+    elif mode == "dynamic":
+        text = "上海明天下午有小雨。"
+    elif mode == "withdraw":
+        guard.bind_validity(lambda: False)
+    elif mode == "superseded":
+        pipe.response_guard = PhoneGuard()
+    else:
+        client._stop.set()
+    speaker = LiveDevices(None, None, 0)
+    allowed = mode in {"dynamic", "missing"}
+    assert client._work_voice("visual:1:task", text, guard, speaker) is allowed
+    assert not guard.submitted and bool(queue.pending) is allowed
+    assert not render_sequence(speaker, 1200).any()
+
+
+def test_appending_work_status_clips_keeps_previous_numbers_bound_to_their_voice(tmp_path):
+    """增量补装时旧数字不需重制。新增音频也要绑定原词及模板。"""
+    reference = waveform(1)
+    cache = native.NativeVoice.load(reference, tmp_path)
+    assert native.VOCABULARY[:len(native._BASE_VOCABULARY)] == native._BASE_VOCABULARY
+    cache.save("十七", waveform(3))
+    text, other = native.WORK_NOTICES[:2]
+    cache.save(text, waveform(4))
+    first = cache.folder / f"{native.VOCABULARY.index(text)}.pcm"
+    second = cache.folder / f"{native.VOCABULARY.index(other)}.pcm"
+    second.write_bytes(first.read_bytes())
+    readback = native.NativeVoice.load(reference, tmp_path)
+    assert set(readback.clips) == {"十七", text}
+    assert not native.NativeVoice.load(waveform(2), tmp_path).clips
 
 
 @pytest.mark.parametrize("question", ["从一数到二十", "慢慢从二十数到一"])

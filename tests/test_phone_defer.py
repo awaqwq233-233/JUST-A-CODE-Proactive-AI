@@ -166,7 +166,7 @@ def test_chained_questions_have_an_absolute_shelf_deadline():
 
 @pytest.mark.parametrize(("prefix", "keep"), [
     ("先等下，我要问你", True), ("等一下，我问你，", True), ("稍等一下我想问你", True),
-    ("先别播，", False), ("先不要现在播，", False), ("先停一下，", False),
+    ("先别播，", False), ("先不要现在播，", False), ("先停一下，", True),
 ])
 def test_local_interjection_is_not_a_cancellation(prefix, keep):
     """同一个算式，插话保留断点，明确停播换题清除旧答。"""

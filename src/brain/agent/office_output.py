@@ -18,14 +18,18 @@ def draft_page(artifacts, name, offset):
     from .materials import office_text
     if type(offset) is not int or offset < 0:
         raise AgentRefused("草稿偏移须为非负整数，第一页从 0 开始")
-    if not isinstance(name, str) or not re.fullmatch(r"[\w\- ]{1,60}\.(?:txt|csv|xlsx|docx)", name):
-        raise AgentRefused("只接受本任务已保存的 txt、csv、xlsx 或 docx 草稿名称")
+    if not isinstance(name, str) or not re.fullmatch(r"[\w\- ]{1,60}\.(?:txt|csv|xlsx|docx|(?i:pptx))", name):
+        raise AgentRefused("只接受本任务已保存的 txt、csv、xlsx、docx 或 pptx 草稿名称")
     data = artifacts.get(name)
     if not isinstance(data, bytes):
         raise AgentRefused("未找到同名草稿，请核对写入工具返回的名称")
     try:
         if name.endswith((".txt", ".csv")):
             text = data.decode("utf-8-sig")
+        elif name.casefold().endswith(".pptx"):
+            from .presentation import read_presentation
+            text = "\n\n".join("\n".join([f"第{i}页　" + slide["title"], *slide["points"]])
+                               for i, slide in enumerate(read_presentation(data), 1))
         else:
             text = office_text(data, "." + name.rsplit(".", 1)[1])
     except (ValueError, KeyError, IndexError, OSError, zipfile.BadZipFile, ParseError) as error:
@@ -33,12 +37,17 @@ def draft_page(artifacts, name, offset):
     return {"text": text[offset:offset + 1200], "length": len(text), "offset": offset}
 
 
+def archive_xml(content):
+    """所有 Office 部件使用同一 UTF-8 声明，供仅允许自有模板的严格回读复核。"""
+    return ('<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + content).encode("utf-8")
+
+
 def archive_bytes(files):
     """封装UTF-8 OOXML，各部件不含外链、宏或可执行对象。"""
     output = io.BytesIO()
     with zipfile.ZipFile(output, 'w', zipfile.ZIP_DEFLATED) as archive:
         for name, content in files.items():
-            archive.writestr(name, '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' + content)
+            archive.writestr(name, archive_xml(content))
     return output.getvalue()
 
 

@@ -6,6 +6,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from . import phone_weather as weather
+from .phone_readings import percentage_limit
 from .phone_status import Sample
 from .search_query import normalized_query
 
@@ -32,16 +33,16 @@ class Continuation:
     mode: str = ""
 
 
-_FRAGMENT = re.compile(r"^[a-zA-Z0-9一-龥，,。？?！!、：:~ \-]{1,44}$")
+_FRAGMENT = re.compile(r"^[a-zA-Z0-9一-龥，,。？?！!、：:~％% \-]{1,44}$")
 _SHIFT = re.compile(r"^(?:那么?|还有|再(?:给我)?(?:查查|看看|看一下|查一下)|改成|改到|换成|换到|换个城市查|再问下|再问一下),?")
 _STATUS = {
     "cpu": "查看本机CPU占用率", "memory": "查看本机可用内存", "battery": "本机电量还剩多少",
-    "disk": "查看本机硬盘空间", "boot": "本机开机多久了", "all": "查看本机系统状态",
+    "disk": "查看本机硬盘空间", "boot": "本机开机多久了", "all": "查看本机系统状态", "time": "现在几点",
 }
 _SUBJECT = {
     "cpu": "cpu", "处理器": "cpu", "内存": "memory", "运行内存": "memory", "ram": "memory",
     "电量": "battery", "电池": "battery", "磁盘": "disk", "硬盘": "disk", "系统盘": "disk",
-    "开机时间": "boot", "开机时长": "boot",
+    "开机时间": "boot", "开机时长": "boot", "时间": "time", "时钟": "time",
 }
 _CHANGE = re.compile(
     r"(?:(?:现在|这会儿?)?(?:跟|和|比)(?:刚才|之前|上次|刚刚|前一次)(?:相比|比起?来?)?)?"
@@ -90,10 +91,16 @@ def status_context(fields, text, sample, now):
         question = "这台电脑为什么这么慢"
     if field == "cpu" and re.search("空闲|余量|还剩|富余", text):
         question = "查看本机CPU空闲"
+    if field == "time" and "秒" in text:
+        question = "现在几点几分几秒"
+    if field == "battery" and re.search("多久|多长时间|几个?小时|多少(?:个?小时|分钟)", text):
+        # 估计剩余时间不能跟电量百分比相减。“现在呢”要重新询问同样的时长。
+        question = "这台电脑还要多久充满" if "充" in text else "这台电脑还能用多久"
+        sample = None
     if field == "disk" and sample and sample.label == "数据盘已用":
         question = "本机硬盘用了多少"
     if field == "memory":
-        if re.search("占用率|使用率|百分之|占比|用了几成", text):
+        if (sample and sample.percent) or re.search("占用率|使用率|百分之|占比|用了几成", text):
             question = "查看本机内存占用率"
         elif re.search("占用|用量|已用|用了|占了|使用情况|用掉|用到|占掉", text):
             question = "本机内存用了多少"
@@ -108,6 +115,13 @@ def _system(recent, key, marked):
     topic = key.removesuffix("呢")
     if marked and topic in _SUBJECT:
         return Continuation(_STATUS[_SUBJECT[topic]], recent)
+    if field == "time" and topic in {"星期几", "礼拜几", "周几", "几号", "几月几日", "日期", "哪一年"}:
+        return Continuation("今天" + topic, recent)
+    if recent.sample and recent.sample.percent:
+        base, limit = percentage_limit(key)
+        if not base and limit is not None:
+            # 用户省去主语追问阈值时，必须有同口径的百分比历史，不把可用 G 数解释成占用率。
+            return Continuation(recent.question + key, recent)
     if re.fullmatch(r"为什么这么(?:卡|慢)|怎么这么(?:卡|慢)|怎么突然(?:卡|慢)了", topic):
         return Continuation("这台电脑为什么这么慢", recent)
     if field in {"battery", "memory", "cpu", "disk"}:
@@ -120,7 +134,7 @@ def _system(recent, key, marked):
     if field == "battery" and re.fullmatch(r"(?:还|有|有没有|是不是)?在充电吗?|充上了没|充电状态", topic):
         return Continuation("这台电脑还在充电吗", recent)
     if field == "battery" and re.fullmatch(r"(?:还|大概)?(?:能|可以|要|需要)?(?:用|撑|坚持|续航|充电?)?"
-                                           r"(?:多久|多长时间)(?:能|才能)?(?:充满)?", topic):
+                                           r"(?:多久|多长时间|几个?小时|多少(?:个?小时|分钟))(?:能|才能)?(?:充满)?", topic):
         return Continuation("这台电脑还要多久充满" if "充" in topic else "这台电脑还能用多久", recent)
     if field in {"battery", "memory", "cpu", "disk"} and re.fullmatch(
             r"(?:还剩|剩下|剩|还有|还可用|空闲)(?:了)?多少(?:个?g|百分比)?|剩余(?:的)?|可用的?", topic):

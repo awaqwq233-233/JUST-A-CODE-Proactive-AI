@@ -15,9 +15,10 @@ from .phone_dialogue import PhoneGuard, preparing_visual
 class ProductProbe:
     """仅让同一台 Mac 上的 MiniCPM 静默补看一次开口图。结果不进入字幕、播报或任务系统。"""
 
-    def __init__(self, sequence, jpeg, guard, *, appearance=False):
+    def __init__(self, sequence, jpeg, guard, *, appearance=False, detail=None):
         """单独使用产品请求编号，避免与普通视觉回答、迟到回执或下一问混淆。"""
-        self.identifier = f"product:{sequence}"
+        self.identifier = f"product:{sequence}" if detail is None else f"product:{sequence}:detail"
+        self.detail = detail
         self.jpeg, self.guard = jpeg, guard
         self.appearance = appearance
         self.sent = False
@@ -33,6 +34,13 @@ class ProductProbe:
         if busy:
             return None
         self.sent = True
+        if self.detail is not None:
+            from .phone_product_question import ProductQuestion
+            if (not isinstance(self.detail, ProductQuestion) or self.detail is not self.guard.product_question
+                    or self.guard.manual or not re.fullmatch(r"[a-z0-9\u4e00-\u9fff]{2,64}", self.detail.prompt())):
+                self.result.set_result("")
+                return None
+            return {"id": self.identifier, "kind": "question", "question": self.detail.prompt()}
         if self.appearance:
             return {"id": self.identifier, "kind": "question",
                     "question": "根据画面中主要实物的外形结构和标志说出最可能的品牌和品类没有文字也请判断能看出的类别不要猜代号"}

@@ -208,7 +208,7 @@ async def prepare_group(ws, model, cache, group):
 
 
 async def prepare_missing(ws, model, cache):
-    """优先准备三句续播和固定查图话术，再核对整套 0–99 数字，不使用测试题专用录音。"""
+    """先逐句复听续播、查图和工作状态提示，再核对整套 0–99 数字，不使用测试题专用录音。"""
     for phrase in NOTICES:
         if phrase in cache.clips:
             continue

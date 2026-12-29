@@ -54,7 +54,7 @@ def prepare_voice(*, dry_run=False):
 
 
 def prepare_labels():
-    """构建 Vision 小工具，核对合成型号、品类分类、图像比对和固定尺寸解码。"""
+    """离线构建 Vision 小工具，自检合成型号、品类、同图、尺寸和营业时段。"""
     sys.path.insert(0, str(ROOT))
     try:
         from src.omni.phone_labels import SOURCE, asset_dir
@@ -77,9 +77,9 @@ def prepare_labels():
             positive = subprocess.run([binary, "--self-test"], stdin=subprocess.DEVNULL,
                                       capture_output=True, timeout=60)
         except subprocess.TimeoutExpired:
-            raise ValueError("Vision 合成型号识别超时，请检查 macOS 图像服务后重试手机安装") from None
+            raise ValueError("Vision 合成图识别超时，请检查 macOS 图像服务后重试手机安装") from None
         if positive.returncode or not positive.stdout:
-            raise ValueError(f"Vision 未读对内置测试型号，识别器退出码 {positive.returncode}")
+            raise ValueError(f"Vision 合成图或字段自检失败，识别器退出码 {positive.returncode}")
         target.mkdir(exist_ok=True, mode=0o700)
         binary.replace(target / binary.name)
     print("手机标识识别器已准备")
@@ -98,7 +98,7 @@ def install(dry_run=False):
     """校验官方或离线归档，在同一文件系统内一次性发布完整安装。"""
     if dry_run:
         print(f"手机桥接 5.0.1（macOS arm64）→ {DEST}；SHA256 {ARCHIVE_SHA}")
-        print("本机 swiftc 构建 Vision 识别器，核对合成型号和同图比对，不录音或播放。")
+        print("本机 swiftc 构建 Vision 识别器，核对合成型号、同图比对、尺寸和营业时段，不录音或播放。")
         return
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise SystemExit("手机桥接当前支持 macOS Apple Silicon")

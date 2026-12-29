@@ -92,9 +92,20 @@ def matches(vocabulary, text):
             if match[0].casefold() in mapping}
 
 
+_FRAMING = re.compile(
+    r"(?<![这那只个支颗枚])(?:镜头|摄像头|相机)"
+    r"(?:里[面头]?|中(?!心)|正?对着|正?前(?:方|面|边|头|(?=的|[这那是有谁我左右]|什么|哪个|$)))的?"
+)
+
+
+def framed_item(text):
+    """只去掉“镜头里”这类取景词。保留“这只镜头”“镜头前盖”等对器材本身的指代。"""
+    return _FRAMING.sub("", text.translate(str.maketrans("遊戲機鏡頭攝裡這個", "游戏机镜头摄里这个")))
+
+
 def product_kind(text):
     """只取问句中唯一一个词表内的实物类别，不用说话人的自由描述构造查询。"""
-    kinds = matches(TYPES, text.translate(str.maketrans("遊戲機", "游戏机")))
+    kinds = matches(TYPES, framed_item(text))
     return next(iter(kinds)) if len(kinds) == 1 else ""
 
 

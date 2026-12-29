@@ -48,11 +48,17 @@ PHONE_INSTRUCTIONS = _ROLE + (
 ) + _LIMITS
 
 
+_PRODUCT_SPLIT = (
+    "当用户同时问眼前实物的型号和材料、外观或用途，且没有要求只看标签、禁止查询或交办其他工作时，"
+    "客户端会核对并回答型号。你只回答其余所问的细节，指明部位或左右，不提品牌和代号。"
+)
+
+
 class BailianError(RuntimeError):
     """只向界面和终端传递本地定义的提示，不携带服务端报文。"""
 
 
-def session_options(voice=VOICE, *, vad_mode=DEFAULT_VAD, phone_usb=False):
+def session_options(voice=VOICE, *, vad_mode=DEFAULT_VAD, phone_usb=False, phone_lookup=False):
     """指定单声道输入输出、语音转写和自动轮次，不注入本地记忆或工具。"""
     if vad_mode not in VAD_MODES:
         raise ValueError("不支持的百炼语音检测模式")
@@ -65,7 +71,8 @@ def session_options(voice=VOICE, *, vad_mode=DEFAULT_VAD, phone_usb=False):
         "input_audio_transcription": {"model": "qwen3-asr-flash-realtime"},
         "turn_detection": {"type": vad_mode, "silence_duration_ms": 600,
                            "create_response": True, "interrupt_response": False},
-        "instructions": PHONE_INSTRUCTIONS if phone_usb else INSTRUCTIONS,
+        "instructions": (PHONE_INSTRUCTIONS + (_PRODUCT_SPLIT if phone_lookup is True else "")
+                         if phone_usb else INSTRUCTIONS),
         "enable_search": False,
     }
 
@@ -96,9 +103,9 @@ async def receive(ws):
     return event
 
 
-async def initialize(ws, voice=VOICE, *, vad_mode=DEFAULT_VAD, phone_usb=False):
+async def initialize(ws, voice=VOICE, *, vad_mode=DEFAULT_VAD, phone_usb=False, phone_lookup=False):
     """等待两次服务端确认，音频格式或 VAD 不兼容时在打开采集流前退出。"""
-    options = session_options(voice, vad_mode=vad_mode, phone_usb=phone_usb)
+    options = session_options(voice, vad_mode=vad_mode, phone_usb=phone_usb, phone_lookup=phone_lookup)
     await _configure(ws, voice, options, vad_mode)
 
 

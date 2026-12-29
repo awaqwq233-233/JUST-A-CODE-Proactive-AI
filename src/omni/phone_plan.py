@@ -4,9 +4,10 @@ from dataclasses import dataclass
 import re
 import unicodedata
 
-from src.brain.agent.phone_delivery import CAMERA_VIEW, delivery_query, public_topic, required_files, spoken_query
-from src.tools.phone_readings import device_context, read_fields
+from src.brain.agent.phone_delivery import CAMERA_VIEW, delivery_query, public_topic, required_files, spoken_query, spoken_research
+from src.tools.phone_readings import device_context, read_fields, reading_clauses
 from .dialogue import greeting_answer, incomplete_transcript, playback_stop, visual_key
+from .phone_address import not_addressed, request_text
 from .phone_context import is_printed_question, quoted_product_request, reported_speech, view_question
 from .phone_dialogue import label_fields, number_answer, visual_turn
 from .phone_request import (
@@ -27,6 +28,7 @@ class Plan:
     lookup: bool = False
     prompt: str = ""
     verified_prior: bool = False
+    local_read: tuple = ()
 
     @property
     def background(self):
@@ -40,13 +42,13 @@ _NEGATIVE = re.compile(
     r"(?:晚一点|晚点|下次|等会儿?|待会儿?|回头|之后|以后|改天|过会儿?)(?:我|我们|你)?吧[啊呀了]?$|"
     r"(?:取消|撤回)(?:刚刚?|刚才|上面|之前)?的?(?:请求|命令|操作|指令|要求)[吧啊呀了]?$|"
     r"(?:先)?(?:等等|缓缓|等下|放一放|搁一搁|放着|不着急|不急着做|暂缓|还没想好)[吧啊呀了]?$|"
-    r"算了|打住|当我没说|说错了|不对[啊哦]?我|先不做|没叫|别(?:把|将|整理|写|读|做|处理|生成|点击|汇总|打开|联网|取消|暂停|继续)|"
+    r"算了|打住|当我没说|说错了|不对[啊哦]?我|先不做|没叫|(?<!分)别(?:把|将|整理|写|读|做|处理|生成|点击|汇总|打开|联网|取消|暂停|继续)|"
     r"^(?:你可|你|请你?|千万|先|可|都|再|也|我说|我让你|帮我|真的){0,4}(?:千万)?别(?!的)|"
     r"(?:他|她|我|同事|同学|有人|别人|朋友|老师|家人|对方).{0,6}(?:让别人|跟.{0,5}说|在说|说了句|说的是|在喊|喊着)|"
     r"是不是说|电视里|收音机|背景音|在重复|有人.{0,6}喊|听见.{0,5}说|别人说|字幕|广告里|"
     r"写(?:着|的是|了什么)|写有|有一行字|这句|那句话|这几个字|请跟读|跟着念|照着念|复述|举例|万一|"
     r"^(?:请问|我想知道)?你(?:会|能做什么|支持|能帮我做什么|可以做什么)|"
-    r"别(?:帮|给|替|查|搜|记|存|打开|执行|运行|看|访问|读|用|发|联网)|不要|不准|不许|禁止|"
+    r"(?<!分)别(?:帮|给|替|查|搜|记|存|打开|执行|运行|看|访问|读|用|发|联网)|不要|不准|不许|禁止|"
     r"不必|不用|不要|先不|没让|没有让|不需要|无需|不想|不可以|不同意|不得|不希望|"
     r"^(?:我|你)?(?:没说|刚才说过|刚说过|不是让|没叫|没要求)|"
     r"^(?:比如|比如说|假如|如果|假设|要是|例如|当我|请复述|请解释|我听到|听到|有人让我|有人让你)|"
@@ -173,8 +175,13 @@ def _memory_kind(text, key):
     return ""
 
 
-def _system_alias(key):
+def _system_alias(key, text=""):
     """补齐口语查询中的省略动词，只产生只读系统字段，不转写成能操作电脑的指令。"""
+    # visual_key 会删除小数点和停顿。不能把“8.5%”错判为“85%”，也不能粘合两个指标。
+    if re.search(r"\d[.,，]\d", text):
+        return ()
+    if re.search(r"[,，；;。？！?!、].", text) and (parts := reading_clauses(text)):
+        return tuple(parts)
     if fields := read_fields(key):
         return fields
     short = _FIRST_PERSON.sub("", key, count=1)
@@ -221,6 +228,41 @@ def _visual_part(text):
             return "画面中的物品是什么品牌", ()
         return "眼前画面有哪些主要物品", ()
     return "", ()
+
+
+_WEATHER_JOIN = re.compile(
+    r"\s*(?:[,，、。；;？！?!]\s*(?:以及|另外|同时|顺带|和|还有|顺便|然后|并且|再)?|"
+    r"(?:顺带|顺便|还有|另外|同时|以及|然后|并且|和|跟|再(?=帮|给|替|查|报|看|念)))\s*")
+
+
+def _forecast_and_read(text):
+    """分别验证两个只读子句。后台只拿到可再次独立解析的城市天气，另一句留在本机。"""
+    from src.tools.phone_weather import weather_request
+    key = visual_key(text)
+    if (not 6 <= len(text) <= 100 or not re.search("天气|预报|气温|降温|[雨雪伞]|风力|几度|冷热", key)
+            or not re.search("电脑|本机|笔记本|mac|内存|电量|多少电|硬盘|cpu|开机|处理器|数据盘", key)
+            or re.search(r"登录|如果|否则|假如|之后再|发给|转达|除了|还是|或者|我说|朋友|同事|别的|只要", key)):
+        return None
+    text = text.strip(" 。，,？?！!；;")
+    options = {}
+    for split in _WEATHER_JOIN.finditer(text):
+        first, second = text[:split.start()].strip(), text[split.end():].strip()
+        for local, public in ((first, second), (second, first)):
+            if not local or not public or re.search("上网|网页|联网|互联网|网上|搜", visual_key(local)):
+                continue
+            local = re.sub(r"^(?:再|也|另外|顺便|还)(?=帮|报|念|查|读|看|给)", "", local)
+            fields = _system_alias(visual_key(local), local)
+            if not fields or len(fields) != 1 or fields[0] not in {"cpu", "battery", "memory", "disk", "boot"}:
+                continue
+            forecast = weather_request(public)
+            if (not forecast or forecast[0] != "web" or not public_topic(forecast[1])
+                    or weather_request(forecast[1]) != forecast):
+                continue
+            # 不能把模糊话题、转述或两个名词的并列当成一次实际请求。
+            if not re.search(r"查|看|报[一给个下]|帮我|告诉我|问|多少|如何|怎么样|还有|会不会|[吗呢？?]", key + text):
+                continue
+            options[(fields, forecast)] = Plan("web", forecast[1], forecast, lookup=True, local_read=(fields, local))
+    return next(iter(options.values())) if len(options) == 1 else None
 
 
 def _product_followup(text, key, prior, lookup):
@@ -290,6 +332,7 @@ def selected_material(key):
     """“选中的这张图”指向已授权的资料，不能因“这张”转而采集镜头内容。"""
     return bool(_PRIOR_UPLOAD.search(key) or re.search(
         r"(?:附件(?:里|中|内|的)|(?:从|根据|读取|分析|检查|汇总|对照|整理|在|对|我的|这份)附件|"
+        r"(?:我|已经|已)?授权(?:使用|读取|提供)?的(?:这几?|那几?|[一二三两几]份)?(?:说明书|文档|文件|资料|报告|表格|笔记)|"
         r"(?:这|那)(?:一|两|几|三|四)?(?:份|个|张|些)(?:csv|excel|xlsx?|word|docx?|pdf)(?![a-z0-9])|"
         r"(?:我|已|刚刚|刚才)?(?:已?选中|已选|选择|选好|选(?=的)|挑(?:选|好|中)?(?=的)|所选|粘贴|提供|添加|已上传|上传过|提交)的?"
         r"(?:[这那一两三四五几张个份些段批]+)?(?:图|照片|文件|表格|电子表|工作表|文档|文字|内容|资料|材料|报告|附件|"
@@ -299,14 +342,20 @@ def selected_material(key):
 
 def _request_clause(explicit, text):
     """只从发令动词开头，或先观察再明确派发的分句接受工作。叙述内容本身不产生任务。"""
+    # 交办前缀后仍须有完整制件指令。只在判定交办时处理，不把归一化结果当检索词或新的授权。
+    explicit = re.sub(r"^(?:我?(?:交给你|交办给你|安排给你|给你)(?:一?[个项件])?小?(?:任务|工作|活儿?)"
+                      r"(?:麻烦你?|请你?|帮我|替我|给我|先){0,3}|你(?:帮我|替我|给我))"
+                      r"(?=做|写|制作|生成|整理|把|将|根据|用|结合|输出|导出)", "", explicit)
     if "教程" in explicit and not re.search(
             r"(?:上网|联网|网上)?(?:查[一下查询]*|搜[一下搜索]*|找一?下|找找|检索)[^，。]{0,28}教程", explicit):
         return False
     if re.search(r"花多久|要用多久|需要多长|要多久|什么工具|难学|软件多|怎么做|我再想想|等等|"
                  r"是不是正在|是不是帮我|是不是(?:很|挺|有点|不)?(?:难|容易|麻烦|费时|可行)|这[几一二三四五六七八九十]个字|短语|难吗|是什么意|你觉得", explicit):
         return False
+    if explicit.startswith("准备") and ".pptx" in required_files(text):
+        return True
     if re.match(r"把|将|根据|利用|用|对|在|从|为我|读|仔细|写|做|出一|查|搜|看下|上网|联网|网上|保存|导出|列|"
-                r"来一|生成|结合|以|按照|按|基于|给|找|制作|设计|新建|建一|一份|输出|制成|汇总成|存为|存成", explicit) or _WORK_VERB.match(explicit):
+                r"来一|生成|结合|以|按照|按|基于|给|找|制作|设计|新建|建一|一份|输出|制成|汇总成|存为|存成|清点|盘点", explicit) or _WORK_VERB.match(explicit):
         return True
     if re.match(r"我(?:想要|需要|要)(?:一份|一个|一篇|一张).{1,36}(?:请你?|帮我|给我)(?:写|整理|输出|制|做|生成|导出)", explicit):
         return True
@@ -361,7 +410,9 @@ def plan_turn(text, prior=""):
     """只为最终用户转写签出一次可选工具范围。未匹配的自然问题仍交给实时对话模型。"""
     if incomplete_transcript(text) or not 2 <= len(text.strip()) <= 360 or re.search(r"[<>]", text):
         return None
-    text = unicodedata.normalize("NFKC", text.strip())
+    if not_addressed(text):
+        return None
+    text = unicodedata.normalize("NFKC", request_text(text).strip())
     key = visual_key(text)
     if not key or _PRIVATE.search(key) or re.search(r"[“”‘’「」『』\x22\x60<>]", text):
         return None
@@ -382,7 +433,7 @@ def plan_turn(text, prior=""):
     if re.search("要不要|需不需要|用不用|可不可以", key):
         from src.tools.phone_weather import weather_request
         from src.brain.agent.weather_document import phone_document_query
-        if weather_request(text) or phone_document_query(text):
+        if weather_request(text) or phone_document_query(text) or _forecast_and_read(text):
             intent_key = re.sub(r"要不要|需不需要|用不用|可不可以", "", key)
     if _NEGATIVE.search(intent_key):
         if (narrow := re.fullmatch(r"(?:手机|手表|平板)(?:先)?不管((?:我的|我这台|这台)?(?:电脑|笔记本|mac|本机).+)", key)):
@@ -416,7 +467,7 @@ def plan_turn(text, prior=""):
                      r"(?:是|有)?(?:哪些|什么|多少|几号|哪天)[呢吗呀]?", key) and view_question(text)):
         return None
     if _COMMAND.search(_PRIOR_UPLOAD.sub("选中的资料", key)) or re.search(r"运行(?!测试|状态|情况|内存|了?(?:多久|多长时间))|脚本|shell|终端|发邮件|发消息|发微信|转给|发布到|"
-                                        r"(?:然后|之后|后|再|并且|顺便|同时|和)(?:帮我|给我)?(?:打开|启动|操作|点击|发送|输入)", key):
+                                        r"(?:然后|之后|后|再|并且|顺便|同时|和)(?:帮我|给我)?(?:打开|启动|操作|点击|发送|输入|执行它|执行指令|照着做)", key):
         return clarification(text, "这条指令超出了语音工具的范围，没有执行。")
     memory_text = memory_directive(text) or re.sub(
         r"^(?:请你|我?想让你|请你?帮我|麻烦你?帮我|你能不能帮我)[，, ]*(?=记住|记一下|记着)", "", text)
@@ -438,9 +489,37 @@ def plan_turn(text, prior=""):
             return Plan("local", text, local, prompt="" if route_instruction(text) == local else command)
     explicit = _FIRST_PERSON.sub("", key, count=1)
     deliver = required_files(text)
+    if (not re.search(CAMERA_VIEW + r"|画面|图里|图中|照片|眼前|面前|手上|手里", key)
+            and re.search(r"(?:这|那|我选的|选中的?|我提供的?|我上传的?|我发给你的?|读取|读一下|修改|编辑|从|根据|把|将)"
+                          r"(?:一?份|个|张|这些|我的)?(?:pptx?|powerpoint|演示文稿|幻灯片)(?![a-z])", key)
+            and re.search(r"选中|选的|上传|提供|读取|读一下|修改|编辑|总结|概括|分析|提取|转成|整理|导出|生成|写成|做成|从|根据|查询|上网|联网", key)):
+        return clarification(text, "我能新建演示文稿。要用已有幻灯片的内容，请把文字粘贴到任务资料里。")
+    if ".pptx" in deliver:
+        from src.brain.agent.phone_delivery import requested_slide_count
+        try:
+            requested_slide_count(text)
+        except ValueError as error:
+            return clarification(text, str(error))
     produces = bool(deliver)
     lookup = bool(_LOOKUP.search(key) or _VISUAL.search(key) and re.search(r"查查|查一下|查一查|查下|查询", key))
-    if label_fields(text) and not produces:
+    if produces or lookup:
+        # 历史的已答物品名称可以复用。用户索要旧照片的视觉细节时，不能移用当前帧。
+        if re.search(r"(?:手机|电脑|硬盘|u盘|网盘|相册|相机|文件夹|图库)(?:里|上|中|内)"
+                     r"(?:的|所有|这|那|张|几|一){0,5}(?:图[片像]|照片|截图)", key):
+            return clarification(text, "我没有读取相册或硬盘。把要处理的图片放到镜头前就可以。")
+        if re.search(r"(?:刚才|刚刚|之前|先前|上次|上一|昨天|前面|前一)(?:我|你|的|那|这|第|一|两|张|幅|个|份){0,7}"
+                     r"(?:照[片的]|图[片像里中上]|拍(?:下|过|摄|到|好|完){0,2}的|画面|截图|帧)", key):
+            if (prior and _PREVIOUS.search(key) and produces and not lookup and _request_clause(explicit, text)
+                    and not re.search("旧图|重读|重看|原图|重新|各行|菜单|单价|价目|截图|抄写|明细|上面的字|清单|清点|盘点|所有物品", key)):
+                return Plan("assistant", text, ("assistant", text), prior=prior)
+            return clarification(text, "我只保留了刚才答过的内容。请把要整理的那张图放回镜头前。")
+        if (re.search(r"(?:电脑|mac(?:book)?|笔记本|本机|计算机)的?桌面(?:上|里|中|的)|桌面(?:上|里|中)的?(?:文件|目录|资料|文件夹|文档)", key)
+                or (not re.search(CAMERA_VIEW + r"|眼前|面前|手上|手里|画面里|相机|照片里", key)
+                    and re.search(r"^(?:把|将|读取|根据|提取|查看|请|帮我|给我|从){1,4}(?:这块|当前|这个|我的)?"
+                                  r"(?:屏幕|显示器)(?:上|里|中|的内容|显示)", key))):
+            return clarification(text, "我现在没法直接读取电脑画面。可以在任务资料里选文件或粘贴文字。")
+    from .phone_product_question import product_question
+    if not produces and (label_fields(text) or product_question(text)):
         return None
     # 先问属性，再单独指定上网去查。只有完整、独立的查询后缀可移到前面。
     if lookup and not produces:
@@ -453,6 +532,8 @@ def plan_turn(text, prior=""):
     if (not produces and (prior or lookup or key.startswith("这"))
             and (followup := _product_followup(text, key, prior, lookup)) is not None):
         return followup
+    if not produces and (combined := _forecast_and_read(text)):
+        return combined
     forecast = weather_request(text)
     if not forecast and not produces and unclear_period(text):
         return clarification(text, "想查哪一天，从几点到几点的天气？跨夜可以说今晚到明早。")
@@ -464,11 +545,15 @@ def plan_turn(text, prior=""):
             return None
     if scope and scope[0] in {"cpu", "time", "memory", "battery", "all"}:
         return Plan("system", text, scope)
-    if fields := _system_alias(visual_key(text.replace("、", "和")) if "、" in text else key):
+    if fields := _system_alias(visual_key(text.replace("、", "和")) if "、" in text else key, text):
         return Plan("system", text, fields)
     if re.fullmatch(r"(?:给我)?(?:写|出|制作|生成|整理|来)(?:一份|个|一个)?(?:这台|本机|电脑|mac|系统){1,4}(?:运行|状态)*报告", explicit):
         return Plan("system", text, ("all",))
     selected = selected_material(key)
+    if not (forecast or selected or produces or _VISUAL.search(key) or _PREVIOUS.search(key)
+            or device_context(text) or remote_window(key)):
+        if query := spoken_research(web_terms(text)):
+            return Plan("web", text, ("web", query), lookup=True)
     if selected and (produces or _WORK_VERB.search(explicit)) and _request_clause(explicit, text):
         if re.search(CAMERA_VIEW + "|眼前|眼下的画面|这会儿的画面|当前画面|我手[里上]|正对着|拍到的", key) or _PREVIOUS.search(key):
             return clarification(text, "这次要用选好的材料，还是摄像头看到的内容？请分开交给我。")
@@ -490,6 +575,14 @@ def plan_turn(text, prior=""):
     if lookup and re.search(r"我的(?:照片|相册|考勤|日程|账单|联系人)|我家(?:的|里)|聊天记录|私人照片|个人照片|"
                             r"(?:发给你|发|传给你|上传|递交)的(?:这|那|一|两|张|些|份)*(?:照片|图片|截图|图像)", key):
         return clarification(text, "请单独告诉我要查的公开内容，私人资料不会交给搜索引擎。")
+    if not (forecast or selected) and (produces or lookup):
+        from .phone_view_work import delivery_view, view_and_work
+        if produces and not lookup and not _PREVIOUS.search(key) and _request_clause(explicit, text):
+            if view := delivery_view(text):
+                return Plan("assistant", text, ("assistant", text), view)
+        if pair := view_and_work(text, produces=produces, lookup=lookup):
+            view, search = pair
+            return Plan("assistant", text, ("assistant", text), view, lookup=search)
     reference_lookup = bool(_REFER_LOOKUP.fullmatch(key))
     if reference_lookup:
         lookup = True

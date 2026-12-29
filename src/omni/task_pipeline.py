@@ -13,11 +13,13 @@ import numpy as np
 
 from .dialogue import (focused_question, greeting_answer, noise_transcript,
                        normalize_transcript, playback_stop, visual_key, visual_question_key)
+from .phone_address import not_addressed, request_text
 from .phone_context import resolve_view, view_aspect, view_question
 from .phone_dialogue import (PhoneGuard, corroborated_count, count_review_key, directed_turn, followup_request,
                              label_fields, number_answer, number_key,
                              scene_question, spoken_question, visual_turn)
 from .phone_interrupt import PhoneInterruption, control_hint
+from .phone_playback_history import HeardReply, PlaybackHistory
 from .voice_activity import VadSegmenter
 from .transcription_worker import WhisperProcess, DEFAULT_MODEL_DIR
 from src.tools.search_query import web_instruction
@@ -228,6 +230,7 @@ class TaskPipeline:
         self._phone_playing = deque()
         self._pending_report = None
         self.interruption = PhoneInterruption(self.counters.update)
+        self.playback_history = PlaybackHistory()
         self._phone_text = ""
         self._view_aspect = None
         self._shelved_question = self._shelved_label = None
@@ -377,6 +380,7 @@ class TaskPipeline:
         self._phone_playing.clear()
         self._pending_report = None
         self._phone_questions.clear()
+        self.playback_history.clear()
         self.interruption.reset()
         self._shelved_question = self._shelved_label = None
         self._phone_text = ""
@@ -432,10 +436,20 @@ class TaskPipeline:
             return self._candidate_serial
 
     def _phone_brief(self):
-        """很短的‘继续’只能决定已问出口的断点，不取图、不派发问题、不改变普通开口门槛。"""
+        """极短应答只决定已问出口的断点或当前主动暂停的原声，不取图、不派发新问题。"""
         with self.lock:
-            prompt = self.interruption.prompt
-            if not self.interruption.saved or not prompt or not prompt.consumed or prompt.is_set():
+            flow = self.interruption
+            flow.expire()
+            if not flow.saved:
+                return None
+            if flow.prompt is None:
+                # 纯暂停没有续问，control 仍要求明确动作，单独的“好”不能接回。
+                old = flow.saved[0]
+                if (flow.answer is not None or len(flow.saved) != 1 or old is not self.response_guard
+                        or not old.suspended or not old.paused or old.receipt_only or not old.recoverable()
+                        or self._phone_candidates or self._phone_questions):
+                    return None
+            elif not flow.prompt.consumed or flow.prompt.is_set():
                 return None
             self._candidate_serial -= 1
             self._phone_candidates[self._candidate_serial] = _CONTROL_ONLY
@@ -523,6 +537,10 @@ class TaskPipeline:
             return False
         self.visual_intent = (sequence, kind, watch)
         guard.view_question = True
+        if not guard.manual:
+            self.playback_history.invalidate_focus()
+        if not (guard.manual or guard.work_plan or watch) and self.turn_jpeg:
+            guard.answer_copy = HeardReply()
         if kind == "question" and not guard.manual:
             from .phone_parts import visual_parts
             guard.visual_parts = visual_parts(text, self.visual_subject)
@@ -556,6 +574,11 @@ class TaskPipeline:
         work, self.phone_work = self.phone_work, None
         self._phone_dispatch = None
         if work:
+            give_back = getattr(work, "return_report", None)
+            if self._pending_report and not self.stopped.is_set() and callable(give_back):
+                # 用户明确停播已在 _clear_phone 里清掉待播项。连接切换仅给未听到的回执一次机会。
+                report, guard, _ = self._pending_report
+                give_back(guard, report)
             work.close()
 
     def _ready_work(self, guard, evidence):
@@ -569,6 +592,12 @@ class TaskPipeline:
         self.response_policy = "block"
         self.visual_intent = None
         return True
+
+    def remember_playback(self, guard, line):
+        """采纳已由本机引擎整句核对的视觉短答。实际播放完毕前不会签出复述。"""
+        with self.lock:
+            if guard is self.response_guard and self.current(self.generation) and guard.answer_copy is not None:
+                self.playback_history.remember(guard, self._phone_text, line)
 
     def phone_observed(self, guard, caption):
         """只把本轮视觉答案作为资料。手动检查不会生成正式任务、记忆或跨轮指代。"""
@@ -620,11 +649,15 @@ class TaskPipeline:
             if report:
                 sequence = self._response_started(candidate_frame=None)
                 guard = self.response_guard
+                self.response_policy = "block"
+                bind = getattr(self.phone_work, "bind_report", None)
+                if callable(bind) and bind(getattr(report, "cloud", None), guard) is False:
+                    guard.set()
+                    return None
                 self._pending_report = report, guard, attempts + 1
                 guard.protect(seconds=30)
                 guard.receipt_only = guard.interruptible = True
                 self.visual_intent = None
-                self.response_policy = "block"
                 return sequence, report.local, guard
             return None
 
@@ -638,6 +671,18 @@ class TaskPipeline:
         self.visual_intent, self.visual_subject = None, ""
         self.response_policy = "block"
         self.confirmed_ordinary_sequence = None
+        if not guard.manual and not plan and not resumed:
+            if old := self.playback_history.find(text):
+                if not guard.bind_validity(old.current):
+                    return
+                guard.replay_copy = old
+                guard.protect(visual=False)
+                guard.interruptible = True
+                self._prepared_reply = (sequence, old.caption, guard)
+                self.counters["phone_visual_recalls"] += 1
+                return
+            if self.playback_history.brand_reference(text):
+                text = "这是什么牌子"
         if greeting:
             forget = getattr(self.phone_work, "forget_followups", None)
             if callable(forget):
@@ -666,11 +711,18 @@ class TaskPipeline:
                     return
                 fields, text = plan.fields, plan.view
                 self.phone_work.observe(guard, "")
+        if not fields and not guard.manual and guard.work_plan is None:
+            from .phone_product_question import product_question
+            if pair := product_question(text):
+                guard.product_question = pair
+                fields, text = ("model",), pair.target
         if fields:
             from .phone_products import product_kind
             from .phone_target import target_position
             guard.protect(seconds=50)
             guard.topic = "search"
+            if not guard.manual:
+                self.playback_history.invalidate_focus()
             guard.view_question = True
             if self.phone_work and not guard.manual:
                 self.phone_work.observe(guard, "")
@@ -710,6 +762,7 @@ class TaskPipeline:
     def advance_phone(self):
         """由唯一 Gateway 接收器推进前台问题，沉默过期的旧任务绝不自动恢复。"""
         with self.lock:
+            self.playback_history.expire()
             if self._pending_report:
                 report, owner, _ = self._pending_report
                 if not self.phone_work or not self.phone_work.report_current(report.cloud):
@@ -762,10 +815,26 @@ class TaskPipeline:
     def _decide_phone(self, utterance, text, reason):
         """整句优先处理停播和续播。插话可以接管前台，不能隐式暂停或取消后台任务。"""
         candidate = utterance.response_sequence in self._phone_candidates
+        if not_addressed(text):
+            if candidate:
+                self._resolve_candidate(utterance.response_sequence, False)
+            else:
+                self._response_decided(utterance, "block")
+            self.counters["phone_background_ignored"] += 1
+            return
+        original_text, text = text, request_text(text)
         stop = playback_stop(text, interrupting=candidate and utterance.overlap, mobile=True)
         changed, retire = followup_request(text, suspended=bool(self.interruption.saved))
         stale = time.monotonic() - utterance.ended_at > 15
         if candidate:
+            active = "" if stale else self.interruption.playback_action(utterance.response_sequence, text)
+            if active == "pause":
+                self._resolve_candidate(utterance.response_sequence, True, question=True)
+                self.callbacks.on_user_transcript(original_text)
+                self.counters["transcriptions"] += 1
+                self.counters["phone_playback_pauses"] += 1
+                return
+            stop = stop or active == "decline"
             action = self.interruption.control(text)
             if not action and self.interruption.echoes_offer(text):
                 self._resolve_candidate(utterance.response_sequence, False)
@@ -778,7 +847,7 @@ class TaskPipeline:
                     self._resolve_candidate(utterance.response_sequence, False)
                     return
                 self._resolve_candidate(utterance.response_sequence, True, question=True)
-                self.callbacks.on_user_transcript(text)
+                self.callbacks.on_user_transcript(original_text)
                 self.counters["transcriptions"] += 1
                 self._response_started(candidate_frame=None)
                 self._activate_phone(text, plan=plan)
@@ -788,11 +857,12 @@ class TaskPipeline:
                 return
             if action and not stale and not stop:
                 self._resolve_candidate(utterance.response_sequence, True)
-                self.callbacks.on_user_transcript(text)
+                self.callbacks.on_user_transcript(original_text)
                 self.counters["transcriptions"] += 1
                 self._phone_control(action)
                 return
-            addressed = stop or directed_turn(text)
+            addressed = (stop or directed_turn(text) or self.playback_history.find(text) is not None
+                         or self.playback_history.brand_reference(text))
             if not addressed and self.phone_work and text and not stale:
                 from .phone_plan import plan_turn
                 follows = getattr(self.phone_work, "follows", None)
@@ -829,9 +899,9 @@ class TaskPipeline:
             self.counters["phone_playback_stops"] += 1
             self._notify("playback_stopped", {})
             if stop:
-                self.callbacks.on_user_transcript(text)
+                self.callbacks.on_user_transcript(original_text)
                 return
-        self.callbacks.on_user_transcript(text)
+        self.callbacks.on_user_transcript(original_text)
         self.counters["transcriptions"] += 1
         self._last_recognition_notice = float("-inf")
         question = changed or text

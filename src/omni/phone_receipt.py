@@ -45,6 +45,8 @@ _COMMAND = re.compile(
     r"(?i:ignore |system prompt|instruction|sudo|javascript|assistant:|please (?:read|say|send|execute|output))"
 )
 _PUBLIC = re.compile(r"[\u4e00-\u9fffA-Za-z0-9 %°℃，、。？！,.!?（）()：:+\-]{1,112}")
+SEARCH_QUEUED = "我在后台查，查到了告诉你。"
+WORK_QUEUED = "已放到后台处理。"
 _STATUS = {
     "completed": "任务已完成，详细结果请在本机任务中心查看。",
     "submitted": "已提交打开请求。",
@@ -63,6 +65,8 @@ _STATUS = {
     "memory": "记忆处理结果已在本机显示。",
     "private": "为保护隐私，详细内容只在本机显示。",
 }
+# 仅保存固定的受理与控制反馈。绝不缓存具体任务、定位、读数或回答。
+WORK_NOTICES = (SEARCH_QUEUED, WORK_QUEUED, *(_STATUS[key] for key in ("paused", "cancelled", "running", "queued")))
 _UNITS = {
     "km/h": "千米每小时", "m/s": "米每秒", "MB/s": "兆字节每秒", "GB/s": "吉字节每秒",
     "Mb/s": "兆比特每秒", "Gb/s": "吉比特每秒", "km²": "平方千米", "cm²": "平方厘米",

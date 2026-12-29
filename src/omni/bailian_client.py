@@ -18,8 +18,10 @@ from .bailian_protocol import BailianError
 from .bailian_usage import price_bounds, usage_counts
 from .bailian_voice import selected_voice
 from .dialogue import playback_stop
+from .phone_address import not_addressed, request_text
+from .phone_playback_history import HeardReply, PlaybackHistory
 from .phone_cloud import MAX_REPLY_SECONDS, CloudReply, PhoneImagePreview
-from .phone_dialogue import followup_request, number_answer
+from .phone_dialogue import LONG_COUNT_THRESHOLD, canonical_count, followup_request, number_answer
 from .phone_interrupt import RESUME_CUES, PhoneInterruption
 from .phone_receipt import CloudLine
 from .voice_activity import PhoneOnsets
@@ -73,25 +75,46 @@ class _Conversation:
         self._reported_ids = deque(maxlen=256)
         self._created_ids = deque(maxlen=256)
         self._unbound = deque()
+        self._unbound_until = None
         self._checks = set()
         self._resume_task = self._resume_for = self._pending_offer = None
         self.interruption = PhoneInterruption(client.count)
+        self.playback_history = PlaybackHistory()
         self.onsets = PhoneOnsets() if client.phone_usb else None
         self.pending_image = None
-        self.work = client.phone_work_factory() if client.phone_work_factory is not None else None
-        self._outstanding = set()
+        self._work_factory = client.phone_work_factory
+        self.work = self._session_work = self._work_factory() if self._work_factory is not None else None
+        self._outstanding = {}
         self.idle = PhoneIdle() if client.phone_usb else None
         self.local_speech = False
+
+    def side_connected(self):
+        """只查本连接的授权和采集标记，允许声卡无锁撤销已排队的回执。"""
+        return (self.client._phone_session is self and self.client._devices is self.devices
+                and self.client._view_allowed() and not self.devices.error
+                and not getattr(self.devices, "disconnected", False) and not self.devices.stop_event.is_set())
+
+    def _task_connected(self):
+        """只读当前连接的采集与任务许可。接单后此标记只撤回语音，不打断已归调度器管理的工作。"""
+        stopped = getattr(self.devices, "stop_event", None)
+        owner = getattr(self.client, "_phone_session", None)
+        active = getattr(self.client, "_devices", None)
+        return (self.work is not None and self.work is self._session_work
+                and self.client.phone_work_factory is self._work_factory and self._work_factory is not None
+                and self.client.phone_usb is True and self.client.consent_devices is True
+                and self.client.consent_cloud is True and not self.client._stop.is_set()
+                and (owner is self and active is self.devices or owner is None and active is None)
+                and not getattr(self.devices, "disconnected", False) and not getattr(self.devices, "error", None)
+                and (stopped is None or not stopped.is_set()))
 
     def room_for_side(self, *, starting=True):
         """有开口、未结响应、待续播、未播放完的声音或即将轮换时，不接受后台报告和调试。"""
         # 只限制新发起。已请求的短句可以在轮换之前收完，避免跨过保护线时吞掉刚收到的结果。
         margin = _SIDE_MARGIN_MS if starting else 0
-        return (self.client._phone_session is self and self.client._devices is self.devices
-                and self.client._view_allowed() and not self.devices.error
-                and not getattr(self.devices, "disconnected", False) and not self.devices.stop_event.is_set()
+        return (self.side_connected()
                 and self.sent_ms + margin < self.client.session_seconds * 1000
-                and not (self.speaking or self.local_speech or self.turns or self._unbound
+                and not (self.speaking or self.local_speech or self.turns
+                         or self._unbound and (self._unbound_until is None or time.monotonic() < self._unbound_until)
                          or self._outstanding or self.pending_image or self.interruption.reviews
                          or self.interruption.saved or self.interruption.prompt
                          or self._pending_offer or self._resume_task)
@@ -122,7 +145,8 @@ class _Conversation:
     def _phone_image_ready(self, candidate):
         """同景插话已有疑似旁白开头时，最多再等四个包，下一包将超出原一秒期限时立即决定。"""
         age = self.sent_ms - candidate.start_ms
-        if self.client._stop.is_set() or age > 1000:
+        if (self.client._stop.is_set() or age > 1000 or getattr(self.devices, "disconnected", False)
+                or getattr(self.devices, "error", None)):
             self._drop_image()
             return False
         preview = candidate.preview
@@ -256,6 +280,7 @@ class _Conversation:
             self.playing = [guard for guard in self.playing if guard not in turn.stop_targets]
         else:
             self.interruption.reset()
+            self.playback_history.clear()
             stopped, self.playing = self.playing, []
             # 明确停止或换题也撤销待补的城市、指代和网站选择。迟到的停词无权擦除新问题的上下文。
             retract = getattr(self.work, "retract", None)
@@ -343,6 +368,17 @@ class _Conversation:
 
     def _pump(self):
         """保持提交次序与响应绑定，暂时跳过挂起项。旧音频、字幕和查图结果都等续播决定。"""
+        # 工具接管或停播后原话轮的 watchdog 已取消。未收到 done 的旧 ID 只能暂时阻挡副回复。
+        # 活跃长答仍由 turns、播放游标和独立进度计时保护，迟到的 done 仍以原 ID 正常结算。
+        if self._outstanding:
+            now = time.monotonic()
+            while self._outstanding:
+                rid = next(iter(self._outstanding))
+                if self._outstanding[rid] > now:
+                    break
+                del self._outstanding[rid]
+                if not any(t.response_id == rid for t in self.turns):
+                    self.client.count(phone_orphan_responses=1)
         if self.interruption.saved:
             # 已经进入耳机队列的旧答不再位于 turns，提前清理失效断点和待播续问。
             self.interruption.expire()
@@ -392,6 +428,9 @@ class _Conversation:
             if turn.visual or turn.fields:
                 turn.last_visual = time.monotonic()
                 if turn is self.turn:
+                    if turn.guard.answer_copy is not None and not turn.cancelled():
+                        self.playback_history.remember(turn.guard, turn.recall_question, turn.caption())
+                        turn.recall_question = ""
                     turn.observe()
             self.turns.remove(turn)
             turn.guard.generating = False
@@ -411,7 +450,7 @@ class _Conversation:
         # 服务的取消事件无法指定响应，不向主连接发送可能取消另一问的全局指令。
         if turn.watchdog:
             turn.watchdog.cancel()
-        self._outstanding.discard(turn.response_id)
+        self._outstanding.pop(turn.response_id, None)
         turn.complete = turn.truncated = turn.caption_invalid = turn.voice_invalid = True
         turn.finished.set()
         self.client.count(phone_reply_truncated=1)
@@ -432,7 +471,7 @@ class _Conversation:
                 self._seal_stream(turn)
                 return
             self.client.count(cloud_response_timeouts=1)
-            self._outstanding.discard(turn.response_id)
+            self._outstanding.pop(turn.response_id, None)
             self._discard(turn)
             self._pump()
 
@@ -452,6 +491,8 @@ class _Conversation:
         if len(self._unbound) >= self._items.maxlen:
             raise BailianError("百炼积压了过多未确认的回复，请重新连接")
         self._unbound.append(turn.item_id)
+        # 最后一次提交超过正常等待时间且已无主话轮时，让出空闲播报；仍保留原 ID 占位防串答。
+        self._unbound_until = time.monotonic() + _RESPONSE_IDLE
         if turn in self.turns:
             if turn.waiting:
                 turn.wait_for_transcript(self._missing_transcript)
@@ -460,8 +501,18 @@ class _Conversation:
 
     def _classify(self, turn, text):
         """新视觉问题一经确认即撤掉旧指代。即使缺图、自动回答已取消或查图尚未结束，也不能借用旧物。"""
+        if turn.guard.replay_copy is not None:
+            turn.visual = False
+            turn.frame = turn.brand_frame = turn.search_validity = None
+            return True
         if not turn.classify(text):
             return False
+        if self.client.phone_usb and turn is self.turn and (turn.fields or turn.visual or turn.visual_without_frame):
+            self.playback_history.invalidate_focus()
+            if (turn.visual and not turn.fields and not turn.handles_task and not turn.visual_without_frame
+                    and not turn.guard.manual and turn.brand_frame is None and not turn.superseded):
+                turn.recall_question = text
+                turn.guard.answer_copy = HeardReply()
         if (self.work is not None and turn is self.turn
                 and (turn.visual or turn.fields or turn.visual_without_frame or turn.plan_failed)):
             # 分类服务异常时也无法证明这一句没有换物，不能把上一次的物品交给下一条指令。
@@ -505,7 +556,27 @@ class _Conversation:
         text = "" if failed else text.strip()
         turn.cancel_deadline()
         turn.waiting = False
-        stop = playback_stop(text, interrupting=turn.overlap, mobile=self.client.phone_usb)
+        if self.client.phone_usb and not_addressed(text):
+            self.client.count(phone_background_ignored=1)
+            self._discard(turn)
+            self._pump()
+            self.callbacks.on_listen()
+            return
+        original_text = text
+        if self.client.phone_usb:
+            text = request_text(text)
+        active = (self.interruption.playback_action(item, text)
+                  if self.client.phone_usb and bound and not turn.superseded else "")
+        if active == "pause":
+            self.callbacks.on_user_transcript(original_text)
+            self.client.count(transcriptions=1, phone_playback_pauses=1)
+            self._supersede_before(turn)
+            self.interruption.resolve(item, question=True)
+            self._discard(turn)
+            self._pump()
+            self.callbacks.on_listen()
+            return
+        stop = active == "decline" or playback_stop(text, interrupting=turn.overlap, mobile=self.client.phone_usb)
         if turn.superseded and not stop:
             self._discard(turn)
             self._pump()
@@ -529,7 +600,7 @@ class _Conversation:
                 self.callbacks.on_listen()
                 return
         elif action and not stop:
-            self.callbacks.on_user_transcript(text)
+            self.callbacks.on_user_transcript(original_text)
             self.client.count(transcriptions=1)
             self._supersede_before(turn)
             self._discard(turn)
@@ -548,15 +619,26 @@ class _Conversation:
             forget = getattr(self.work, "forget_followups", None)
             if callable(forget):
                 forget()
-        if not (turn.guard.is_set() or stop or failed or numeric or turn.handles_task) and self.work is not None:
+        if (self.client.phone_usb and turn is self.turn and bound
+                and not (turn.guard.is_set() or stop or failed or switch or numeric or turn.handles_task)):
+            if old := self.playback_history.find(text):
+                if turn.guard.bind_validity(old.current):
+                    turn.guard.replay_copy = old
+            elif self.playback_history.brand_reference(text):
+                # 仅给本轮普通视觉解释补主语。confirm_brand 仍然只签原来那句，不另行请示外站。
+                switch = "这是什么牌子"
+        if not (turn.guard.is_set() or stop or failed or numeric or turn.handles_task
+                or turn.guard.replay_copy) and self.work is not None:
             turn.plan_task(switch or text)
+        if turn.handles_task:
+            turn.guard.bind_validity(self._task_connected)
         # 检索资格只取完整的原始语句。不能把否定、转述或工具尾句切掉，再拿局部问句发图。
-        if bound and turn is self.turn and not (failed or stop or switch or numeric or turn.handles_task):
+        if bound and turn is self.turn and not (failed or stop or switch or numeric or turn.handles_task or turn.guard.replay_copy):
             turn.confirm_brand(text)
         if not stop and (turn.guard.is_set() or turn.handles_task and turn is not self.turn
                          or not self._classify(turn, switch or text)
                          or (failed and self.client.phone_usb)
-                         or (turn.response_cancelled and not turn.handles_task
+                         or (turn.response_cancelled and not turn.handles_task and not turn.guard.replay_copy
                              and "等于" not in numeric and not (turn.fields and turn.frame))):
             self._discard(turn)
             self._pump()
@@ -565,7 +647,7 @@ class _Conversation:
         if failed:
             self.callbacks.on_task_event("transcription_rejected", {"reason": "no_transcription"})
         else:
-            self.callbacks.on_user_transcript(text)
+            self.callbacks.on_user_transcript(original_text)
             self.client.count(transcriptions=1)
         if stop:
             self._discard(turn)
@@ -594,6 +676,9 @@ class _Conversation:
                     # 查图证据与被撤销的原声不会夹带问题，检索或补算时即可并行准备确认。
                     self._prepare_resume(latest.guard)
                 turn.guard.mark_number(numeric)
+                # 要有同一已提交输入项的完整转写；兼容旧协议的无项号字幕不得扩大音频预算。
+                turn.guard.long_count = (bound and not turn.handles_task and not turn.fields
+                                         and len(canonical_count(numeric)) > LONG_COUNT_THRESHOLD)
                 if "model" in turn.fields and not turn.handles_task:
                     turn.guard.topic = "search"
                 turn.guard.interruptible = True
@@ -601,8 +686,20 @@ class _Conversation:
                     turn.calculation = numeric
                 # 长答超过一分钟后，恰好听完一个音频块也仍能在下一块到达前插问。
                 seconds = self.client.session_seconds + 48 if turn.handles_task else 60
-                turn.guard.protect(seconds=MAX_REPLY_SECONDS if turn.streaming_reply else seconds, visual=turn.visual)
-            if turn.visual_without_frame or turn.fields or turn.handles_task:
+                turn.guard.protect(seconds=MAX_REPLY_SECONDS if turn.streaming_reply or turn.guard.long_count
+                                   else seconds, visual=turn.visual)
+            if turn.guard.replay_copy is not None:
+                clip = turn.guard.replay_copy
+                turn._discard_primary()
+                turn.complete = True
+                turn.finished.set()
+                pcm = clip.audio()
+                if pcm is not None and not turn.cancelled():
+                    turn.notice = clip.caption, pcm, "phone_visual_recall"
+                    self.client.count(phone_visual_recalls=1)
+                else:
+                    turn.guard.set()
+            elif turn.visual_without_frame or turn.fields or turn.handles_task:
                 turn.pending_text = ""
                 self._start_check(turn, turn.verify(self._pump))
             elif turn.calculation:
@@ -634,10 +731,12 @@ class _Conversation:
             return
         self._created_ids.append(rid)
         if self.client.phone_usb:
-            self._outstanding.add(rid)
+            self._outstanding[rid] = time.monotonic() + _RESPONSE_IDLE
         self.client.count(responses_created=1)
         if self._unbound:
             item = self._unbound.popleft()
+            if not self._unbound:
+                self._unbound_until = None
             turn = next((t for t in self.turns if t.item_id == item), None)
             if turn is not None:
                 turn.response_id = rid
@@ -648,11 +747,11 @@ class _Conversation:
         if not isinstance(rid, str) or not 0 < len(rid) <= 256 or rid in self._reported_ids:
             return
         self._reported_ids.append(rid)
-        self._outstanding.discard(rid)
+        self._outstanding.pop(rid, None)
         self.client.count(**usage_counts(response.get("usage")))
         turn = next((t for t in self.turns if t.response_id == rid), None)
         self.client.count(responses_done=1)
-        if turn is None or turn.truncated:
+        if turn is None or turn.truncated or turn.guard.replay_copy is not None:
             return
         status = response.get("status")
         if (status == "completed" and self.client.voice
@@ -740,8 +839,9 @@ class _Conversation:
         if self.client._phone_session is self:
             self.client._phone_session = None
         if self.idle:
-            self.idle.cancel()
+            self.idle.disconnect(self)
         self.interruption.reset()
+        self.playback_history.clear()
         self._cancel_resume()
         while self.turns:
             self._discard(self.turns[0])
@@ -749,12 +849,35 @@ class _Conversation:
             guard.set()
         self.playing.clear()
         self._unbound.clear()
-        work, self.work = self.work, None
+        self._unbound_until = None
+        self._outstanding.clear()
+        work, self.work = self._session_work, None
+        self._session_work = self._work_factory = None
         if work is not None:
             try:
                 work.close()
             except Exception:
                 self.client.count(phone_work_close_failed=1)
+
+    def _check_input(self):
+        """取包等待期间也可能断流。已失效连接的旧声音不得上行，非传输类错误继续直接失败。"""
+        if getattr(self.devices, "disconnected", False):
+            raise ConnectionError("USB 连接中断")
+        if self.devices.error:
+            raise BailianError("采集异常，请检查设备和音频队列")
+
+    def _has_count_tail(self):
+        """仅已绑定的长数列有排队或背压暂存音频时延长轮换，取消和暂停不延长。"""
+        if not self.client.phone_usb or self.client._stop.is_set():
+            return False
+
+        def pending(guard, staged=0):
+            """声卡可能在两次轮询之间恰好读空队列，此时还要计算尚未出队的样本。"""
+            return (guard.long_count and not guard.is_set() and not guard.suspended and not guard.paused
+                    and guard.submitted + staged > guard.consumed)
+
+        return (any(pending(guard) for guard in self.playing)
+                or any(pending(turn.guard, turn.samples) for turn in self.turns))
 
     async def stream(self, *, rotating=False):
         """全双工持续发送 100ms 采样，收尾限时等待已生成音频，手动停止直接撤销。"""
@@ -766,10 +889,7 @@ class _Conversation:
             while self.sent_ms < self.client.session_seconds * 1000:
                 if receiver.done():
                     await receiver
-                if self.devices.error:
-                    if getattr(self.devices, "disconnected", False):
-                        raise ConnectionError("USB 连接中断")
-                    raise BailianError("采集异常，请检查设备和音频队列")
+                self._check_input()
                 try:
                     samples, stamp, onset = await asyncio.to_thread(self._read_audio, self.sent_ms + 100)
                 except queue.Empty:
@@ -778,8 +898,11 @@ class _Conversation:
                     continue
                 if receiver.done():
                     await receiver
+                self._check_input()
                 last_input = time.monotonic()
                 self.sent_ms += 100
+                if self.sent_ms % 1000 == 0:
+                    self.playback_history.expire()
                 self.last_stamp = stamp
                 if self.onsets:
                     self.onsets.record(onset)
@@ -798,7 +921,7 @@ class _Conversation:
             if self.client._phone_session is self:
                 self.client._phone_session = None
             if self.idle:
-                self.idle.cancel()
+                self.idle.disconnect(self)
             if rotating:
                 self.callbacks.on_state("reconnecting", {"capture_paused": True})
             await asyncio.to_thread(self.devices.finish_input)
@@ -806,10 +929,16 @@ class _Conversation:
             self._pump()
             if self.speaking and self.turn.waiting:
                 self.turn.wait_for_transcript(self._missing_transcript)
-            deadline = time.monotonic() + 48
-            while time.monotonic() < deadline:
+            draining = time.monotonic()
+            while not self.client._stop.is_set():
+                elapsed = time.monotonic() - draining
+                if elapsed >= 48 and (elapsed >= MAX_REPLY_SECONDS + 1 or not self._has_count_tail()):
+                    break
                 if receiver.done():
                     await receiver
+                if self.turns and self._has_count_tail():
+                    # 最后一包上行后仍需卸下长数列被声卡背压暂存的小块。
+                    self._pump()
                 if (self.devices.playback.empty() and not len(self.devices.pending_output)
                         and not self.client.playing_now()):
                     elapsed = time.monotonic() - last_input
@@ -952,7 +1081,10 @@ class BailianClient(VoiceClient):
     async def _session(self, *, rotating=False):
         """先完成鉴权与会话协商，再开设备，连接异常时也先停采集再退避。"""
         async with open_socket(self.settings) as ws:
-            await protocol.initialize(ws, self.voice, vad_mode=self.vad_mode, phone_usb=self.phone_usb)
+            split = self.phone_usb and any((self.consent_web_search, self.consent_reverse_search,
+                                            self.consent_image_search))
+            await protocol.initialize(ws, self.voice, vad_mode=self.vad_mode, phone_usb=self.phone_usb,
+                                      phone_lookup=split)
             if self._stop.is_set():
                 return
             devices = self.device_factory(**self.device_kwargs)

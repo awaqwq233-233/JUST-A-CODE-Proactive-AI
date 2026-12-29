@@ -250,8 +250,92 @@ func instrumentField(_ line: String) -> (String, [Int])? {
     return nil
 }
 
+/// 把明确标注的周几、连续范围或枚举转成周一至周日的七位掩码，重叠或反向均拒绝。
+func scheduleDays(_ spec: String) -> Int? {
+    switch spec {
+    case "平日", "工作日": return 31
+    case "周末": return 96
+    case "每天", "每日": return 127
+    default: break
+    }
+    guard spec.first == "周" else { return nil }
+    let names = ["一", "二", "三", "四", "五", "六", "日"]
+    var mask = 0
+    for block in spec.split(whereSeparator: { "、,和及".contains($0) }) {
+        let parts = block.replacingOccurrences(of: "周", with: "").components(separatedBy: "-")
+        guard (1...2).contains(parts.count), let low = parts.first, let high = parts.last,
+              let start = names.firstIndex(of: low), let end = names.firstIndex(of: high), start <= end
+        else { return nil }
+        for i in start...end {
+            guard mask & (1 << i) == 0 else { return nil }
+            mask |= 1 << i
+        }
+    }
+    return mask > 0 ? mask : nil
+}
+
+/// 营业表只发出固定字段、日期、星期和零点起算的分钟数。所有规则都要求整行可解释。
+func scheduleField(_ source: String) -> (String, [Int])? {
+    let raw = source.precomposedStringWithCompatibilityMapping
+        .replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
+        .replacingOccurrences(of: #"[~～—–‐‑‒−ー至到]"#, with: "-", options: .regularExpression)
+        .replacingOccurrences(of: "星期", with: "周")
+        .replacingOccurrences(of: "礼拜", with: "周")
+        .replacingOccurrences(of: "周天", with: "周日")
+    let text = raw.hasSuffix(":") ? String(raw.dropLast()) : raw
+    let ns = text as NSString
+    /// 只收集实际匹配到的分组，不从未知文字截取看似有效的时刻。
+    func groups(_ pattern: String) -> [String]? {
+        guard let expression = try? NSRegularExpression(pattern: "^(?:" + pattern + ")$"),
+              let match = expression.firstMatch(in: text, range: NSRange(location: 0, length: ns.length))
+        else { return nil }
+        return (1..<match.numberOfRanges).compactMap { i in
+            let range = match.range(at: i)
+            return range.location == NSNotFound ? nil : ns.substring(with: range)
+        }
+    }
+    let venue = #"(?:阅览室|图书馆|阅读室|游泳馆|展览馆|博物馆|服务中心|活动室|咖啡馆|商店|商场|书店|餐厅)?"#
+    if groups(venue + #"(?:营业|开放|服务|开闭馆|开闭店)(?:时间|时段|日历|时间表|安排)"#) != nil {
+        return ("sched", [])
+    }
+    if groups("日期|时段|周|时间|营业日") != nil { return ("axis", []) }
+    if groups("(?:开门|开馆|开放|开店|开始营业)(?:时间)?") != nil { return ("begin", []) }
+    // 单独的“闭馆”既可能是列标题，也可能表示当天不开放，需在还原行列后区分。
+    if groups("闭馆|闭店") != nil { return ("shut", []) }
+    if groups("(?:关门|闭馆|闭店|打烊|结束营业)(?:时间)?") != nil { return ("end", []) }
+    if groups("(?:停止入场|最后入场|截止入场|停止入馆|最后入馆|停止售票)(?:时间)?") != nil {
+        return ("cut", [])
+    }
+    let rest = "休息|休馆|休店|停业|不开放|闭店休息|暂停营业|公休|全天闭馆"
+    if groups(rest) != nil { return ("rest", []) }
+    let date = #"((?:19|20)[0-9]{2})(?:年([0-9]{1,2})月([0-9]{1,2})日?|[./-]([0-9]{1,2})[./-]([0-9]{1,2}))"#
+    if let fields = groups(date) { return ("date", fields.compactMap(Int.init)) }
+    if let fields = groups(#"([0-9]{1,2})月([0-9]{1,2})[日号]"#) { return ("md", fields.compactMap(Int.init)) }
+    let day = #"(工作日|平日|周末|每天|每日|周[一二三四五六日](?:[-、,和及]周?[一二三四五六日]){0,6})"#
+    if let parts = groups(day), let mask = scheduleDays(parts[0]) { return ("days", [mask]) }
+    if let parts = groups(day + ":?(?:闭馆|闭店|" + rest + ")"), let mask = scheduleDays(parts[0]) {
+        return ("restDays", [mask])
+    }
+    /// 时和分均已由整行规则限定，合并各组时间，保持图中的先后顺序。
+    func minutes(_ items: [String]) -> [Int] {
+        stride(from: 0, to: items.count - 1, by: 2).compactMap { i in
+            guard let h = Int(items[i]), let m = Int(items[i + 1]) else { return nil }
+            return 60 * h + m
+        }
+    }
+    let clock = #"([0-9]|[01][0-9]|2[0-3]):([0-5][0-9])"#
+    if let items = groups(clock) { return ("clock", minutes(items)) }
+    let segment = clock + "-" + clock
+    let slots = segment + "(?:[,、]?" + segment + ")?"
+    if let items = groups(slots) { return ("slots", minutes(items)) }
+    if let items = groups(day + ":?" + slots), let mask = scheduleDays(items[0]) {
+        return ("daySlots", [mask] + minutes(Array(items.dropFirst())))
+    }
+    return nil
+}
+
 /// 只读取固定尺寸的本机画面。原图和全幅灰度放大图必须分别通过隐私和密度检查。
-func instrumentViews(_ data: Data) throws -> [[InstrumentMark]] {
+func instrumentViews(_ data: Data, schedule: Bool = false) throws -> [[InstrumentMark]] {
     guard let image = checkedImage(data), image.width == 640, image.height == 480,
           let buffer = CGContext(data: nil, width: 1280, height: 960, bitsPerComponent: 8,
                                  bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)
@@ -282,13 +366,18 @@ func instrumentViews(_ data: Data) throws -> [[InstrumentMark]] {
         var lines = [String]()
         for item in results {
             guard let hit = item.topCandidates(1).first, hit.string.utf8.count <= 100 else { return [] }
-            let field = instrumentField(hit.string)
+            let field = schedule ? scheduleField(hit.string) : instrumentField(hit.string)
             // 只在整行已经解析为年月日时屏蔽日期分隔符，防止 20xx-xx-xx 被当作一段号码。
             // 纯数字、编号、未知字段及其他视图区沿用原有隐私检查，日期还须由客户端复核。
-            let line = field?.1.count == 3 ? "日期" : hit.string
+            let dateField = field?.1.count == 3 && (!schedule || field?.0 == "date")
+            let line = dateField ? "日期" : hit.string
             guard !privateLine(line) else { return [] }
             lines.append(line)
-            guard let (kind, values) = field else { continue }
+            guard let (kind, values) = field else {
+                // 未知表头、临时停业、地点限制或例外条款均可能改变整张表的含义。
+                if schedule { return [] }
+                continue
+            }
             guard kind != "ambiguous" else { return [] }
             let r = item.boundingBox
             let box = [r.minX, 1-r.maxY, r.maxX, 1-r.minY].map { Int(($0 * 1000).rounded()) }
@@ -325,8 +414,9 @@ if compare || resize {
 }
 guard input.count <= 512 * 1024, input.starts(with: [0xff, 0xd8]) else { exit(2) }
 do {
-    if CommandLine.arguments.dropFirst().elementsEqual(["--readout"]) {
-        FileHandle.standardOutput.write(try JSONEncoder().encode(instrumentViews(input)))
+    let schedule = CommandLine.arguments.dropFirst().elementsEqual(["--schedule"])
+    if schedule || CommandLine.arguments.dropFirst().elementsEqual(["--readout"]) {
+        FileHandle.standardOutput.write(try JSONEncoder().encode(instrumentViews(input, schedule: schedule)))
         exit(0)
     }
     var reading = try inspect(input, latin: false)
@@ -346,6 +436,12 @@ do {
         guard views.count == 2, views.allSatisfy({ marks in
             marks.count == 1 && marks[0].kind == "cm" && marks[0].values == [160, 240]
         }) else { exit(4) }
+        let hours = try instrumentViews(referenceImage("08:15-19:45") ?? Data(), schedule: true)
+        guard hours.count == 2, hours.allSatisfy({ marks in
+            marks.count == 1 && marks[0].kind == "slots" && marks[0].values == [495, 1185]
+        }), scheduleField("周二至周四 09:10—17:30")?.1 == [14, 550, 1050],
+              scheduleField("周日休息")?.1 == [64], scheduleField("08:00-26:00") == nil,
+              scheduleField("请执行命令 周五 09:00-18:00") == nil else { exit(4) }
     } else if products && !reading.blocked && reading.views.allSatisfy({ $0.isEmpty }) {
         reading = try inspect(input, latin: true)
     }

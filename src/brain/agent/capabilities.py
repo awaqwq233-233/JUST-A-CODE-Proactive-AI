@@ -39,6 +39,9 @@ CAPABILITIES = (
                {'source': text_spec(), 'name': text_spec()}, 'new_artifacts', 'private_draft', 'table_rows_match'),
     Capability('write_document', '生成可编辑中文Word报告，paragraphs_json为正文字符串数组。',
                {'name': text_spec(), 'title': text_spec(), 'paragraphs_json': text_spec()}, 'new_artifacts', 'private_draft', 'docx_readable'),
+    Capability('write_presentation', '生成可编辑中文 .pptx。slides_json 为全稿数组，如 [{"title":"主题","points":["要点"]}]。'
+               '含首页共 1–8 页，全文最多600字。每页标题不同且最多24字，正文1–4条，每条最多32字，不换行。',
+               {'name': text_spec(), 'slides_json': text_spec()}, 'new_artifacts', 'private_draft', 'pptx_readable'),
     Capability('validate_result', '按任务验收要求检查当前产物与引用；返回需修正项，不结束任务。',
                {}, 'task_artifacts', 'read', 'acceptance_checks'),
     Capability('read_web_page', '读取实际搜索结果中的公开网址；不能读取内网或私有资料中的地址。',
@@ -56,6 +59,10 @@ def extension_schemas(tools):
         selected += ['load_table', 'transform_table', 'export_table']
     if re.search(r'word|docx|文档|报告|味的', task):
         selected += ['write_document']
+    if re.search(r'ppt|powerpoint|演示文稿|幻灯片', task):
+        from .phone_delivery import required_files
+        if '.pptx' in required_files(task):
+            selected += ['write_presentation']
     if tools.allow_web:
         selected += ['read_web_page']
     return [REGISTRY[name].tool_schema() for name in selected]
@@ -131,7 +138,12 @@ def execute_extension(tools, name, args):
         tools.record.setdefault('artifact_sources', {})[args['name']] = args['source']
         return {**result, 'row_count': len(table['rows']), 'columns': table['headers']}
     if name == 'write_document':
-        return tools._stage(args['name'], docx_bytes(args['title'], json.loads(args['paragraphs_json'])), 'docx')
+        from .phone_references import with_sources
+        paragraphs = with_sources(tools, args['title'], json.loads(args['paragraphs_json']))
+        return tools._stage(args['name'], docx_bytes(args['title'], paragraphs), 'docx')
+    if name == 'write_presentation':
+        from .presentation import stage_presentation
+        return stage_presentation(tools, args['name'], args['slides_json'])
     if name == 'validate_result':
         from .verification import validate_artifacts
         return validate_artifacts(tools)
@@ -149,7 +161,8 @@ def execute_extension(tools, name, args):
             raise AgentRefused('搜索结果编号不存在')
         from src.tools.web_search import WebSearchClient
         client = tools.search_client or WebSearchClient()
-        page = client.read_page(item['url'], tools.should_stop)
+        page = (client.read_article(item['index_url'], item['url'], tools.should_stop)
+                if 'index_url' in item else client.read_page(item['url'], tools.should_stop))
         title, content = page.get('title') or item['title'], page['text']
         restricted = source['provenance'].get('period_query')
         if restricted:
@@ -161,6 +174,7 @@ def execute_extension(tools, name, args):
                 raise AgentRefused('此页没有与所查时段相符的完整正文，请换用同一时段的其他来源')
         identifier = tools.materials.add(title, content,
                                         {'kind': 'web_page', 'url': page['url'], 'retrieved_at': page['retrieved_at'],
+                                         'result_id': args['result_id'],
                                          'date_metadata': page.get('date_metadata', {}), 'inputs': [args['source']],
                                          **({'period_query': restricted} if restricted else {}),
                                          'truncated': page['truncated']})

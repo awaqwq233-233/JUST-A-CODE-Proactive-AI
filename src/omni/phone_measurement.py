@@ -234,9 +234,52 @@ def readout(rule, text):
     return next(iter(values)) if len(values) == 1 else ""
 
 
+_OTHER_SPAN = re.compile(
+    r"另[一外](?:一)?[支条根段个件块]|别的物体|包装(?:上|标)|标签|铭牌|规格|每(?:小|大)?格|"
+    r"刻度间隔|量程|分度值|尺子?(?:本身|自身|的总长|全长)|宽度?|高度?|厚度?|直径|半径|周长|面积"
+)
+_SPAN_PAIR = re.compile(
+    rf"({_DIGITS})(?:到|至|[-~→]|和|与|减去?|[，,、]?(?:终点|末端|右端|另一端|尾端)(?:是|为|在|对准|对齐)?)(?:刻度)?({_DIGITS})"
+)
+
+
+def _span_number(text):
+    """只核算已给的短数字，不从混合文字或不完整数字推测端点。"""
+    from .phone_dialogue import small_number
+
+    integer, _, fraction = text.replace("点", ".").partition(".")
+    value = int(integer) if integer.isascii() and integer.isdigit() else small_number(integer)
+    fraction = fraction.translate(str.maketrans("零〇一二两三四五六七八九", "001223456789"))
+    if value is None or (fraction and not (fraction.isascii() and fraction.isdigit())):
+        return None
+    return Decimal(f"{value}.{fraction}" if fraction else value)
+
+
+def _span_conflict(rule, line, question):
+    """只否决沿尺测长的错字段或错误端点差。算式一致仍需原有来源与单位，不单凭文字生成新读数。"""
+    if rule.topic != "尺寸" or not line or not question:
+        return False
+    from .phone_ruler import ruler_question
+
+    if not ruler_question(question):
+        return False
+    if _OTHER_SPAN.search(line):
+        return True
+    text = re.sub(r"\s", "", unicodedata.normalize("NFKC", line))
+    pairs = _SPAN_PAIR.findall(text)
+    if not pairs:
+        return False
+    value = re.fullmatch(rf"({_DIGITS})(?:厘米|毫米)", readout(rule, line))
+    if not value or len(pairs) != 1:
+        return True
+    a, b, length = map(_span_number, (*pairs[0], value[1]))
+    return None in (a, b, length) or length <= 0 or abs(a - b) != length
+
+
 def grounded(rule, line, question=""):
     """检查可见依据能否支撑所报的量或称呼，遮挡问题另看实际开口。"""
-    if not line or line == rule.fallback or _BLOCKED.search(line) or _UNKNOWN.search(line):
+    if (not line or line == rule.fallback or _BLOCKED.search(line) or _UNKNOWN.search(line)
+            or _span_conflict(rule, line, question)):
         return False
     if (rule.topic in {"容量", "重量"} and asks_for_total(question)
             and not re.search("一共|总共|合计|总净|总量|总容量|总含量", line)):
@@ -405,6 +448,7 @@ def resolve_evidence(rule, first, second, question=""):
     # 字段、数值和单位都逐次一致的标签读数可照读。内部、别名、时间和温度另有专门的来源要求。
     if (rule.topic in {"重量", "容量", "尺寸", "电池容量", "存储容量"} and readout(rule, first)
             and not (rule.topic == "重量" and _TARE.search(question))
+            and not _span_conflict(rule, second, question)
             and readout(rule, first) == readout(rule, second) and not re.search(
                 r"约|目测|看起来|可能|比较|猜|相当于|大致|一般|应该|似乎|用过|剩余|还剩|精度|量程", first + second + question)
             and re.search(r"标|说明|写|印|规格|包装|净含量|每瓶|每袋|一罐|每份|表上|刻度|量杯|额定|图上.{0,16}说是", question + second)):

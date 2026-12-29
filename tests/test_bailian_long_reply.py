@@ -338,7 +338,7 @@ def test_weather_after_a_stop_never_opens_a_work_channel(monkeypatch, weather, g
 
 @pytest.mark.parametrize(("prefix", "keep"), [
     ("先等下，我要问你", True), ("等一下，我问你，", True), ("稍等一下我想问你", True),
-    ("先别播，", False), ("先不要现在播，", False), ("先停一下，", False),
+    ("先别播，", False), ("先不要现在播，", False), ("先停一下，", True),
 ])
 def test_cloud_interjection_and_echo_preserve_only_the_right_answer(prefix, keep):
     """插话才询问是否恢复。本人声音的固定续问回采不能形成问答循环。"""

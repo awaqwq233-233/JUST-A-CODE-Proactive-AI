@@ -78,6 +78,18 @@ class PhoneIdle:
         except queue.Empty:
             pass
 
+    def disconnect(self, session):
+        """短断或轮换仅退还本次授权内未交付的文字。已提交的语音、画面和播放队列始终销毁。"""
+        pending = self._unheard
+        try:
+            if (pending and session.client._view_allowed() and self._current(session, pending)
+                    and not pending.owner.guard.consumed):
+                give_back = getattr(session.work, "return_report", None)
+                if callable(give_back) and give_back(pending.owner.guard):
+                    session.client.count(phone_work_report_returned=1)
+        finally:
+            self.cancel()
+
     def _current(self, session, pending):
         """手动询问过结果、任务状态改变、授权撤回或超时后，即使已有声音也不得再播。"""
         if (self._unheard is not pending or session.work is None or not valid_cloud_line(pending.line)
@@ -159,6 +171,10 @@ class PhoneIdle:
         if kind == "report":
             self.reply.guard.receipt_only = True
             payload.owner = self.reply
+            bind = getattr(session.work, "bind_report", None)
+            if callable(bind) and bind(payload.line, self.reply.guard) is False:
+                self.cancel()
+                return
         session._start_check(self.reply, self._deliver(session, self.reply, kind, payload))
 
     async def _prepare_report(self, session, turn, pending):
@@ -168,8 +184,7 @@ class PhoneIdle:
 
         def revoked():
             """前台插话不等于撤回后台任务。会话退出和撤回授权仍要立即取消。"""
-            return (self._unheard is not pending or session.client._phone_session is not session
-                    or not session.client._view_allowed()
+            return (self._unheard is not pending or not session.side_connected()
                     # 等播报槽位或握手期间可能已查看或删除。已发请求则收完账单，交付前另行核对。
                     or not gate.requested and not self._current(session, pending))
 
@@ -193,13 +208,17 @@ class PhoneIdle:
             if cancelled():
                 return
             if kind == "report":
-                if not self._current(session, payload):
+                if not self._current(session, payload) or not turn.guard.bind_validity(session.side_connected):
                     return
                 await self._prepare_report(session, turn, payload)
                 if cancelled() or not payload.prepared or not self._current(session, payload):
                     return
-                turn.deliver_notice(payload.line, payload.pcm, "phone_work_report", caption=not payload.displayed)
+                claim = turn.guard.report_claim
+                turn.deliver_notice(payload.line, payload.pcm, "phone_work_report",
+                                    caption=not payload.displayed and not (claim and claim.displayed))
                 payload.displayed = True
+                if claim:
+                    claim.displayed = True
                 if payload.pcm is None:
                     self._unheard = None
                 session.callbacks.on_listen()

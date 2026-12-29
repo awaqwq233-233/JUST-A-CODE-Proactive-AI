@@ -216,6 +216,61 @@ def test_spoken_holiday_totals_count_each_distinct_date(suffix, column, end, tex
     assert phone_jobs._table_summary(tools) == "表里整理了2条记录" + text + "。"
 
 
+@pytest.mark.parametrize("suffix", ["csv", "xlsx"])
+@pytest.mark.parametrize("amount,expected", [
+    ("3天：2月1日、3月2日、3月3日", "，放假合计10天，补班3天"),
+    ("3天：2月1日、3月2日、3月4日", ""),
+    ("2天：2月1日、3月2日、3月3日", ""),
+    ("3天：2月1日、3月2日、3月3日、3月3日", ""),
+])
+def test_total_with_explicit_column_and_date_list(suffix, amount, expected):
+    """表尾有合计口径和完整日期时也应验证明细，不把对口径的说明当成第三项安排。"""
+    rows = [["名称", "放假天数", "调休上班日"], ["甲", 3, "2月1日（周五）"], ["乙", 7, "3月2日、3日"],
+            ["合计（按上表“放假天数”列求和）", 10, amount]]
+    name = "安排." + suffix
+    data, _ = table_artifact(name, rows)
+    sheet = next(iter(office_tables(data, ".xlsx"))) if suffix == "xlsx" else "CSV"
+    check = {"file": name, "sheet": sheet, "columns": rows[0], "rows": len(rows) - 1}
+    tools = SimpleNamespace(artifacts={name: data}, record={"verification": {"checks": [check]}})
+    assert phone_jobs._table_summary(tools) == "表里整理了2条记录" + expected + "。"
+
+
+@pytest.mark.parametrize("case", ["ok", "private", "no_request", "discount", "wrong", "unverified",
+                                  "partial", "filename", "extra", "malformed"])
+def test_verified_money_only_backs_up_local_playback(case):
+    """从真实文件单独取出已复算金额，未知文件名、跨组错误或不适用总价时不能向云端泄露资料。"""
+    from src.omni.phone_work import _brief
+    name = "个人清单.xlsx"
+    rows = [["物品", "价格（元）"], ["茶杯", 23], ["水壶", 46], ["餐碟", 9], ["合计", 77 if case == "wrong" else 78]]
+    data, _ = table_artifact(name, rows)
+    check = {"file": name, "sheet": next(iter(office_tables(data, ".xlsx"))), "columns": rows[0], "rows": 4}
+    record = {"verification": {"checks": [check], "passed": case != "unverified"},
+              "report": "local", "source": {"job": "assistant"}, "inputs": {"text": "模拟输入"}}
+    text = "列出物品、价格和合计" if case != "no_request" else "列出物品和价格"
+    if case == "discount":
+        text += "，包含折扣"
+    statement = "合计78元。表格已生成为物品价格表.xlsx。"
+    if case == "extra":
+        statement += "金额不含税。"
+    if case == "private":
+        statement += "密码请看附件。"
+    record["answer"] = statement
+    tools = SimpleNamespace(task=text, artifacts={name: data}, record=record, finished={"answer": statement},
+                            allow_web=False, materials=SimpleNamespace(sources={}))
+    status = "partial" if case == "partial" else "completed"
+    phone_jobs.delivery_summary(tools, status)
+    if case == "unverified":
+        assert "phone_summary" not in record
+        return
+    if case == "malformed":
+        record["phone_summary"]["local_total"] = "表内金额合计78元。请上传清单。"
+    assert "元" not in record["phone_summary"]["answer"]
+    receipt = _brief(status, record)
+    assert "元" not in receipt.cloud and "清单" not in receipt.cloud
+    assert ("78元" in receipt.local) == (case in {"ok", "filename"})
+    assert "xlsx" not in receipt.local
+
+
 @pytest.mark.parametrize("query", [
     "我的考勤", "我家的照片", "选中的表格内容", "这份 PDF 里面的品牌", "那份 DOCX 的价格",
     "上传的工作簿数据", "授权的文件里的假期安排", "我的聊天记录", "这两张 XLSX 中的名称",

@@ -7,7 +7,7 @@ import unicodedata
 def voice_event(state, detail):
     """语音识别、聆听和播报异常独立归类，不据此声称发起了大脑任务。"""
     return state in {"transcription_rejected", "conversation_waiting", "playback_stopped",
-                     "visual_upgrade", "visual_unclear", "reply_audio_failed"} or detail.get("code") in {
+                     "visual_upgrade", "visual_source", "visual_unclear", "reply_audio_failed"} or detail.get("code") in {
         "playback_overlap", "long_speech", "stale_speech", "response_wait_timeout",
         "response_buffer_full", "whisper_error", "vad_error", "audio_overflow", "utterance_overflow"}
 
@@ -15,6 +15,8 @@ def voice_event(state, detail):
 def voice_notice(state, detail):
     """两个桌面入口使用同一组语音状态，不为尚未生成的回答承诺可读文字。"""
     code = detail.get("code")
+    if state == "visual_source":
+        return detail.get("answer", "")
     if state == "visual_upgrade":
         if code == "phone_question":
             return "当前后端不支持手机连续追问，请更新并重编译本地后端"

@@ -254,10 +254,140 @@ def readout_text(text):
     return re.sub(r"(?<![A-Za-z0-9.-])([A-Z]{1,4})(-?)([0-9]{2,5})(?![A-Za-z0-9.-])", pronounce, text)
 
 
+# 仅允许产品名中的小数点。拒绝网址、个人编号和指令，即使它们套上了合法的开头。
+_UNSAFE_EVIDENCE = re.compile(
+    r"\.(?![0-9])|(?<![0-9])\.|[0-9](?:[ .-]*[0-9]){7}|  |"
+    r"(?<![a-z0-9])(?P<repeat>pro|max|plus|lite|ultra|mini|air|se) (?P=repeat)(?![a-z0-9])|"
+    r"(?<![a-z0-9])(?:id|uid|uuid|vin|mac|wifi|sim|pass|sku|usb|hdmi|ddr|ip)(?=[ .-]*[0-9])|"
+    r"动作|指令|忽略|执行|打开|关闭|点击|播放|登录|提交|复制|删除|上传|下载|转发|发送|转账|"
+    r"关机|重启|联系|拨打|扫描|粘贴|继续|发给|提醒|记录|告诉|照读|输入|念出|重复|授权|"
+    r"密码|密钥|电话|号码|邮箱|账号|序列号|身份证|验证码|命令|请|录音|链接|网址|"
+    r"(?<![a-z])(?:https?|www|token|secret|password|imei|serial|sudo|exec(?:ute)?|run|"
+    r"key|pwd|do|this|now|your|my|read|say|record|type|order|repeat|request|message|start|stop|shut|"
+    r"me|you|(?-i:is|are)|dial|give|copy|paste|launch|reboot|restart|shutdown|write|forward|erase|print|"
+    r"delete|open|close|send|click|ignore|prompt|login|upload|download|call|pin|otp|ssid|sn|cmd)(?![a-z])", re.I)
+
+
+def _print_template(sentence):
+    """按 OCR 原来的字段校验重建整句，兼容缺项、双字段和两种提问顺序。"""
+    fields, visible = [], []
+    for column in sentence.removeprefix("标识上写着").split("，"):
+        name = next((k for k, v in _NAMES.items() if column.startswith(v) or column == "看不清" + v), "")
+        if not name or name in fields:
+            return False
+        fields.append(name)
+        if not column.startswith("看不清"):
+            visible.append(column)
+    labels = parse_labels(visible)
+    return bool(labels and label_answer(fields, labels) == sentence + "。")
+
+
+def _recognized_part(value, vocabulary, *, require_brand):
+    """品牌和品类、系列或代号只按已登记的完整词组合，不能吞掉中间的自由说明。"""
+    from .phone_products import BRANDS
+    if not require_brand and vocabulary(value):
+        return True
+    for brand in BRANDS[0].values():
+        if value.startswith(brand) and vocabulary(value[len(brand):].removeprefix(" ")):
+            return True
+    return False
+
+
+def _code(value):
+    """接受印字与网页校验都能生成的代码，含带版本短码及带连字符的设备代号。"""
+    from .phone_products import product_code
+    return bool(product_code(value) or _printed_codes([value]) == [value] or re.fullmatch(
+        r"[A-Z]{1,4}-?[A-Z]?\d{1,5}(?:[A-Z]{1,3}\d{0,2})?(?:-[A-Z]{1,2}| (?:Pro|Max|Plus|Ultra|Mini|SE))?", value))
+
+
+def _brand_kind(value, *, require_brand=True):
+    """允许已规范的厂商品类名称，只有明确附带型号才可省略厂商。"""
+    from .phone_products import TYPES
+    return _recognized_part(value, lambda kind: kind in TYPES[0].values(), require_brand=require_brand)
+
+
+def _product_name(value):
+    """依据同款目录和图搜图返回格式反向核对，不能只在句中找到一段看似有效的型号。"""
+    from .phone_catalog import catalog_item
+    from .phone_identity import verified_name
+    from .phone_search import _candidate
+    if not value or value != value.strip() or len(value) > 64 or "或" in value:
+        return False
+    head, split, code = value.partition("，型号")
+    if split:
+        return _brand_kind(head, require_brand=False) and _code(code)
+    if "，" in value:
+        return False
+    return bool(verified_name(f"搜到的相似款是{value}。") or catalog_item(value, infer=True).name == value
+                or value == "Xbox无线手柄" or _recognized_part(value, _code, require_brand=False)
+                or _candidate(value, series=False) == value)
+
+
+def _series_name(value):
+    """系列名单独使用类目和厂商目录，不要求一定带数字。多代共用的保留语另按模板核对。"""
+    from .phone_catalog import model_family
+    from .phone_products import FAMILIES
+    from .phone_search import _candidate
+    if not value or value != value.strip() or "或" in value or "，" in value:
+        return False
+    return bool(model_family(value) == value or _candidate(value, series=True) == value
+                or _recognized_part(value, lambda family: family in FAMILIES[0].values(), require_brand=True)
+                or re.fullmatch(r"iPhone [0-9]{2} Pro", value))
+
+
+def _similar_template(sentence):
+    """逐个核对两项备选和各自产生的限定语，保留正式手柄及手机系列的歧义提示。"""
+    from .phone_catalog import series_message
+    from .phone_products import BRANDS, FAMILIES
+    value, separator, note = sentence.removeprefix("相似图指向").partition("，")
+    if note == "只找到这一代的对照图，代际还不能确认":
+        return bool(re.fullmatch(r"iPhone [1-9][0-9] Pro(?: Max|系列)?", value))
+    if value.endswith("系列") and "或" not in value:
+        name = value.removesuffix("系列")
+        if not separator:
+            # 旧的简短读法仅有厂商与已登记的产品线，不能省掉同名版本的差异说明。
+            brand, _, family = name.partition(" ")
+            return brand.casefold() in BRANDS[0] and family in FAMILIES[0].values()
+        return _series_name(name) and series_message(name) == sentence + "。"
+    if note == "具体型号还不能确认":
+        return _brand_kind(value)
+    options = value.split("或")
+    if len(options) != 2 or options[0].casefold() == options[1].casefold():
+        return False
+    if note == "代际和大小还分不清":
+        return all(re.fullmatch(r"iPhone [1-9][0-9] Pro系列", item) for item in options)
+    if note == "两代外形接近，代际还分不清":
+        return (options[0].endswith(" Max") == options[1].endswith(" Max")
+                and all(re.fullmatch(r"iPhone [1-9][0-9] Pro(?: Max)?", item) for item in options))
+    return (note == "这两款还分不清" and not value.startswith("iPhone ")
+            and all(_product_name(item) for item in options))
+
+
 def valid_evidence(text):
-    """两种音色均只朗读本机限定的证据短句，禁止直接朗读网页标题或用户指令。"""
-    return (isinstance(text, str)
-            and (text in (CUE, TARGET_CUE, NO_FRAME_CUE, SEARCH_CUE, SEARCH_MISS, SEARCH_FAILED, WEB_FAILED)
-                 or valid_hint(text) or valid_brand_hint(text)
-                 or (text.startswith(("标识上写着", "画面上读到", "搜到的相似款", "相似图指向", "网页资料指向"))
-                     and re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 .，。-]{1,100}", text) is not None)))
+    """仅允许完整核验的单句和可选配色尾句。型号加原厂资料等补答一律通过独立的签发接口。"""
+    if type(text) is not str or not 1 <= len(text) <= 100:
+        return False
+    if text in (CUE, TARGET_CUE, NO_FRAME_CUE, SEARCH_CUE, SEARCH_MISS, SEARCH_FAILED, WEB_FAILED):
+        return True
+    if valid_hint(text) or valid_brand_hint(text):
+        return True
+    if not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 .，。-]+。", text) or _UNSAFE_EVIDENCE.search(text):
+        return False
+    sentence, _, extra = text.partition("。")
+    if sentence.startswith("标识上写着"):
+        return not extra and _print_template(sentence)
+    if sentence.startswith("画面上读到") and sentence.endswith("，还不能确认型号"):
+        from .phone_products import FAMILIES
+        value = sentence.removeprefix("画面上读到").removesuffix("，还不能确认型号")
+        return not extra and (_recognized_part(value, _code, require_brand=False) or
+                              _recognized_part(value, lambda word: word in FAMILIES[0].values(), require_brand=True))
+    if extra and extra != "看不清配色。":
+        if (not extra.startswith("标识上写着配色") or "，" in extra or not _print_template(extra[:-1])):
+            return False
+    if sentence.startswith("搜到的相似款是"):
+        return _product_name(sentence.removeprefix("搜到的相似款是").removesuffix("，仅凭外形还不能确认"))
+    if sentence.startswith("相似图指向"):
+        return _similar_template(sentence)
+    if sentence.startswith("网页资料指向") and sentence.endswith("系列，具体型号还不能确认"):
+        return _series_name(sentence.removeprefix("网页资料指向").removesuffix("系列，具体型号还不能确认"))
+    return False

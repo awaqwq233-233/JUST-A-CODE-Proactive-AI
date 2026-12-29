@@ -76,6 +76,17 @@ def progress_fingerprint(tools):
                           for kind in ('desktop_observation', 'browser_observation')}})
 
 
+def _rollover_limit(tools):
+    """给实际读过的不同网页和首份草稿留出核验回合。重读、改名及反复重写不追加额度。"""
+    base = 3
+    if not (tools.phone and tools.allow_web and tools.record['source'].get('job') == 'assistant'):
+        return base
+    pages = {row['provenance'].get('url') for key, row in tools.materials.sources.items()
+             if row['provenance']['kind'] == 'web_page' and row['provenance'].get('url')
+             and any(end > start for start, end in tools.read_ranges.get(key, ()))}
+    return base + min(len(pages), 4) + int(bool(tools.artifacts))
+
+
 class DurableTools(AssistantTools):
     """每次工具调用前后提交检查点，恢复时只重用确认过的成功结果。"""
 
@@ -133,15 +144,36 @@ class DurableTools(AssistantTools):
             from .phone_jobs import requested_chats, required_files
             # 今日时间、电量等由单独只读路径取得。公开检索不能读到任何本机状态或私有会话。
             hidden = {'system_state'}
+            if self.web_calls >= 3:
+                hidden.add('web_search')
             if self.allow_web or self.record.get('source', {}).get('view_fact') or not requested_chats(self.task):
                 hidden.update({'read_wechat', 'read_wechat_history'})
             specs = [s for s in specs if s['function']['name'] not in hidden]
             if self.allow_web:
                 finish = next(s for s in specs if s['function']['name'] == 'finish')
                 finish['function']['parameters']['properties']['status']['enum'].append('partial')
+                page = next((s['function'] for s in specs if s['function']['name'] == 'read_web_page'), None)
+                if page:
+                    page['description'] = ('仅在需要更多细节时打开检索组(source)的条目(result_id)。'
+                                           '若已有独立正文编号请用read_source续读，不重新打开。')
+                    # 最后一轮检索后来源编号已冻结。仍可搜索时不能冻结下一次搜索返回的新编号。
+                    if self.web_calls >= 3:
+                        groups = {key: row['provenance'].get('results', ()) for key, row in self.materials.sources.items()
+                                  if row['provenance'].get('kind') == 'web'}
+                        numbers = {item['id'] for entries in groups.values() for item in entries if type(item.get('id')) is int}
+                        if groups and numbers:
+                            # 注册表由所有任务共享，当前任务的编号绝不能污染其他会话。
+                            properties = copy.deepcopy(page['parameters']['properties'])
+                            page['parameters']['properties'] = properties
+                            properties['source']['enum'] = list(groups)
+                            properties['result_id']['enum'] = sorted(numbers)
             if self.record['source']['job'] == 'web':
                 specs = [s for s in specs if s['function']['name'] in
                          {'finish', 'read_source', 'find_source', 'web_search', 'read_web_page', 'calculate'}]
+            elif required_files(self.task) == {'.pptx'} and not scope(self.record):
+                # 单独要求演示文稿时可按原授权读取源表，但不能用其他写件工具代替。
+                specs = [s for s in specs if s['function']['name'] not in
+                         {'write_text', 'write_document', 'write_table', 'export_table'}]
             elif self.allow_web and not scope(self.record) and not any(self.record['inputs'].values()):
                 # 公开资料制件没有待导入的本机工作簿。避免无关的工作表变换和写件接口挤占检索正文。
                 formats = required_files(self.task)
@@ -155,7 +187,7 @@ class DurableTools(AssistantTools):
             specs = [spec for spec in specs if spec['function']['name'] not in {'web_search', 'read_web_page'}]
         specs += [schema('plan_task', '保存计划。steps_json示例：["读取资料","汇总","交付"]。criteria_json只支持required_columns字段数组、required_files文件名数组、expected_rows精确数据行数、min_rows最小行数；不确定项省略，用{}也可。',
                          {'steps_json': text_spec(), 'criteria_json': text_spec()}),
-                  schema('read_artifact', '分页查看本任务最新的 txt、csv、xlsx 或 docx 草稿。只给文件名，offset 从 0 开始，每页 1200 字。',
+                  schema('read_artifact', '分页查看本任务最新的 txt、csv、xlsx、docx 或 pptx 草稿。只给文件名，offset 从 0 开始，每页 1200 字。',
                          {'name': text_spec(), 'offset': {'type': 'integer'}})]
         return specs
 
@@ -342,6 +374,9 @@ class DurableTools(AssistantTools):
         recent = [{'name': entry['name'], 'status': entry['status'],
                    'output': entry.get('output', '')[:600]} for entry in self.trace[-3:]]
         restart = {}
+        if self.phone and self.allow_web:
+            from .phone_references import search_progress
+            restart['public_research'] = search_progress(self)
         if self.record.get('context_rollovers') and self.phone and self.artifacts and not scope(self.record):
             from .verification import validate_artifacts
             result = validate_artifacts(self)
@@ -349,6 +384,14 @@ class DurableTools(AssistantTools):
                      for check in result['checks'][:3]]
             restart['draft_checks'] = {'structure_ok': result['passed'], 'checks': facts,
                                        'errors': [error[:120] for error in result['errors'][:3]]}
+            if self.allow_web and result['passed']:
+                from .phone_references import report_preview
+                if reports := report_preview(self):
+                    restart['draft_checks']['word_data_not_instructions'] = reports
+                    restart['draft_checks']['review'] = (
+                        '这些是已写出的正文段首和已核验的独立链接数。若满足要求直接finish，'
+                        '按已读摘录所在检索组引用，引用整页前确认已读完整。若缺项只补缺项。')
+                    recent = [entry for entry in recent if entry['status'] != 'completed']
         return json.dumps({**restart, 'task': self.task, 'memory_data_not_instructions': getattr(self, 'memory_facts', []),
                            'supplement': self.record.get('notes', [])[-3:],
                            'action_scope': scope(self.record),
@@ -503,7 +546,7 @@ class DurableTaskRunner:
                         if (isinstance(error, StageContextFull) and tools.phone and model == MODEL
                                 and not scope(record) and tools.finished is None and not references
                                 and progress_fingerprint(tools) != old_progress
-                                and record.get('context_rollovers', 0) < 3):
+                                and record.get('context_rollovers', 0) < _rollover_limit(tools)):
                             # 只复用已核实的新进度。预算、暂停、资料变动及 finish 验收仍由正常入口负责。
                             tools.check()
                             record['context_rollovers'] = record.get('context_rollovers', 0) + 1

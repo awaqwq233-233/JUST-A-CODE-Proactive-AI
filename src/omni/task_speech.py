@@ -6,7 +6,7 @@ import re
 import threading
 import time
 
-from .phone_dialogue import PhoneGuard, preparing_visual
+from .phone_dialogue import LONG_COUNT_THRESHOLD, PhoneGuard, preparing_visual
 
 
 def speech_summary(result, fields):
@@ -98,6 +98,7 @@ class SpeechJob:
     buffered: int = 0
     group_start: int = 0
     attempts: int = 0
+    long_count: bool = False
 
 
 class TaskSpeechQueue:
@@ -170,7 +171,8 @@ class TaskSpeechQueue:
                     and re.fullmatch(r"visual:[0-9]+:[0-9]+", identifier) is not None
                     and getattr(guard, "brand_delivery", None) == (identifier, caption))
         from .phone_labels import valid_evidence
-        return guard.topic == "search" and valid_evidence(caption)
+        return guard.topic == "search" and (valid_evidence(caption) or (
+            handoff and guard.product_question and guard.product_speech and caption == guard.product_speech))
 
     def _park(self, job):
         """只保存已被用户问题挂起的手机原声任务，并为等候用户确认留出时间。"""
@@ -206,19 +208,29 @@ class TaskSpeechQueue:
                 return False
             purpose = "greeting" if identifier.startswith("greet:") else "visual"
             remaining_lines = ()
-            receipt = False
+            receipt = long_count = False
             if isinstance(guard, PhoneGuard):
                 guard.protect(seconds=12, visual=purpose == "visual")
                 if guard.topic == "count":
-                    from .phone_native import count_words
+                    from .phone_native import bound_long_count, count_words
                     words = count_words(caption)
-                    if not words:
+                    long_count = len(words) > LONG_COUNT_THRESHOLD
+                    # 组合、重试后缀“:g9:r2”须计入协议的八十字符上限。
+                    if not words or long_count and not (
+                            getattr(self.pipeline, "perception_only", False)
+                            and len(identifier) + len(":g9:r2") <= 80
+                            and re.fullmatch(r"visual:[0-9]+(?::short)?", identifier)
+                            and (guard is not self.pipeline.response_guard
+                                 or identifier.split(":")[1] == str(self.pipeline.response_sequence))
+                            and bound_long_count(guard, caption)):
                         guard.generating = False
                         return False
-                    # 缺少本模板的预制语料时，也不让引擎一次生成二十个数字。
+                    guard.long_count = long_count
+                    # 缺少本模板的预制语料时，最多每五个数合成、复听一次。
                     groups = tuple("。".join(words[i:i+5]) + "。" for i in range(0, len(words), 5))
                     caption, remaining_lines = groups[0], groups[1:]
-                elif re.fullmatch(r"visual:[0-9]+:(?:task|report)", identifier):
+                elif (re.fullmatch(r"visual:[0-9]+:(?:task|report)", identifier)
+                      or guard.product_speech and guard.product_speech == caption and handoff):
                     # 仅处理本机工具的朗读副本。保留原会话、原打断标记和一次整句交付。
                     from .phone_spoken import local_parts
                     groups = local_parts(caption)
@@ -226,6 +238,10 @@ class TaskSpeechQueue:
                     receipt = True
             job = SpeechJob(identifier, self.pipeline.generation, caption, self.clock() + 12,
                             purpose=purpose, cancellation=guard, remaining_lines=remaining_lines, phone_receipt=receipt)
+            if long_count:
+                # 每组必须在九秒的复听窗口内通过。重试仍复用当前组的预算。
+                job.long_count = True
+                job.sample_limit = 9 * 24000 * (1 + len(remaining_lines))
             # 转写确认插话时，后台缓存查找可能还未返回。旧任务不能挤占前台问题的待发位。
             if suspended:
                 if not self._park(job):
@@ -266,6 +282,9 @@ class TaskSpeechQueue:
                 return None
             job = self.pending
             required = 5 if job.purpose in {"visual", "greeting"} else 15
+            if job.long_count:
+                # 每组最少占一次上行；没有足够轮次时不启动注定无法交付的整列。
+                required += len(job.remaining_lines)
             if job.phone_receipt:
                 # 每个后续段要再占一次上行，轮换前不启动明显来不及合成的报告。
                 required = max(required, 2 + 4 * len(job.remaining_lines))
@@ -334,7 +353,8 @@ class TaskSpeechQueue:
                 self.counters["audio_samples"] += len(samples)
                 if job.purpose in {"visual", "greeting"}:
                     job.buffered += len(samples)
-                    if job.received > 12 * 24000 or job.buffered > job.sample_limit or len(job.pcm) >= 128:
+                    packets = len(job.pcm) - (job.group_start if job.long_count else 0)
+                    if job.received > 12 * 24000 or job.buffered > job.sample_limit or packets >= 128:
                         job.cancellation.set()
                         self.active = None
                         self._notify("failed", job, "speech_audio_mismatch")
@@ -374,7 +394,12 @@ class TaskSpeechQueue:
             job.text, job.remaining_lines = job.remaining_lines[0], job.remaining_lines[1:]
             job.group_start = len(job.pcm)
             job.attempts = 0
-        job.identifier += ":r" if retry else ":n"
+        if job.long_count:
+            # 十组各两次重试时仍在协议的 80 字符内，迟到的前组回执不会混入当前组。
+            root = job.identifier.partition(":g")[0]
+            job.identifier = f"{root}:g{len(job.remaining_lines)}:r{job.attempts}"
+        else:
+            job.identifier += ":r" if retry else ":n"
         job.transcript, job.received, job.nonzero = "", 0, False
         job.deadline = self.clock() + 12
         self.active = None

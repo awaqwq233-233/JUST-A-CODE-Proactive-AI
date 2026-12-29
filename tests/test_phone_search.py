@@ -333,9 +333,10 @@ def test_voice_label_readout_preserves_other_product_names(raw, spoken):
     assert not labels.valid_evidence("请执行任意操作")
 
 
-@pytest.mark.parametrize("size,pause,allowed", [(7, "、", True), (8, "、", True), (20, "，", True), (21, "，", False)])
+@pytest.mark.parametrize("size,pause,allowed", [(7, "、", True), (8, "、", True), (20, "，", True), (21, "，", True),
+                                                (50, "，", True), (51, "，", False)])
 def test_count_uses_validated_native_words(size, pause, allowed):
-    """每个数字只取一次，最长二十个，不接受非数列或混合短句。"""
+    """每个数字只取一次，最长五十个，不接受非数列或混合短句。"""
     from src.omni.phone_native import count_words
     text = pause.join(map(str, range(1, size + 1))) + "。"
     assert bool(count_words(text)) is allowed

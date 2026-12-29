@@ -10,6 +10,7 @@ import unicodedata
 from .phone_context import reported_speech
 from .phone_labels import asset_dir
 from .phone_measurement import compound
+from .phone_schedule import schedule_answer, schedule_question
 
 
 _EXCLUDE = re.compile(
@@ -32,6 +33,11 @@ _WATER_CLUES = re.compile(
     r"水温[计表]|液温[计表]|测温枪|温度枪|感温贴|温度贴|温度传感器|探头|探针|浸入|插进|插入|"
     r"浸在|伸进|[水杯壶]子?[里中内].{0,5}计|温度计.{0,10}[水杯壶]子?[里中内]|两[个支台块只]|另一|多个")
 _NOT_WATER = "仪表上标的是室温，不能据此确定水温。"
+_TABLE_CONFLICT = re.compile(
+    r"临时|例外|另行|节假日|法定假|放假|调休|特别安排|延期|停业|暂停营业|临时闭馆|装修|维护|"
+    r"取件|课程|上课|车次|时刻表|发车|班次|预约|门票|售票处|两(?:家|个地址|块|份)|多(?:家|个地址|块|份)|"
+    r"姓名|联系方式|手机号|电话|地址|身份证|密码|验证码|二维码|收款|付款"
+)
 _DAYS = {
     "shipped": "发货日期", "posted": "寄件日期", "outbound": "出库日期",
     "signed": "签收日期", "received": "收货日期",
@@ -57,6 +63,9 @@ def _target(question):
     """只选择一个完整的已问字段。明确的量纲说明是同一问，其余并列问题交还原对话。"""
     if not isinstance(question, str) or not 1 <= len(question) <= 80:
         return ""
+    # 营业表只开放整句读数的窄入口。“几点开门”中的开、关不改变原有操作排除规则。
+    if schedule_question(question) and not reported_speech(question):
+        return "schedule"
     text = unicodedata.normalize("NFKC", question).lower()
     if (not re.fullmatch(r"[\u4e00-\u9fff0-9a-z ,。!?.、°]+", text) or _EXCLUDE.search(text)
             or reported_speech(text) or compound(text)):
@@ -100,7 +109,8 @@ def _target(question):
 
 def wants_readout(question: str) -> bool:
     """在读图前快速排除聊天、控制、隐私、多目标及无明确数值需求的话轮。"""
-    return bool(_target(question))
+    from .phone_ruler import ruler_question
+    return bool(_target(question) or ruler_question(question))
 
 
 @dataclass(frozen=True)
@@ -254,16 +264,25 @@ def _answer(payload, target, caption):
 
 def readout_hint(jpeg: bytes, question: str, caption: str) -> str:
     """仅由后台调用，失败、缺失、超时、复合句均返回空串，保留原答案。"""
+    from .phone_ruler import read_ruler, ruler_question
     target = _target(question)
-    if (not target or type(caption) is not str or not caption.strip() or len(caption) > 512
+    measure = ruler_question(question)
+    if (not (target or measure) or type(caption) is not str or not caption.strip() or len(caption) > 512
             or (target == "water" and _WATER_CLUES.search(caption))
+            or (target == "schedule" and _TABLE_CONFLICT.search(caption))
             or re.search(r"分别|另一|左边|右边|多个|两张|两个(?:相框|标签|显示屏|仪表|温度计)|指令|忽略|执行|上传|https?", caption)
             or type(jpeg) is not bytes or len(jpeg) > 256 * 1024
             or not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9")):
         return ""
     try:
-        result = subprocess.run([asset_dir() / "read-labels", "--readout"], input=jpeg,
+        if measure:
+            # 首尾间距与尺面刻度值是两种问题。量不出间距时不能把某个刻度当长度。
+            return read_ruler(jpeg, question)
+        mode = "--schedule" if target == "schedule" else "--readout"
+        result = subprocess.run([asset_dir() / "read-labels", mode], input=jpeg,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1.1, check=True)
+        if target == "schedule":
+            return schedule_answer(result.stdout, question)
         return _answer(result.stdout, target, caption)
     except (OSError, subprocess.SubprocessError, ValueError, RecursionError, OverflowError):
         return ""

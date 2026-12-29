@@ -10,14 +10,16 @@ import tempfile
 
 import numpy as np
 
-from .phone_dialogue import number_answer
+from .phone_dialogue import LONG_COUNT_THRESHOLD, PhoneGuard, canonical_count, number_answer
 from .phone_interrupt import RESUME_CUES
 from .phone_labels import CUE, NO_FRAME_CUE, SEARCH_CUE, SEARCH_FAILED, SEARCH_MISS, WEB_FAILED
+from .phone_receipt import WORK_NOTICES
 from .realtime_protocol import INPUT_RATE, OUTPUT_RATE
 
 ROOT = Path(__file__).resolve().parents[2]
 CACHE = ROOT / ".cache/phone/native"
-NOTICES = (*RESUME_CUES.values(), CUE, NO_FRAME_CUE, SEARCH_CUE, SEARCH_MISS, SEARCH_FAILED, WEB_FAILED)
+_BASE_NOTICES = (*RESUME_CUES.values(), CUE, NO_FRAME_CUE, SEARCH_CUE, SEARCH_MISS, SEARCH_FAILED, WEB_FAILED)
+NOTICES = (*_BASE_NOTICES, *WORK_NOTICES)
 DIGITS = "零一二三四五六七八九"
 
 
@@ -40,20 +42,20 @@ def numeral(value):
 
 
 NUMBERS = tuple(map(numeral, range(100)))
-VOCABULARY = (*NUMBERS, "等于", *NOTICES)
+_BASE_VOCABULARY = (*NUMBERS, "等于", *_BASE_NOTICES)
+VOCABULARY = (*_BASE_VOCABULARY, *WORK_NOTICES)
 
 
 def count_words(text):
-    """只展开程序已生成的 0–99 连续升降数列，最多二十项，不接收混合语句。"""
-    if not re.fullmatch(r"[0-9]{1,2}(?:[、，][0-9]{1,2}){0,19}。", text):
-        return ()
-    values = [int(n) for n in re.split(r"[、，]", text[:-1])]
-    separator = "，" if "，" in text else "、"
-    step = 1 if values[-1] >= values[0] else -1
-    if (values != list(range(values[0], values[-1] + step, step))
-            or separator.join(map(str, values)) + "。" != text):
-        return ()
-    return tuple(NUMBERS[n] for n in values)
+    """仅展开共享计数协议核准的完整升降序列，不在语音层另设较短上限。"""
+    return tuple(NUMBERS[n] for n in canonical_count(text))
+
+
+def bound_long_count(guard, text):
+    """扩容仅服务已确认的本轮完整数列，不能借同长度字幕或手动测试进入。"""
+    return (isinstance(guard, PhoneGuard) and guard.topic == "count" and not guard.manual
+            and len(canonical_count(text)) > LONG_COUNT_THRESHOLD
+            and text.replace("，", "、") == guard.count_sequence)
 
 
 def calculation_word(text):
@@ -86,7 +88,8 @@ def voice_key(voice):
     key.update((ROOT / "new_computer_download/patches/engine-loopback-native-voice.patch").read_bytes())
     short = json.loads((ROOT / "phone.lock.json").read_text(encoding="utf-8"))["short_speech"]
     key.update(json.dumps(short, sort_keys=True, separators=(",", ":")).encode("utf-8"))
-    key.update("\n".join(VOCABULARY).encode("utf-8"))
+    # 新增的工作回执在尾部逐项绑定原文、环境和 PCM。补装短句不应使已经复听的整套数字失效。
+    key.update("\n".join(_BASE_VOCABULARY).encode("utf-8"))
     key.update(np.asarray(voice, dtype="<f4").tobytes())
     return key.hexdigest()
 

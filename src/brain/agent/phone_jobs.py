@@ -7,7 +7,7 @@ import time
 
 from src.brain.model_config import CLOUD_MODELS
 from src.tools.phone_readings import device_context
-from src.tools.phone_research import research, safe_query
+from src.tools.phone_research import research_public as research, safe_query
 from src.tools.search_period import absolute_query, bound_query, period
 from src.tools.phone_status import read_status
 from src.tools.phone_weather import forecast, weather_request
@@ -34,6 +34,7 @@ PROMPT = (
     "没有写出文件不能说文档已生成。不得补报未知的数值、价格、型号、日期或实时情况。"
     "用户要求文件时，先核对真实来源再调用写入工具；不能只交口头答案。"
     "表格用write_table，按事实逐行写入，保留来源。日期类主题注明年份，区分不同地区、放假日和调休上班日。"
+    "演示文稿用write_presentation，首页计入总页数，每页给具体内容，勿用待填项。"
     "合计须沿用原列名和范围，放假安排不能当作法定天数。金额表明确币种，有数量和单价时另列逐项金额。"
     "若有draft_checks，草稿已经写入。先看结构、已读来源与要求，相符就直接用finish引用来源交付，不重复写表或重新搜索。"
     "需要多种格式就分别生成，检索词只含公开主题，不包含交付命令、文件名或用户材料。"
@@ -43,6 +44,9 @@ PROMPT = (
 _ATTRIBUTES = (
     (r"维修|修理|拆[机解]|故障排查", "维修手册"),
     (r"说明书|使用说明|手册|操作指南|怎么用|使用方法", "使用说明书"),
+    (r"过冬|越冬", "冬季养护 越冬温度"),
+    (r"入门|教程|学习方法", "入门教程"),
+    (r"用法|使用指南", "使用方法"),
     (r"养护", "养护方法"),
     (r"保养|维护方法", "保养方法"),
     (r"机洗|洗衣机", "能否机洗"),
@@ -172,6 +176,17 @@ def search(tools, query):
     digest = research(query, client=tools.search_client, should_stop=tools.should_stop, attempts=attempts)
     tools.web_calls += len(digest.attempts)
     tools.check()
+    if (original == query and source.get("job") == "web" and getattr(digest, "rule", None)
+            and not digest.conflict and not any(row.get("focused") for row in digest.entries)
+            and public_lookup(tools)):
+        from src.tools.phone_research import opening_rule_answer
+        # 普通规则单独列为资料。本月的临时变更未被核实，不能并入当月结果，也不能继续引用为已核实的日期。
+        rule = digest.rule
+        if message := opening_rule_answer(original, rule):
+            key = tools.materials.add(rule["title"], message, {
+                "kind": "opening_rule", "url": rule["url"], "retrieved_at": rule["retrieved_at"],
+                "rule": rule, "queries": list(digest.attempts)})
+            return tools._read(key)
     if not digest.entries:
         raise SearchError("当前检索未取得相关段落，请调整公开关键词或来源")
     meta = {"kind": "web", "results": list(digest.entries), "queries": list(digest.attempts),
@@ -311,17 +326,29 @@ def prepare(tools):
                 source["query"] = query
         if query and safe_query(query):
             tools.execute("web_search", {"query": query})
+    if job == "web" and public_lookup(tools) and not tools.record.get("publication"):
+        from src.tools.phone_research import opening_rule_answer
+        for key, row in tools.materials.sources.items():
+            data = row.get("provenance", {})
+            if data.get("kind") != "opening_rule" or not any(
+                    a == 0 and b >= row["length"] for a, b in tools.read_ranges.get(key, ())):
+                continue
+            message = opening_rule_answer(source.get("query", ""), data.get("rule"))
+            if message and message == row["text"]:
+                _finish(tools, "partial", message, key, "public_search")
+                return True
     return False
 
 
 def _claims_delivery(answer, artifacts):
     """逐分句核对交付声明。没有查到资料，不能替下一句虚报已生成的文件开脱。"""
     formats = (("word|docx|文档", ".docx"), ("xlsx|excel|工作簿", ".xlsx"),
+               ("pptx?|powerpoint|幻灯片|演示文稿", ".pptx"),
                ("csv", ".csv"), ("txt|文本文件", ".txt"), ("pdf", ".pdf"))
     for clause in re.split(r"[，,。；;！!?\n]|但(?:是)?|不过|然而|另外", answer.casefold()):
-        claim = re.search(r"(?:已经?|完成|成功|好了|做好).{0,16}(?:保存|整理成|写入|导出|生成|制成|交付|文件|文档|报告|表格|附件)|"
-                          r"(?:文件|报告|文档|表格|csv|excel|word|pdf|附件).{0,8}(?:已|完成|做好|写好|生成好|保存好)|"
-                          r"(?:生成|写好|导出|保存|完成|做好|制作)了.{0,16}(?:文件|报告|文档|表格|csv|excel|word|pdf)", clause)
+        claim = re.search(r"(?:已经?|完成|成功|好了|做好).{0,16}(?:保存|整理成|写入|导出|生成|制成|交付|文件|文档|报告|表格|附件|演示文稿|幻灯片|ppt|powerpoint)|"
+                          r"(?:文件|报告|文档|表格|csv|excel|word|pdf|附件|演示文稿|幻灯片|ppt|powerpoint).{0,8}(?:已|完成|做好|写好|生成好|保存好)|"
+                          r"(?:生成|写好|导出|保存|完成|做好|制作)了.{0,16}(?:文件|报告|文档|表格|csv|excel|word|pdf|演示文稿|幻灯片|ppt|powerpoint)", clause)
         if not claim or re.search(r"(?:[尚还并仍]?未|没[能有]?|无法|不能|还缺|并非|不是|并没有).{0,5}"
                                   r"(?:完成|成功|做好|提供|生成|写|保存|导出|交付|制作|整理|制成|附上)", clause):
             continue
@@ -342,6 +369,8 @@ def validate(tools, args):
     if source.get("view_fact") and ("V1" not in ids or "V1" not in tools.read_ranges):
         raise AgentRefused("需要引用和实际处理本轮观察 V1")
     from .verification import check_phone_totals
+    from .phone_references import check_references
+    check_references(tools, args)
     check_phone_totals(tools, args.get("answer", ""))
     if state == "partial":
         # 可以交付草稿或有用的口头答案，不能借“部分完成”虚报一个不存在的文件。
@@ -388,13 +417,13 @@ def search_exhausted(tools):
     return True
 
 
-def _table_summary(tools):
-    """在公开来源和单份表格均已核实后，只复述实物行数或复算过的合计，绝不转述任意单元格。"""
+def _table_summary(tools, *, local_price=False):
+    """只复述实际表格的行数或复算过的合计。明确问到的价格合计只能由本机单独领取。"""
     from xml.etree.ElementTree import ParseError
     from zipfile import BadZipFile
 
     from .office_output import read_csv_artifact
-    from .summary_checks import inspect_summary
+    from .summary_checks import inspect_summary, summary_rows
     from .table_tools import checked_rows, office_tables
     checks = [check for check in tools.record["verification"].get("checks", ())
               if isinstance(check, dict) and "rows" in check and "sheet" in check]
@@ -418,19 +447,25 @@ def _table_summary(tools):
     if (headers != check.get("columns") or not 1 <= len(rows) <= 10000
             or len(rows) != check.get("rows") or not headers):
         return ""
-    # 制件末尾可能有来源行或说明行，核验整表后再从计数中排除，不能当成节日、课程等数据。
-    annotation = re.compile(r"^(?:注(?:释|意)?|备注|说明|附注|数据来源|资料来源|来源|参考资料|补充说明)(?:[：:、\s].*)?$")
-    while rows and annotation.fullmatch(str(rows[-1][0]).strip()):
-        rows.pop()
-    if not rows or any(not str(row[0] or "").strip() or annotation.fullmatch(str(row[0]).strip()) for row in rows):
+    if not (grouped := summary_rows(table)):
         return ""
-    totals = [i for i, row in enumerate(rows) if re.search(r"合计|总计|小计|汇总|总和", str(row[0]))]
-    if totals and (totals != [len(rows) - 1] or len(rows) < 2
-                   or not re.fullmatch(r"(?:合计|总计|汇总|总和)[：:]?", str(rows[-1][0]).strip())):
+    labels, _, totals = grouped
+    count = len(labels)
+    task = getattr(tools, "task", "")
+    summary = inspect_summary(table, task)
+    if local_price:
+        if (not task or not totals or not summary or summary.cell_errors()
+                or tools.record.get("artifact_sources", {}).get(name)
+                or not re.search(r"合计|总计|总价|总额|加起来|一共多少钱", task)
+                or re.search(r"不[要含算]|税|折扣|运费|排除|优惠|保密|不要念|别[说读念报]", task)):
+            return ""
+        amounts = [s for s in summary.sums if s.unit == "元"]
+        if len(amounts) == 1 and amounts[0].declared == amounts[0].value:
+            value = format(amounts[0].value.normalize(), "f")
+            if re.fullmatch(r"-?\d{1,7}(?:\.\d{1,2})?", value):
+                return f"表内金额合计{value}元。"
         return ""
-    count = len(rows) - len(totals)
     result = f"表里整理了{count}条记录"
-    summary = inspect_summary(table)
     if summary and not summary.cell_errors() and len(summary.items) == count:
         # 与制件验收共用同一套复算。仅口述有限单位，金额、说明和表格正文不会被送往语音服务。
         values = [s for s in summary.sums if s.populated is None and s.unit in {"天", "场", "次", "课时", "学时"}]
@@ -468,7 +503,12 @@ def delivery_summary(tools, status):
             and view.get("text") == fact and view.get("provenance", {}).get("kind") == "phone_view"
             and any(a == 0 and b >= len(fact) for a, b in tools.read_ranges.get("V1", ()))):
         subject = public_subject(fact)
-    labels = {".docx": "Word 文档", ".xlsx": "Excel 表格", ".csv": "CSV 表格", ".txt": "文本文件"}
+    labels = {".docx": "Word 文档", ".xlsx": "Excel 表格", ".csv": "CSV 表格", ".txt": "文本文件",
+              ".pptx": "演示文稿"}
+    slides = [check["pages"] for check in record.get("verification", {}).get("checks", ())
+              if check.get("file") in tools.artifacts and check["file"].casefold().endswith(".pptx") and "pages" in check]
+    if len(slides) == 1:
+        labels[".pptx"] = f"{slides[0]}页演示文稿"
     files = {labels[ext] for name in tools.artifacts if (ext := Path(name).suffix.lower()) in labels}
     intro = "画面看起来像" + subject + "。" if subject else ""
     if files:
@@ -501,6 +541,10 @@ def delivery_summary(tools, status):
         intro += "还有部分要求没有完成。"
     if intro and len(intro) <= 112 and can_relay(intro):
         record["phone_summary"] = {"kind": "delivery", "answer": intro, "private": not shared}
+        if not shared and status == "completed" and files and source.get("job") == "assistant":
+            # 此字段不会拼入 answer 或送去云端播报。只在本机自由短句无法完整交付时使用。
+            if amount := _table_summary(tools, local_price=True):
+                record["phone_summary"]["local_total"] = amount
 
 
 def appendix(tools):
@@ -510,7 +554,7 @@ def appendix(tools):
         if key not in tools.read_ranges:
             continue
         info = row["provenance"]
-        if info["kind"] not in {"web", "web_page", "forecast", "phone_view", "system"}:
+        if info["kind"] not in {"web", "web_page", "forecast", "phone_view", "system", "opening_rule"}:
             continue
         lines.append(f"{key}  {row['title']}  {info.get('retrieved_at', '')}".strip())
         if info.get("attribution"):
@@ -519,6 +563,8 @@ def appendix(tools):
             lines.append(row["text"])
         for item in info.get("results", []):
             lines.extend((f"  {item['id']} {item['quality']} {item['title']}", item["url"]))
+            if item.get("index_url"):
+                lines.append("来源目录 " + item["index_url"])
         lines.extend(info.get("urls", ()))
         if info.get("url"):
             lines.append(info["url"])

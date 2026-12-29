@@ -152,9 +152,13 @@ class PhoneDevices(LiveDevices):
             raise EOFError("手机媒体流结束")
         except (EOFError, cv2.error, OSError, RuntimeError, ValueError, queue.Full, subprocess.TimeoutExpired) as error:
             if not self.stop_event.is_set():
-                self.disconnected = isinstance(error, (EOFError, OSError, subprocess.TimeoutExpired))
-                self.error = ("手机 USB 音视频流中断，请检查连接与授权" if self.disconnected
-                              else f"手机采集失败：{type(error).__name__} {error}")
+                # 系统或上行长时间停顿会填满本代采集队列。废弃整代，由外层有限重连，不回灌旧音画。
+                self.disconnected = isinstance(error, (EOFError, OSError, queue.Full, subprocess.TimeoutExpired))
+                if isinstance(error, queue.Full):
+                    self.error = "手机采集积压超过缓存，需要重新连接"
+                else:
+                    self.error = ("手机 USB 音视频流中断，请检查连接与授权" if self.disconnected
+                                  else f"手机采集失败：{type(error).__name__} {error}")
         finally:
             try:
                 if writer is not None:

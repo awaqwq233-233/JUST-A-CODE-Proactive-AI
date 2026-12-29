@@ -26,18 +26,26 @@ _WORDS = {
     "cancelled": "已取消", "pending": "排队中",
 }
 _ENGLISH = re.compile(r"(?<![a-z0-9])(?:" + "|".join(_WORDS) + r")(?![a-z0-9])", re.I)
-_COURTESY = re.compile(r"^(?:请你?(?!问)|麻烦你?|帮我|给我|替我|帮忙|劳驾|贾维斯|jac|先(?!前)){0,5}")
+_COURTESY = re.compile(
+    r"^(?:请你?(?!问)|麻烦你?|[你您](?=帮我|给我|替我|先|把|将)|帮我|给我|替我|帮忙|劳驾|贾维斯|jac|先(?!前)){0,5}")
 _ASK = re.compile(
     r"^(?:请问|问一?下|我想(?:知道|问问?|确认)|[你您]知道|[你您]?能不能|是否(?:可以|要)?|可不可以|[你您]能|能否|"
     r"帮我|给我|替我|能?告诉我|汇报|说说|说下|报一下|看看|看一下|看下|看|检查|确认|核实|"
     r"[你您](?=查|看|帮我)|查询|查查|查一查|查下|查|一下){1,5}")
+_PRODUCT = r"天气(?:预报)?(?:报告|文档|表格)|系统(?:状态)?报告|报告|文档|表格|演示文稿|幻灯片|pptx?|powerpoint"
+_JOB = r"(?:任务|工作|活儿?|事情?)"
+# “生成表格的任务”整体是一个对象，“已生成的表格”才带完成状态。必须有任务名词收尾，
+# 不能把“帮我生成一份表格”当成对已有工作的指代，也不能吞掉标题、日期等额外限定。
 _NOUN = re.compile(
-    r"(?P<name>天气(?:预报)?(?:查询|报告|文档|表格)?|系统(?:状态)?报告|报告|文档|表格|查询)"
-    r"(?:任务|工作|的(?:制作|撰写|编写|生成|整理|处理|检索))?|任务|工作|活儿?|事情?")
+    r"(?P<description>(?:(?:制作|生成|整理|撰写|编写|做|写)(?:一?[张份个])?)?"
+    rf"(?P<product>{_PRODUCT})|(?P<sheet>制表|做(?:一?张)?表)|(?P<forecast>查(?:询)?天气(?:预报)?))"
+    rf"(?:的?[那这]一?[件个项]|的)?{_JOB}|"
+    rf"(?P<name>{_PRODUCT}|天气(?:预报)?(?:查询)?|查询)"
+    rf"(?:任务|工作|的(?:制作|撰写|编写|生成|整理|处理|检索))?|{_JOB}")
 _TEMPORAL = re.compile(
     r"刚才|刚刚|先前|之前|此前|以前|上次|上回|原来|前面|最近|上一?[个项份]|最后一[个项份]|"
     r"刚|目前|当前|现在|这次|这会儿?|手头|手里|手中|后台|那一?[件个项份张次]|这一?[件个项份张次]|"
-    r"我|咱们|你(?=之前|上次|刚才|刚刚|正在)|给你|交给你|交办|交代(?:给?你(?:写|做|处理)?)?|安排|布置给你|布置|让你做|请你做|"
+    r"我|咱们|你(?=之前|上次|刚才|刚刚|正在)|给你|交给你|交办|交代(?:给?你(?:写|做|处理)?)?|安排你?|布置给你|布置|让你做|请你做|"
     r"要你做|让你写|请你写|委托|提交|下达|发起|交(?=的)|查的")
 # 只识别名词之前的限定语。“已完成的任务暂停了吗”所查的是已完成的任务。
 _FILTERS = {
@@ -60,17 +68,20 @@ _CONTROL = {
     "cancel": r"取消掉?|终止|停止|中止|撤销|撤掉|结束",
 }
 _VERB = "(?:" + "|".join(f"(?P<{name}>{pattern})" for name, pattern in _CONTROL.items()) + ")"
-_PREFIX = re.compile(_VERB + r"(?:一下)?(?P<target>.+)")
-_SUFFIX = re.compile(r"(?:把|将)?(?P<target>.+?)(?P<directive>先|给我|帮我)?" + _VERB + r"(?:一下)?")
+_PREFIX = re.compile(_VERB + r"(?:一?下)?(?P<target>.+)")
+_SUFFIX = re.compile(
+    r"(?:把|将)?(?P<target>.+?)(?P<directive>(?:先|给我|帮我|替我|麻烦你?|请你?){1,3})?"
+    + _VERB + r"(?:一?下)?")
 _ACTIVITY_QUERY = re.compile(
     r"(?P<lead>(?:你|您|目前|现在|刚才){0,3})(?:是不是|是否|有没有|还在|正在|还没|没)(?:已经|还在|正在|在)?"
     r"(?:暂停|停止|恢复|取消|终止|完成|处理|执行|继续|做|写|跑)了?"
     r"(?P<target>.+?)(?:了吗|了没|了|没|吗|呢|吧)?")
+_OBJECT_QUESTION = re.compile(r"^(?:你|您|目前|现在|刚才){0,3}(?:是不是|是否|有没有|还没|没)(?:已经)?(?:把|将)")
 _PREDICATE = re.compile(
     r"(?:的|现在|目前|当前|还|都|是不是|不是|有没(?:有)?|是否|已|已经|被|给|没有|没|在不在|在|正|又|到底){0,7}"
     r"(?:"
     r"(?:什么|啥)?(?:状态|进度|进展|情况|结果)(?:是(?:什么|啥)|如何|怎么样|咋样|到哪(?:儿|里|步|一步)?|多少)?|"
-    r"(?:进行|做|进展|处理|写|跑|执行)?(?:到了?|在)(?:哪(?:儿|里|步|一步)?|第几步)|(?:有|出)(?:结果|进展)|"
+    r"(?:进行|做|进展|处理|写|跑|执行)?(?:到了?|在)(?:哪(?:儿|里|步|一步)?|第几步|什么程度)|(?:有|出)(?:结果|进展)|"
     r"完成|结束|做完|做好|弄好|弄完|搞定|写好|写完|处理好|处理完|查好|查完|生成好|做|弄|搞|成没成|好没好|"
     r"暂停|挂起|恢复|取消|终止|停止|中止|继续|排队|运行|处理|执行|进行|跑|失败|出错|"
     r"如何|怎么样|咋样|还?要多久|还?得多久|好了?|进行中|运行中|处理中|排队中)"
@@ -91,8 +102,14 @@ _UNCLEAR = TaskRequest("unclear")
 _NONE = TaskRequest("")
 
 
-def _subject(prefix, noun, action):
+def _subject(prefix, match, action):
     """逐段消费全部指代。未认识的时间、范围或另一条指令不能静默丢掉。"""
+    noun = match["name"] or match[0]
+    if match["description"]:
+        noun = match["product"] or ("表格" if match["sheet"] else "天气查询")
+        # 在“正在写报告的工作”“让你制表的任务”里，动作已归入整个任务的描述。
+        prefix = re.sub(r"(?:让|请|叫|要)你$", "交给你", prefix)
+        prefix = re.sub(r"正在(?:后台)?$", "正在执行", prefix)
     state = ""
     rest = prefix
     while rest:
@@ -107,6 +124,10 @@ def _subject(prefix, noun, action):
             part = _STATE.match(rest)
             if not part or state:
                 return None
+            # “取消暂停做表的任务”也可能是要求解除暂停，不能当作“取消暂停的任务”。
+            if not rest[part.end():].startswith("的") and (
+                    part[0] == "生成" or action != "status" and part[0] in {"暂停", "挂起", "取消", "撤销", "终止"}):
+                return None
             state = part.lastgroup
         rest = rest[part.end():].removeprefix("的")
     if action == "status" and noun in {"天气", "天气预报"} and not re.search("查的|查询|后台|交办", prefix):
@@ -114,9 +135,14 @@ def _subject(prefix, noun, action):
     if noun in {"活", "活儿", "事", "事情"} and not re.search("后台|交代|交办|交给|让你|委托|提交|安排", prefix):
         return None
     topic = "系统报告" if noun == "系统状态报告" else noun
+    if noun in {"幻灯片", "ppt", "pptx", "powerpoint"}:
+        topic = "演示文稿"
     if noun in {"任务", "工作", "活", "活儿", "事", "事情"}:
         topic = ""
-    if _RECENT.search(prefix):
+    if match["description"] and not re.search(r"上一?[个项份]|最后一[个项份]", prefix):
+        # 同类任务可能同时存在。“刚才那个做表的任务”没有给出顺序，必须有唯一匹配。
+        reference = "history"
+    elif _RECENT.search(prefix):
         reference = "latest"
     elif _HISTORY.search(prefix):
         reference = "history"
@@ -144,7 +170,7 @@ def _command(body):
         if not noun or noun.end() != len(obj):
             continue
         action = next(name for name in _CONTROL if match[name])
-        target = _subject(obj[:noun.start()], noun["name"] or noun[0], action)
+        target = _subject(obj[:noun.start()], noun, action)
         if target:
             return target
     return None
@@ -169,20 +195,31 @@ def task_request(text):
             if noun and noun.end() == len(obj):
                 prefix = obj[:noun.start()]
                 lead = re.sub("[你您]", "", activity["lead"])
-                target = _subject(prefix or lead, noun["name"] or noun[0], "status")
+                target = _subject(prefix or lead, noun, "status")
                 if target:
                     return target
+        # “你有没有把这项任务暂停”是询问上一动作，只在只读路径去掉问句前缀。
+        question = _OBJECT_QUESTION.sub("", question)
         for match in _NOUN.finditer(question):
             predicate = question[match.end():]
             prefix = question[:match.start()]
             # “看看暂停的报告”足以明确目标；“查下报告”没有提供任何历史范围。
-            implicit = (not predicate and body != question or predicate == "呢") and prefix and (
+            implicit = (not predicate and body != question or predicate == "呢") and (prefix or match["description"]) and (
                 match["name"] not in {"天气", "天气预报"})
             if not implicit and not _PREDICATE.fullmatch(predicate):
                 continue
-            target = _subject(prefix, match["name"] or match[0], "status")
+            target = _subject(prefix, match, "status")
             if target:
                 return target
+    # 未能完整限定对象的控制请求，不能退到新建文件或联网检索路径。
+    if job := re.search(r"任务(?!管理器|栏)|工作(?!表|簿)|活儿|的事", body):
+        tail = body[job.end():]
+        if (_SUFFIX.fullmatch(body) or _PREFIX.match(body) or
+                body.startswith(("把", "将")) and _STATUS_WORD.search(tail) or
+                re.search(r"不(?:做|办|跑|干)了", tail)):
+            return _UNCLEAR
+    if _PREFIX.fullmatch(body) and _NOUN.search(body) and re.search(r"生成|制作|撰写|编写", body):
+        return _UNCLEAR
     # 日期和任务序号不能在当前会话内精确定位。查旧进度时宁可请求明确对象也不创建新任务。
     if _LOOKING_UP.search(body) or _ASK.match(body) or _PREFIX.match(body):
         for subject in _UNRESOLVED.finditer(body):

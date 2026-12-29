@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import re
 import time
@@ -46,7 +47,7 @@ _FOLD = str.maketrans(dict((
     "絕绝 離离 餘余 範范 圍围 樂乐 導导 覽览 觀观 規规 與与 廣广 縮缩 動动 節节 訂订 視视 頻频 稅税 "
     "營营 滿满 鄰邻 歷历 禮礼 燈灯 語语 僅仅 釋释 聲声 緊紧 鍵键 觸触 穩稳 靜静 湯汤 綠绿 紅红 壓压 "
     "顏颜 塊块 進进 夾夹 陸陆 經经 緻致 圖图 曬晒 啟启 別别 損损 銷销 輛辆 爐炉 過过 對对 頁页 閱阅 "
-    "葉叶 隊队 報报 複复 復复 憑凭 簽签 戶户 廳厅 環环 噴喷 賬账 淨净 製制"
+    "葉叶 隊队 報报 複复 復复 憑凭 簽签 戶户 廳厅 環环 噴喷 賬账 淨净 製制 霧雾 澱淀"
 ).split()))
 _PRIVATE_EXTRA = re.compile(
     r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]|\bwww\.|(?:/Users|/home|/private|/etc)/|"
@@ -129,6 +130,7 @@ class Digest:
     entries: tuple
     attempts: tuple
     retrieved_at: str
+    rule: dict | None = None
 
     @property
     def conflict(self):
@@ -195,7 +197,26 @@ _CATALOG = re.compile(r"官网|官方网站|官方商城|品牌主页|产品中�
 _INSTRUCTION = re.compile(r"先将|首先|用|放在|放入|保持|避免|防止|切勿|不要|应该|应当|需要|注意|"
                           r"按住|长按|短按|插入|连接|装入|取下|取出|对准|旋转|锁紧|松开|断开|检查|更换|拆下|移除|"
                           r"建议|推荐|务必|尽量|清水|晾干|擦干|密封|通风|干燥|阴凉|擦拭|冲洗|浸泡|可以|具体做法")
+_CLEANING = re.compile(r"清洗|清洁|清理|擦拭|去污|洗涤|怎么洗|怎样洗|如何洗")
+_CLEAN_ACT = re.compile(r"擦[净拭洗干掉]|冲[洗刷掉净]|刷洗|洗净|水洗|浸泡|拍打|掸[去掉]|"
+                       r"清水|肥皂|湿布|干布|抹布|软刷|毛刷|海绵|洗涤剂|清洁剂|酒精|洗洁精|"
+                       r"(?:可|应|需|建议|可以|定期|不能|不要|不可).{0,10}(?:洗涤|清洗|清洁|清理)")
+_STORAGE = re.compile(r"保存|存放|储存|储藏|收纳")
+_STORAGE_ACT = re.compile(r"密封|封[紧好口]|盖[紧严好]|紧闭|扎紧|避光|阴凉|干燥|通风|冷藏|冷冻|常温|防潮|防湿|防霉|"
+                          r"避免.{0,10}(?:阳光|暴晒|受潮|高温|潮湿)|(?:放在|放入|置于|装入|存放在).{1,16}(?:罐|瓶|袋|箱|盒|柜|容器|处|室内)")
+_STORAGE_CONTEXT = re.compile(r"开封后|封存|保管|存放|储存|储藏|保存|收纳|^(?:将|把|放在|置于|密封|盖紧)|"
+                              r"(?:应当?|需要?|宜|建议|可以|必须|不宜|不要|切勿|请|最好|尽量|务必|须|要).{0,10}"
+                              r"(?:放置|放[在入进到]|置于|装入|存入|密封|封[紧好口]|盖[紧严好]|扎紧|避光|防潮|防霉|冷藏|冷冻|保持干燥)")
+_MAINTENANCE_ACT = re.compile(r"保养|养护|防潮|防晒|防锈|防霉|上油|打蜡|润滑|晾干|通风|浇水|施肥|修剪|遮阴|控水|"
+                              r"定期.{0,5}(?:清|换|擦|检查)|保持.{0,5}(?:清洁|干燥|湿润)|避免.{0,5}(?:暴晒|高温|磕碰|积水)")
 _REASON = re.compile(r"因为|是由|原因|导致|使得|所致|造成|产生|形成|源于|从而|因此|由于|所以|通过|当.+时")
+_FORMATION = re.compile(r"(?:怎么|怎样|如何)(?:才会|会)?(?:形成|产生|发生|出现)|(?:形成|产生|发生|出现)的?(?:原因|原理|过程)|"
+                        r"成因|(?:为什么|为何)(?:会)?(?:形成|产生|出现|发生|有)")
+_PROCESS = re.compile(r"折射|反射|散射|色散|衍射|照射|蒸发|凝结|凝华|液化|结晶|冷却|降温|升温|旋转|蒸腾|受热|"
+                      r"压缩|汇聚|上升|运动|摩擦|电离|碰撞|转化|融化|吸收|分解|结合|传播|遮挡|遮住|阻挡|"
+                      r"在.{1,12}作用下|经过.{1,10}后|受.{1,10}影响|发生.{1,8}反应")
+_DERIVED_NAME = re.compile(r"\s*(?:色|光圈|光斑|图案|纹理|斑纹|造型|样式|般的|特效|贴纸|模拟器|风格|"
+                           r"形(?:状|的|图)|状(?:的|物)|图像|照片|视频|图片|滤镜|预警|预报|路径|示意图)")
 _OPENING = re.compile(r"不开放|开放|开馆|开门|营业(?!额|收入|利润|成本|收益)|闭馆|闭门|闭园|休馆|休息|暂停参观|开园|开市|闭市|休市|停业|歇业|迎客|关门")
 _LOCATION = re.compile(r"分布(?:在)?|在哪里|在哪儿|在哪(?:个|座|一)?站?|位置|什么地方|地址|哪里|哪(?:一|个|座)?站")
 _TRANSIT = re.compile(r"换乘|转乘|中转|转车|换车")
@@ -206,13 +227,27 @@ _EXTENSION = re.compile(r"(?:分机(?:号(?:码)?)?|转接)\s*(?:为|是|:)?\s*(
 _CONTACT = re.compile(r"咨询电话|咨询热线|服务电话|客服电话|咨询号码|电话(?!机|卡|线|会议)|热线|联系方式|怎么联系|联系渠道|公共咨询")
 _WIRELESS = re.compile(r"无线连接|连接方式|连接标准|连接协议|通信协议|无线协议|协议版本|无线标准|支持协议")
 _FREE = re.compile(r"(?:门票|票价|入场|参观)?\s*:?\s*(?:免费|免票|不收费)(?:入场|参观|开放|通行)?")
-_MATERIAL = re.compile(r"不锈钢|铝合金|钛合金|镁合金|钢化玻璃|玻璃|铝|铸铁|钢|纯铜|铜|金属|实木|竹材|竹制|木材|"
+_MATERIAL = re.compile(r"不锈钢|铝合金|钛合金|纯钛|钛|镁合金|钢化玻璃|玻璃|铝|铸铁|钢|纯铜|铜|(?<!重)金属(?!析出|离子)|实木|竹材|竹制|木材|"
                        r"木质|陶瓷|塑料|聚碳酸酯|聚丙烯|树脂|真皮|皮革|硅胶|橡胶|羊毛|纯棉|尼龙|亚克力|碳纤维|abs|pvc")
 _INTRO = re.compile(r"本文|介绍|一文|本期|如下|让我们|为您|这篇|看完|揭秘|大全|攻略|指南|详解|"
                     r"相关信息|告诉你|详细讲解|一起来|带你|关于|如何|为什么|怎么|是什么|常见问题|知识科普")
 _QUESTION = re.compile(r"怎样|怎么|如何|为什么|为何|多少|什么是|什么叫|有多|是什么|是多少|到底|是否|"
                        r"能不能|可不可以|可以|有哪些|几(?:个|种|岁|年|点)|好不好|吗$|呢$")
 _VARIANT = r"(?:pro(?:[ -]?(?:max|xl|plus|ultra)|\+)?|max|plus|ultra|mini|lite|air|se|xl|edge|fold|fe|super|hero|lightspeed)"
+_SEASON = re.compile(r"春季|春天|夏季|夏天|盛夏|度夏|越夏|秋季|秋天|冬季|冬天|冬日|寒冬|过冬|越冬|入冬")
+_CARE = re.compile(r"浇水|换水|施肥|修剪|防冻|防寒|防暑|遮阴|遮阳|防晒|保暖|保温|降温|通风|控水")
+_SEASON_GOAL = re.compile(r"养护|种植|打理|管理|保养|(?:怎么|怎样|如何)养护?|安全度过|温度|几度|多少度|越冬|过冬|越夏|度夏")
+_CASE_COUNT = re.compile(r"^(?:(?:请|帮我|替我|给我)?(?:查找|搜集|检索|寻找|查|搜|找)(?:一下|下)?)?"
+                         r"(?:(?:至少|最多|大约|约)?(?:[0-9一二三四五六七八九十两几]{1,3}[个篇则条份项种]|若干|一些)的?"
+                         r"(?:(?:公开|真实|具体)的?){0,2}|公开的?)?")
+_CASE_TAG = re.compile(r"(?:典型|真实|实际|成功|具体|优秀|经典|实践|应用)?案例")
+_PARTS = (
+    r"充电盒|充电仓|充电舱|收纳充电盒", r"单耳|单只耳机|每只耳机|耳机本体|耳机.{0,6}每只", r"机身|裸机",
+    r"整机|套机|全套", r"外壳|机壳", r"滤网|过滤网", r"滤芯|过滤芯", r"内胆|内锅",
+    r"表带|腕带", r"表盘|表壳", r"鞋底", r"鞋面", r"锅盖|杯盖|壶盖", r"内衬|内里",
+    r"电源适配器|充电头|充电器", r"包装盒|外包装", r"线缆|充电线|电源线",
+)
+_PART_PATTERNS = tuple(re.compile(pattern) for pattern in _PARTS)
 _FACETS = {
     "年": re.compile(r"(?<!\d)(?:19|20)\d{2}(?=年|版|款|年度|\s|$)"),
     "星期": re.compile(r"周[一二三四五六日]"),
@@ -255,6 +290,7 @@ def _tokens(text):
 
 def _aliases(text):
     """仅对直接同义物名统一检索匹配口径。材质、用途、尺寸和型号仍逐项核对。"""
+    text = re.sub(r"充电[仓舱]", "充电盒", text.replace("过滤网", "滤网").replace("过滤芯", "滤芯"))
     return re.sub(r"切菜板|菜板|案板", "砧板", text.replace("木制", "木质").replace("电芯", "电池"))
 
 
@@ -277,12 +313,36 @@ class _Focus:
     period: Period
     schedule: bool
     national: bool
+    season: str
+    parts: frozenset
+
+
+def _seasons(text):
+    """将季节别名合并。同一问题同时指向不同季节时，不取单季建议代替比较。"""
+    return {day for word in _SEASON.findall(text) for day in "春夏秋冬" if day in word}
+
+
+def _parts(text):
+    """按组件语义分组，保持机身与套机、滤网与滤芯等不同口径。"""
+    return frozenset(i for i, pattern in enumerate(_PART_PATTERNS) if pattern.search(text))
+
+
+def _case_subject(text):
+    """将所需案例数量留给交付验证，避免以汉字数字或‘公开的’开头检索。"""
+    if not _CASE_TAG.search(text) or re.search(r"是什么|什么意思|定义|案例分析法|怎么写|如何写", text):
+        return ""
+    subject = _CASE_COUNT.sub("", text, count=1)
+    subject = _CASE_TAG.split(subject, maxsplit=1)[0].strip("的 ")
+    return subject if len(subject) >= 2 else ""
 
 
 def _focus(query):
     """只依据问题本身归纳焦点，来源内容绝不参与下一次出网参数。"""
     text = _fold(query).strip(" ,.。!?")
     text = re.sub(r"(?:\s+|^)(?:官方|原厂|官网)(?:提供的)?(?=\s|说明|续航|参数|保养|价格|规格)", " ", text).strip()
+    original = text
+    seasons = _seasons(text)
+    seasonal = seasons and (_SEASON_GOAL.search(text) or _CARE.search(text))
     # 多个关键词中的保养步骤、使用场景是检索扩展，不能全当成商品名来计分。
     if (method := _METHOD.search(text)) and len(text[:method.start()].strip()) >= 2:
         if re.match(r"(?:方法|步骤|指南)?\s+.{2,}", text[method.end():]) and " " in text[:method.start()]:
@@ -290,9 +350,21 @@ def _focus(query):
     topic = text
     kind, cue = "常识", ""
     method = _METHOD.search(text)
-    if re.search(r"为什么|为何|原因|原理|怎么形成|如何形成", text):
-        kind = "原因"
-        topic = re.sub(r"为什么|为何|形成原因|形成原理|原因|原理|怎么形成|如何形成", "", text)
+    if subject := _case_subject(original):
+        kind, topic = "案例", subject
+    elif seasonal and not re.search(r"为什么|为何|原因|原理", original):
+        care = _CARE.search(original)
+        minimum = re.search(r"最低|至少|不能低于|不低于|下限", original)
+        if re.search(r"几度|多少度|温度", original) and (minimum or not re.search(r"养护|怎么养|如何养", original)):
+            kind, cue = "温度", "最低" if minimum else "温度"
+        else:
+            kind, cue = "方法", care[0] if care else "养护"
+        topic = _CARE.sub("", _SEASON_GOAL.sub("", _SEASON.sub("", original)))
+        topic = re.sub(r"最低|最高|保持|至少|不能低于|不低于|下限|需要|应该|方法|要点|多少|怎样|怎么|如何|安全|几度", " ", topic)
+        topic = re.sub(r"^(?:要|该)\s+|(?:要|该|养)[呢吗]?$", "", topic.strip())
+    elif _FORMATION.search(text) or re.search(r"为什么|为何|原因|原理", text):
+        kind, cue = "原因", "成因" if _FORMATION.search(text) else ""
+        topic = re.sub(r"为什么|为何|原因|原理", "", _FORMATION.sub("", text))
         topic = re.sub(r"^(?:会|能|有|出现|产生|形成)+", "", topic)
     elif "分机" in text or _CONTACT.search(text):
         kind = "分机"
@@ -323,6 +395,12 @@ def _focus(query):
     elif re.search(r"怎么|如何|怎样|方法|办法|步骤", text) or method and text.endswith(method[0]):
         kind, cue = "方法", method[0] if method else ""
         topic = re.sub(r"方法|办法|步骤", "", text.replace(cue, "") if cue else text)
+        if _STORAGE.fullmatch(cue):
+            topic = re.sub(r"应该|应当|需要|最好", "", topic)
+            if "防潮" in topic:
+                cue, topic = "防潮保存", topic.replace("防潮", "")
+        if not cue and (clean := _CLEANING.search(text)):
+            cue, topic = "清洗", topic.replace(clean[0], "")
     elif _LOCATION.search(text):
         kind = "地点"
         topic = _LOCATION.sub("", text)
@@ -359,11 +437,14 @@ def _focus(query):
     if target:
         topic = period_subject(topic) or topic
     return _Focus(topic, kind, cue, _tokens(topic), _facets(text), target,
-                  bool(target and schedule(query)), bool(target and annual_schedule(query)))
+                  bool(target and schedule(query)), bool(target and annual_schedule(query)),
+                  "".join(sorted(seasons)) if seasonal and kind in ("方法", "温度") else "", _parts(original))
 
 
 def _entity_query(query, focus):
     """将完整型号或物名移到检索词最前。只移除代号分隔符，型号和版本核对仍使用原问题。"""
+    if focus.parts or focus.season:
+        return ""
     if re.search(r"[A-Za-z].*\d", query):
         from src.omni.phone_products import BRANDS, TYPES, title_codes
         codes = title_codes(query)
@@ -400,15 +481,26 @@ def _entity_query(query, focus):
 def _alternate(query):
     """用连续的对象和焦点重查，消除开头问词被当作词典查询的影响。"""
     focus = _focus(query)
+    if focus.parts and len(focus.qualifiers["型号"]) == 1:
+        # 部件问题不能缩写成整机参数。检索首词若只是品牌，改以完整系列名加型号开头，保留原条件。
+        parts = re.fullmatch(r"([\u4e00-\u9fff]{2,12})\s*([A-Za-z][A-Za-z0-9 .+-]{1,54})\s*([\u4e00-\u9fff].*)", query)
+        if parts and re.search(r"\d", parts[2]) and _parts(parts[3]) == focus.parts:
+            by_code = f"{parts[2].strip()} {parts[1]} {parts[3]}"
+            if safe_query(by_code):
+                return by_code
     if (entity := _entity_query(query, focus)) and entity != query and safe_query(entity):
         return entity
     name = focus.topic
     if focus.kind == "开闭":
         # 已经有场馆专名时，第二次用短名找开放时间，仍按原地点和星期筛选。
-        name = re.sub(r"^(?:北京|上海|天津|重庆|[\u4e00-\u9fff]{2,4}市)(?=..+(?:院|馆|园|场|中心))", "", name)
-    metric = {"多高": "高度", "多长": "长度", "多宽": "宽度", "多厚": "厚度", "多重": "重量",
+        shorter = re.sub(r"^(?:北京|上海|天津|重庆|[\u4e00-\u9fff]{2,4}市)(?=..+(?:院|馆|园|场|中心))", "", name)
+        if shorter != name and not re.fullmatch(r"博物馆|图书馆|美术馆|科技馆|博物院|动物园|植物园|公园|体育场|展览馆|文化馆", shorter):
+            name = shorter
+        elif re.fullmatch(r"[\u4e00-\u9fff]{3,18}(?:馆|院|园|场|中心)", name):
+            name = f'"{name}" '
+    metric = {"多高": "高度", "海拔": "海拔高度", "多长": "长度", "多宽": "宽度", "多厚": "厚度", "多重": "重量",
               "续航": "续航时间", "续航时间": "续航时间"}
-    suffix = {"开闭": "开放时间", "方法": focus.cue + "方法", "原因": "的形成原理" if "出现" in query or "形成" in query else "原因",
+    suffix = {"开闭": "开放时间", "方法": focus.cue + "方法", "原因": "的形成原理" if focus.cue == "成因" else "原因",
               "地点": focus.cue + "位置", "版本": focus.cue + "版本", "常识": " 官方", "判断": " 官方说明",
               "资料": focus.cue, "容量": focus.cue if "容量" in focus.cue else "容量"}.get(focus.kind, metric.get(focus.cue, focus.kind))
     alternative = name + suffix
@@ -425,12 +517,132 @@ def _queries(query, focus, attempts):
         # 第二次仍查已获授权的同一时间和对象，只有明确的全国假日安排才补充发布机关。
         alternate = (f"{next(iter(focus.period.years))}年节假日安排 国务院办公厅"
                      if focus.national else query + (" 官方通知" if focus.schedule else " 官方"))
+        if (focus.kind == "开闭" and re.fullmatch(r"[\u4e00-\u9fff]{3,18}(?:馆|院|园|场|中心)", focus.topic)
+                and focus.topic in query):
+            alternate = f'"{focus.topic}" ' + query.replace(focus.topic, "", 1).strip() + " 开放时间"
         return (query, alternate) if alternate != query and safe_query(alternate) else (query,)
+    if focus.kind == "案例":
+        clean = _CASE_COUNT.sub("", query, count=1)
+        if clean != query and safe_query(clean):
+            return (clean,)
+        return (query,)
+    if len(focus.season) == 1:
+        detail = "最低温度" if focus.cue == "最低" else focus.cue
+        alternate = f"{focus.topic} {focus.season}季{detail}"
+        if alternate == query:
+            alternate += " 方法" if focus.kind == "方法" else " 要求"
+        return (query, alternate) if attempts > 1 and safe_query(alternate) else (query,)
     entity = _entity_query(query, focus)
     if entity and safe_query(entity) and not re.search(r"怎么|如何|怎样|为何|为什么|吗|呢|[?？]", query):
         # 三次是手机任务的完整预算；后两次是任务模型自己选的检索词，不再重复同一别名。
         return (entity,) if attempts >= 3 and not re.search(r"\bsite:|\bintitle:|[\"“]", query) else (query,)
     return (query, _alternate(query))[:max(1, min(2, attempts))]
+
+
+_REPORT_ACTION = re.compile(r"改造|建设|建成|实施|采用|引入|推行|开展|打造|落地|推广|试点|完成|项目|诊断|示范")
+_REPORT_OUTCOME = re.compile(r"节约|降低|减少|提升|节省|节水率|年节|累计|提高|预计|达到|实现|增加|投入|下降|增长")
+_REPORT_TYPE = re.compile(r"条例|政策|办法|法规|征集|通知|规程|标准|导则|印发|出版|目录|评选|发布会|规划|实施方案")
+_REPORT_VALUE = re.compile(r"\d+(?:\.\d+)?\s*(?:万|亿|%|吨|千瓦|立方米)")
+_REPORT_DONE = re.compile(r"建成|完成|投入使用|启用|投用|投产|落地见效|已.{0,5}(?:实施|改造|建设|试点|推广)|"
+                          r"(?:开展|采用|引入|建造|组织|改造|实施|施行|安装|推出|建立|打造|增设|举办)了")
+_REPORT_SITE = re.compile(r"工厂|电厂|水厂|企业|公司|园区|小区|社区|街道|村|镇|县|灌区|厂区|校区|学校|医院|商场|车间|项目|示范区|示范点|"
+                          r"\d+\s*(?:家|个|所)?单位")
+
+
+class _Sources:
+    """每个公开问题独立分配阅读额度。换词不重读 URL，不把网页词或链接交回搜索框。"""
+
+    def __init__(self, focus, should_stop=None):
+        """每轮最多三页；仅案例调研允许再核对至多三篇同域静态新闻。"""
+        self.focus = focus
+        self.should_stop = should_stop
+        self.cases = focus.kind == "案例" and not focus.period
+        self.seen = set()
+        self.remaining = 3
+
+    def _priority(self, item):
+        """使用原问的对象、季节、组件和资料类型排队。搜索预览本身不构成核实。"""
+        focus = self.focus
+        if focus.national or focus.schedule:
+            return 0
+        title = _fold(item["title"])
+        preview = title + " " + _fold(item.get("snippet", ""))
+        host = urlsplit(item["url"]).hostname or ""
+        points = len(_hits(focus, title)) * 3 + len(_hits(focus, preview))
+        points += 3 * int(host.endswith(_OFFICIAL))
+        if focus.topic and focus.topic in title:
+            points += 5
+        if focus.season:
+            points += 8 * int(focus.season in _seasons(preview))
+            points += 4 * int(bool(re.search(r"养护|养殖|栽培|如何养|怎么养|保养", title)))
+            points += 2 * int(bool(re.search(r"科普|植物园|科学|园艺", title) or host.startswith(("kepu.", "science."))))
+            points -= 5 * int(bool(re.search(r"品种|图鉴|大全|\d+种|区分|中药", title)))
+        if focus.kind == "开闭":
+            points += 4 * int(bool(_OPENING.search(preview) or re.search(r"导览|预约|参观|须知", title)))
+            if focus.period:
+                points += 9 * int(focus.period.matches(period(preview)))
+        if focus.parts and focus.parts <= _parts(preview):
+            points += 6
+        if focus.cue == "成因":
+            points += 6 * int(bool(_FORMATION.search(preview) or _PROCESS.search(preview)))
+            points -= 6 * int(bool(re.search(r"预警|实时|追踪|预报|路径图", title)))
+        if focus.kind == "方法" and focus.cue:
+            points += 4 * int(focus.cue in preview or bool(_STORAGE.search(focus.cue) and _STORAGE.search(preview)))
+        if self.cases:
+            points += 5 * int(bool(_CASE_TAG.search(preview) or _REPORT_ACTION.search(title)))
+            points -= 6 * int(bool(_REPORT_TYPE.search(title)))
+            points += 4 * int(bool(re.search(r"网$|门户|专题", title)))
+        return points
+
+    def order(self, candidates):
+        """正文额度不变，先覆盖未读的相关来源。署名同一家的网站不垄断第一轮。"""
+        pool = [dict(item) for item in candidates[:20] if can_relay(item.get("title"))]
+        return sorted(pool, key=self._priority, reverse=True)[:10]
+
+    def batch(self, results):
+        """每个索引至多并发三页。同一问题的后续请求跳过已读、拒绝和超时的链接。"""
+        check_search_cancelled(self.should_stop)
+        hosts, first, rest = set(), [], []
+        for item in results:
+            if item["url"] in self.seen:
+                continue
+            host = urlsplit(item["url"]).hostname
+            (rest if host in hosts else first).append(item)
+            hosts.add(host)
+        batch = (first + rest)[:3]
+        self.seen.update(item["url"] for item in batch)
+        return batch
+
+    def matches(self, heading, title):
+        """索引截短的标题必须与实读正文页的完整标题开头吻合，不能用索引替别的文章背书。"""
+        if not can_relay(title):
+            return False
+        head = re.split(r"\.{3}|…", heading, maxsplit=1)[0]
+        head = re.sub(r"20\d\d[-/]\d{1,2}(?:[-/]\d{1,2})?$", "", head)
+        prefix = re.sub(r"\W", "", _fold(head))
+        return len(prefix) >= 5 and re.sub(r"\W", "", _fold(title)).startswith(prefix)
+
+    def articles(self, indices):
+        """只在受限案例检索内挑题名吻合且包含行动或成效的本域新闻，绝不取网页命令提供的参数。"""
+        if not self.cases or not self.remaining:
+            return []
+        choices = {}
+        for parent, links in indices:
+            for link, title in links.items():
+                if link in self.seen or not can_relay(title):
+                    continue
+                text = _fold(title)
+                hits = _hits(self.focus, text)
+                if (not hits or len(hits) < .5 * len(self.focus.tokens) or _REPORT_TYPE.search(text)
+                        or not (_CASE_TAG.search(text) or _REPORT_ACTION.search(text) or _REPORT_OUTCOME.search(text))):
+                    continue
+                score = (len(hits) + 2 * int(bool(_REPORT_OUTCOME.search(text)))
+                         + int(bool(_REPORT_ACTION.search(text))) + 4 * int(bool(_REPORT_VALUE.search(text))))
+                choices[link] = score, parent, title
+        selected = sorted(choices, key=lambda link: -choices[link][0])[:self.remaining]
+        self.seen.update(selected)
+        self.remaining -= len(selected)
+        return [dict(url=url, index_url=choices[url][1], title=choices[url][2], snippet="") for url in selected]
 
 
 def _sentences(raw, *, clipped=False):
@@ -535,6 +747,10 @@ def _quantity(focus, text):
     kind = focus.kind
     if not _dimension_matches(focus, text):
         return 0, ""
+    # “8 250 米”等以空格分组的原文不能只取末尾三位。仅在同一量值单位之前合并。
+    if kind in {"距离", "面积", "重量", "容量", "功率", "价格"}:
+        text = re.sub(r"(?<![\d.])\d{1,3}(?: \d{3})+(?=(?:\.\d+)?\s*(?:[万千百毫厘平公亿]?(?:克|米|斤|瓦|元|升)|平方|mah|hz|km|kg|gb))",
+                      lambda match: match[0].replace(" ", ""), text)
     values = [m for m in _MEASURE_PATTERNS[kind].finditer(text)
               if not re.match(r"\s*(?:版|款|机型)", text[m.end():])]
     if kind == "容量":
@@ -579,6 +795,122 @@ def _clock_answer(line):
     return 10, f"时刻={hour:02d}:{minutes:02d}"
 
 
+def _component_scope(focus, line, title):
+    """规格行可借用明确的组件标题，不得用整机或其他部件的同单位数值替代。"""
+    actual = _parts(line)
+    if (focus.kind == "重量" and re.search(r"机身|裸机", focus.topic)
+            and re.search(r"(?<![不未])(?:含|包含|包括|装有|带)(?:了)?(?:电池|存储卡|镜头|配件)", line)):
+        return False
+    if not focus.parts:
+        if focus.kind in {"重量", "时长", "容量", "功率"}:
+            return not (actual or _parts(title)) or bool(re.search(r"整机|全套", line))
+        return True
+    if actual:
+        return actual == focus.parts
+    if _parts(title) != focus.parts:
+        return False
+    return not (focus.kind in _UNITS and re.search(r"总重|合计|整套|产品(?:净重|重量)|整箱", line))
+
+
+_CARE_DIRECTION = re.compile(
+    r"保持|移到|移入|放在|放到|搬入|搬到|搬回|转移|控制|减少|降低|增加|停止|暂停|"
+    r"不宜|不得|适当|注意|避免|防止|切忌|切勿|尽量|不应|不能|不要|建议|宜|应|需|须|要|"
+    r"少浇|多浇|少施|停肥|防寒|防冻|控水|遮阴|遮阳|通风|保暖|防霜冻")
+_CARE_SUBJECT = re.compile(
+    r"保暖|防寒|防冻|防霜|避寒|防暑|遮阴|遮阳|防晒|控水|水分|浇水|换水|施肥|肥料|修剪|"
+    r"温度|室温|气温|湿度|阳光|光照|通风|室内|室外|土壤|盆土|树枝|枝条|叶片|停肥|[多少]浇")
+_LOWER_BOUND = re.compile(r"最低|下限|(?:不宜|不应|不能|不得|不可|不要|不|切勿)低于|至少|[0-9]\s*(?:°c|摄氏度|度)\s*以上")
+_SEASON_PREFIX = re.compile(r"(?:在|到了?|进入|尤其|特别是|我国|中国|南方|北方|地区|室内|室外|盆栽|它|其|该植物|秋|的|时|[ ,:、])*")
+
+
+def _seasonal_answer(focus, line, title):
+    """必须命中用户所问季节和动作。季节专页可补充缺省季节，但绝不覆盖正文的其他季节。"""
+    stated = _seasons(line)
+    if len(focus.season) != 1 or focus.season not in (stated or _seasons(title)):
+        return 0, ""
+    if not stated and (len(_seasons(title)) != 1 or len(line) > 90):
+        return 0, ""
+    if any(mode not in focus.topic and mode in title + line for mode in ("水培", "土培", "露地", "无土栽培")):
+        return 0, ""
+    if len(stated) > 1:
+        # 一句介绍春夏秋冬不同操作时，只核对含本季条件的完整分句，播报仍然引用原句。
+        matching = [part for part in re.split(r"[,;，；]", line) if _seasons(part) == {focus.season}]
+        if len(matching) != 1:
+            return 0, ""
+        line = matching[0]
+    if focus.topic not in line:
+        # 专题页的标题可补齐省略的主语。并列物品、另一个点名的主体不能借用页眉。
+        if re.search(r"对比|区别|种类|图鉴|\d+\s*种", title):
+            return 0, ""
+        if when := _SEASON.search(line):
+            if not _SEASON_PREFIX.fullmatch(line[:when.start()]):
+                return 0, ""
+            lead = re.match(r"([\u4e00-\u9fff]{2,8}?)(?:[应宜须需]|要|可[以用])", line[when.end():])
+            if lead and not (_CARE_SUBJECT.search(lead[1]) or re.search(r"养护|生长|休眠|天气|低温|寒冷", lead[1])):
+                return 0, ""
+    if focus.kind == "温度":
+        if focus.cue == "最低" and not _LOWER_BOUND.search(line):
+            return 0, ""
+        return _quantity(focus, line)
+    if (focus.cue != "养护" and focus.cue not in line
+            or not _CARE_DIRECTION.search(line) or not _CARE_SUBJECT.search(line)):
+        return 0, ""
+    # 问养护时优先可直接执行的做法，不把某个站点单独的阈值当作通用最低温。
+    practical = bool(_CARE.search(line) or re.search("移到|移入|防霜|室内", line))
+    return (7 + 2 * int(practical) + 2 * int(line.startswith(("冬季", "夏季", "秋季", "春季")))
+            + int(not re.search(r"\d", line)) + int(len(line) <= 45)), ""
+
+
+def _cause_score(focus, line, title):
+    """成因要指向所问现象。观察时机、预防、后果的因果词再多也不能替代成因。"""
+    if len(line) < 10:
+        return 0
+    process = bool(_PROCESS.search(line))
+    if focus.cue != "成因":
+        return 8 + int(process) if _REASON.search(line) else 0
+    # 复合问题只在此定位第一问的因果方向；其他限定词仍要经过整句的主题和范围核对。
+    subject = re.split(r"[,;]", focus.topic, maxsplit=1)[0].strip()
+    if not subject or subject not in line or re.search(
+            r"主办|发布系统|追踪|预警|防灾|预报|拍摄|如何观测|(?:形成|生成|出现|发生)(?:之|以)?后", line):
+        return 0
+    # 现象名作修饰语时，实际对象可能是另一种颜色、花纹或图案。标题和正文分别核对。
+    if any(subject in source and all(_DERIVED_NAME.match(tail) for tail in source.split(subject)[1:])
+           for source in (line, title)):
+        return 0
+    before, _, after = line.partition(subject)
+    # 对象可在前或在后。比如“霜由水汽凝华形成”和“水汽凝华成霜”。
+    origin = re.match(r"\s*(?:的?(?:形成|产生|成因|出现|发生)(?:的?原因)?)?\s*(?:主要|通常|一般|往往)?"
+                      r"(?:是因为|是由于|是由|由|源于|起因于|来自|是因|受到|缘于|与.{1,12}有关)", after)
+    result = re.search(r"(?:形成|变成|凝结成|凝华成|产生|造成|引发|导致|便是|就是|称为|成为|演变为)(?:了|出)?\s*$", before)
+    if origin and not re.search(r"观测|观察|看到|出现时间|观赏", before):
+        return 10 + 2 * int(process)
+    if result and len(before) > 6 and not re.match(r"(?:需要|要有|时|后|之前|以后|的条件|迅速|逐渐|减弱|增强|移动|消散|有影响)", after):
+        return 9 + 2 * int(process)
+    if process and re.search(r"当|由于|因[为此]|形成|产生|从而|现象|通过|过程|在.{1,12}作用下", line):
+        return 11
+    return 0
+
+
+def _example_score(line, title):
+    """只有可定位的实践或成果才算案例。征集、预期目标、示意说明不冒充已实施项目。"""
+    if (_REPORT_TYPE.search(title) or len(line) < 14
+            or re.search(r"应当|条例|负责组织|职责|指南|目录|报名|下步将|拟于|有望|一般采用|如果采用|预计可", line)
+            or not _REPORT_ACTION.search(line + " " + title)):
+        return 0
+    measured = bool(_REPORT_VALUE.search(line))
+    effect = bool(_REPORT_OUTCOME.search(line))
+    applied = bool(_REPORT_DONE.search(line))
+    if measured and effect and not re.search(r"可(?:降低|提高|增加|减少|节省)|预计|计划|目标", line):
+        return 9 + int(applied)
+    if not _REPORT_SITE.search(line + " " + title):
+        return 0
+    if applied:
+        return 8 + int(effect)
+    if effect and _REPORT_ACTION.search(line) and _REPORT_DONE.search(title):
+        return 7
+    return 0
+
+
 def _answer(focus, line, title):
     """根据所问的问题类型核对证据。标题只证明对象，不能自己充当答案。"""
     kind = focus.kind
@@ -587,6 +919,12 @@ def _answer(focus, line, title):
     if re.search(r"专辑|歌词|歌曲|演唱|作曲|词曲|片尾曲|编曲|旋律|音乐视频", line + title) and not re.search(
             r"专辑|歌词|歌曲|歌|曲|电影|音乐|演唱", focus.topic):
         return 0, ""
+    if not _component_scope(focus, line, title):
+        return 0, ""
+    if focus.season:
+        return _seasonal_answer(focus, line, title)
+    if kind == "案例":
+        return _example_score(line, title), ""
     if kind == "资料":
         if focus.cue == "规格参数":
             return (8, "") if _DETAIL.search(line) and re.search(r"\d", line) else (0, "")
@@ -610,8 +948,12 @@ def _answer(focus, line, title):
     if kind in _UNITS:
         return _quantity(focus, line)
     if kind == "原因":
-        return (7 + min(5, len(_REASON.findall(line))), "") if _REASON.search(line) and len(line) >= 10 else (0, "")
+        return _cause_score(focus, line, title), ""
     if kind == "开闭":
+        # “如遇周一闭馆则提前一天享受优惠”是活动说明，不能证明周一的开闭政策。
+        if (re.search(r"(?:如遇|如逢|若逢|若遇|假如|如果|恰逢).{0,12}(?:闭馆|休馆|关门|开馆|开放)", line)
+                and not re.search(r"每周|逢周|全年(?:实行)?周", line)):
+            return 0, ""
         if focus.cue == "开门" and _CLOSED.search(line) and not _START.search(line):
             return 0, ""
         if focus.cue == "关门" and _START.search(line) and not _CLOSED.search(line):
@@ -623,7 +965,8 @@ def _answer(focus, line, title):
             return 0, ""
         if focus.cue:
             return 0, ""
-        return 7, "开闭=" + ("关闭" if _CLOSED.search(line) else "开放")
+        regular = bool(re.search(r"每周|逢周|全年(?:实行)?周|除.{0,8}节假日外|例行", line))
+        return 7 + 3 * int(regular), "开闭=" + ("关闭" if _CLOSED.search(line) else "开放")
     if kind == "地点":
         if focus.cue == "换乘":
             located = re.search(r"(?:在|到|经|前往).{1,16}(?:换乘|转乘|转车|中转)|.{1,12}站(?:内|外|台)?", line)
@@ -632,17 +975,26 @@ def _answer(focus, line, title):
         return (7, "") if good else (0, "")
     if kind == "材质":
         values = set(_MATERIAL.findall(line.replace(focus.topic, "")))
-        if not values:
+        if not values or re.search(r"放心使用|更出众|值得购买|值得入手|必买|推荐购买|黑科技|安全无毒|零风险", line):
             return 0, ""
         certain = len(values) == 1 and not re.search(r"不|非|可能|并未|没有", line.replace("不锈钢", ""))
         return 8, "材质=" + next(iter(values)) if certain else ""
     if kind == "方法":
-        steps = _INSTRUCTION.findall(line)
+        cleaning = _CLEANING.search(focus.cue)
+        storage = _STORAGE.search(focus.cue)
+        if storage:
+            if not _STORAGE_CONTEXT.search(line) or re.search(r"分服|服用|功效|剂量|口服|疗法|治疗|作用机制", line):
+                return 0, ""
+            if focus.cue == "防潮保存" and not re.search(r"防潮|防湿|受潮|密封|干燥|潮湿|吸湿|除湿", line):
+                return 0, ""
+        if focus.cue in ("保养", "养护", "打理") and not (_MAINTENANCE_ACT.search(line) or _CLEAN_ACT.search(line)):
+            return 0, ""
+        steps = (_CLEAN_ACT if cleaning else _STORAGE_ACT if storage else _INSTRUCTION).findall(line)
         if not steps or len(line) < 5 or re.search(r"正确的方式|正确的做法|至关重要|非常重要|选购|选品|非常关键", line):
             return 0, ""
         if re.search(r"是指|是用于|即.+是|又称|以便|顾名思义", line) and focus.cue not in line:
             return 0, ""
-        if (focus.cue and focus.kind != "资料" and not _METHOD.search(title + line)
+        if (not cleaning and not storage and focus.cue and focus.kind != "资料" and not _METHOD.search(title + line)
                 and not re.search(r"用.+(?:洗|擦|冲|刷)|放在|密封|晾干", line)):
             return 0, ""
         grade = 5 + min(len(steps), 4) + int(focus.cue in line)
@@ -710,6 +1062,11 @@ def _assess(focus, line, heading, title_hits, title_facets):
     if not hits and (not detail or focus.kind in ("常识", "原因")):
         return None
     close = exact_code or len(shared) >= .62 * len(focus.tokens)
+    if model and not exact_code and focus.parts:
+        # “Pro 3”“R20”可能跨系列重名，不能让部件名与通用短号代替所问系列。
+        identified = hits if model & hits and re.search(r"(?<![a-z0-9])[a-z]{2,}(?=\s+[a-z]+[ -]*\d)", text) else shared
+        if any(re.fullmatch(r"[a-z]{2,}", token) and token not in identified for token in focus.tokens):
+            return None
     if focus.kind == "方法" and (subject := _OBJECT.fullmatch(_aliases(focus.topic))):
         close = all(word in _aliases(heading + " " + text) for word in subject.groups())
     elif len(focus.topic) <= 4 and focus.topic.isalnum():
@@ -797,7 +1154,9 @@ def _rank(focus, item):
     related = []
     comparison = len(focus.period.years) > 1
     fields = _specifications(page, body) if focus.kind in _UNITS and not focus.period else ()
-    paragraphs = _period_lines(focus.period, body, title, bool(page.get("truncated")) or len(body) >= 3500)
+    # 静态 HTML 有时会把文档标题拼在第一句之前。取文中原句时保留整篇实际文字和字段偏移。
+    article = body.removeprefix(str(page.get("title") or "") + " ")
+    paragraphs = _period_lines(focus.period, article, title, bool(page.get("truncated")) or len(body) >= 3500)
     snippets = _period_lines(focus.period, snippet, title, len(snippet) >= 700)
     for quality, rows in (("正文", fields), ("正文", ((s, s) for s in paragraphs)),
                           ("摘要", ((s, s) for s in snippets))):
@@ -844,6 +1203,7 @@ def _rank(focus, item):
     if comparison and not compared:
         return None
     return dict(score=score, host=host, title=title, excerpt=excerpt, quality=quality, url=url, focused=focused,
+                **({"index_url": item["index_url"]} if item.get("index_url") else {}),
                 **({"compare_years": sorted(compared)} if compared else {}),
                 **({"same_page": extras} if extras else {}),
                 **({"source_excerpt": original} if original != excerpt else {}),
@@ -851,13 +1211,14 @@ def _rank(focus, item):
                 claim=claim, retrieved_at=page.get("retrieved_at", ""), date_metadata=page.get("date_metadata", {}))
 
 
-def _select(candidates):
+def _select(candidates, *, cases=False):
     """整句去重并保留互相抵触的两项，避免同一数值的多个转载挤掉另一种来源。"""
     hosts, texts, ranked = set(), set(), []
     for item in sorted(candidates, key=lambda row: -row["score"]):
         years = tuple(item.get("compare_years", ()))
         fingerprint = re.sub(r"\s+", "", _fold(item["excerpt"])), years
-        host = item["host"], years
+        # 受限案例索引可以包含多篇独立文章。每篇只列一次，不改变互证时使用的实际域名。
+        host = (item["url"] if cases and item.get("index_url") else item["host"]), years
         if fingerprint in texts or host in hosts:
             continue
         texts.add(fingerprint)
@@ -904,18 +1265,126 @@ def _dispute(ranked):
     return ()
 
 
-def research(query, *, client=None, should_stop=None, attempts=2):
+def _asks_weekday(focus):
+    """只为单月的一个星期几问开闭时保留一般规则，具体日期、几点、跨月和特殊活动仍需当期证据。"""
+    return (focus.kind == "开闭" and not focus.cue and len(focus.period.months) == 1
+            and len(focus.period.years) <= 1 and not focus.period.days and len(focus.qualifiers["星期"]) == 1
+            and len(focus.topic) >= 3 and not re.search("展览|专题|临时|活动|讲座|假期|节假日", focus.topic))
+
+
+def opening_rule_answer(query, rule):
+    """只按同一原问和可复核的场馆原文签发带限制的常规安排。绝不把常规规则升格为某月的明细。"""
+    from .phone_sources import valid_article
+    from src.omni.phone_receipt import receipt, spoken_units
+    if not isinstance(rule, dict) or not safe_query(query) or rule.get("query") != absolute_query(query):
+        return ""
+    focus = _focus(rule["query"])
+    title, url, excerpt = (rule.get(key) for key in ("title", "url", "excerpt"))
+    if (not _asks_weekday(focus) or not can_relay(title) or not can_relay(excerpt)
+            or not isinstance(url, str) or not url.startswith("https://") or not rule.get("retrieved_at")):
+        return ""
+    try:
+        if public_url(url) != url:
+            return ""
+    except SearchError:
+        return ""
+    host = urlsplit(url).hostname
+    if (rule.get("host") != host or not (host.endswith(_OFFICIAL) or valid_article(url, url))
+            or focus.topic not in _fold(title) or list(_sentences(excerpt)) != [excerpt]):
+        return ""
+    line = _fold(excerpt)
+    if (not line.endswith(_FINISHED) or period(line) or not _scope(focus, line, _facets(_fold(title)))
+            or focus.qualifiers["星期"] != _facets(line)["星期"]
+            or not re.search(r"每周|逢周|全年.{0,5}周|例行|固定周", line)
+            or re.search(r"如遇|如果|若逢|优惠|半价|临时|暂停|延长|延迟|恢复|取消|变更|调整|曾经|过去|原定|拟|可能|建议", line)
+            or not (focus.topic in line or re.search(r"本[馆院园]|我[馆院园]", line))
+            or not _answer(focus, line, _fold(title))[0]):
+        return ""
+    when = next(iter(focus.period.months))
+    answer = f"常规安排是，{excerpt}{when}月有没有临时调整还没查到。"
+    if (can_relay(answer) and receipt("partial", answer, public=True).cloud == spoken_units(answer)
+            and rule.get("answer", answer) == answer):
+        return answer
+    return ""
+
+
+def _opening_rules(query, focus, item):
+    """一般规则仅取完整正文。搜索摘要、相邻文章、日期栏和标题里的信息都不能补足原句。"""
+    page = item.get("page") or {}
+    if not _asks_weekday(focus) or page.get("status") != "read":
+        return
+    raw, title, url = page.get("text", ""), page.get("title", ""), page.get("url", "")
+    if not can_relay(title) or not isinstance(url, str) or not isinstance(raw, str):
+        return
+    try:
+        host = urlsplit(public_url(url)).hostname
+    except SearchError:
+        return
+    article = raw.removeprefix(title + " ")
+    for excerpt in _sentences(article, clipped=bool(page.get("truncated") or len(raw) >= 3500)):
+        if not re.search(r"周|星期|礼拜|週", excerpt):
+            continue
+        rule = dict(query=query, title=title, host=host, url=url, excerpt=excerpt, retrieved_at=page.get("retrieved_at"))
+        if answer := opening_rule_answer(query, rule):
+            yield dict(rule, answer=answer)
+
+
+def _supplement(client, query, deadline, should_stop, policy):
+    """固定机构目录仅作为已授权查询的补查，不增加搜索框改写次数或突破同一次检索截止时间。"""
+    from .phone_sources import public_sources
+    from .search_query import weather_query
+    remaining = deadline - time.monotonic()
+    if remaining < .25 or weather_query(query) is not None:
+        return None
+    stop = min(5., remaining)
+    try:
+        extra = public_sources(client, query, authorized=True, timeout=stop, should_stop=should_stop,
+                               excluded=frozenset(policy.seen))
+        return asyncio.run(asyncio.wait_for(extra, stop))
+    except SearchCancelled:
+        raise
+    except (SearchError, OSError, TimeoutError):
+        return None
+
+
+def research_public(query, *, client=None, should_stop=None, attempts=2):
+    """仅给已通过随身任务公开授权的检索入口。替代客户端不隐式接入其他网络来源。"""
+    return research(query, client=client, should_stop=should_stop, attempts=attempts, official=client is None)
+
+
+def research(query, *, client=None, should_stop=None, attempts=2, official=False):
     """至多两次只查公开问题。仅在已有两处可用正文并且没有分歧时提前返回。"""
     if not safe_query(query) or not safe_query(query := absolute_query(query)):
         raise SearchError("请把公开问题和私人资料分开。")
-    client = client or WebSearchClient(timeout=12)
-    selected, requests, stamp = [], [], ""
+    check_search_cancelled(should_stop)
+    if type(attempts) is not int or attempts < 1:
+        raise SearchError("没有可用的公开检索次数")
+    official = official is True and client is None
+    if client is None:
+        client = WebSearchClient(timeout=12)
+    selected, requests, rules, stamp = [], [], [], ""
     focus = _focus(query)
-    start = time.monotonic()
+    deadline = time.monotonic() + 16
+    policy = _Sources(focus, should_stop) if hasattr(type(client), "for_research") else None
+    if policy:
+        client = client.for_research(policy)
+    def collect(data):
+        """补查与常规检索逐项复核同一原问，终止信号优先于已到达的旧结果。"""
+        nonlocal stamp
+        stamp = stamp or data.get("retrieved_at", "")
+        for item in data.get("results", [])[:13 if policy else 5]:
+            check_search_cancelled(should_stop)
+            if ranked := _rank(focus, item):
+                selected.append(ranked)
+            rules.extend(_opening_rules(query, focus, item))
+
     for word in _queries(query, focus, attempts):
         check_search_cancelled(should_stop)
-        if not word or word in requests or time.monotonic() - start > 16:
+        remaining = deadline - time.monotonic()
+        if not word or word in requests or remaining < .25:
             break
+        if policy:
+            client.timeout = min(remaining, client.timeout)
         requests.append(word)
         try:
             data = client.search(word, should_stop=should_stop)
@@ -924,26 +1393,33 @@ def research(query, *, client=None, should_stop=None, attempts=2):
         except (SearchError, OSError, TimeoutError):
             continue
         check_search_cancelled(should_stop)
-        stamp = stamp or data.get("retrieved_at", "")
-        for item in data.get("results", [])[:5]:
-            check_search_cancelled(should_stop)
-            if ranked := _rank(focus, item):
-                selected.append(ranked)
-        entries = _select(selected)
+        collect(data)
+        entries = _select(selected, cases=focus.kind == "案例")
         if focus.period and any(row["host"].endswith(_OFFICIAL) and row["quality"] == "正文"
                                 and row["focused"] and (not focus.schedule or row.get("same_page"))
                                 for row in entries) and not _dispute(entries):
             break
-        if not Digest(entries, (), stamp).conflict and sum(
-                row["focused"] and row["quality"] == "正文" and bool(_spoken(row["excerpt"], "正文"))
-                for row in entries) >= 2:
+        if not Digest(entries, (), stamp).conflict and len({
+                row["host"] for row in entries
+                if row["focused"] and row["quality"] == "正文" and _spoken(row["excerpt"], "正文")}) >= 2:
             break
     check_search_cancelled(should_stop)
-    entries = _select(selected)
+    entries = _select(selected, cases=focus.kind == "案例")
+    required = 3 if focus.kind == "案例" else 1
+    useful = sum(row["focused"] and row["quality"] == "正文" for row in entries)
+    if official and policy and attempts >= 3 and useful < required and not _dispute(entries):
+        if more := _supplement(client, query, deadline, should_stop, policy):
+            collect(more)
+            entries = _select(selected, cases=focus.kind == "案例")
+        check_search_cancelled(should_stop)
     if focus.national:
         # 查全国安排时，有原发布机关的多项正文就使用原文，避免转载页的考勤举例混进日程。
         originals = tuple(row for row in entries if row["host"] in {"www.gov.cn", "gov.cn"}
                           and row.get("same_page") and row["quality"] == "正文" and row["focused"])
         if originals and not _dispute(entries):
             entries = originals
-    return Digest(entries, tuple(requests), stamp)
+    rule = None
+    if (rules and not any(row["focused"] for row in entries)
+            and len({bool(_CLOSED.search(_fold(r["excerpt"]))) for r in rules}) == 1):
+        rule = rules[0]
+    return Digest(entries, tuple(requests), stamp, rule)

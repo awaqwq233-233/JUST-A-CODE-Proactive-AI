@@ -3,6 +3,8 @@
 import re
 
 from .dialogue import focused_question, spoken_clauses, visual_key
+from .phone_schedule import schedule_question
+from .phone_view_only import unsafe_view_request, view_only_question
 
 
 _VARIANTS = str.maketrans({
@@ -337,7 +339,8 @@ def reported_speech(text):
                                                 for p in parts[1:])
     return bool(tail or recount or _OTHER_PERSON.match(text.strip()) or _OTHER_PERSON.match("，".join(parts)) or _VOCATIVE.match(key)
                 or origin and _SPEAKING.match(key, origin.end()) or _QUOTING.search(key) or _QUOTED.search(key)
-                or (_WITHHOLD.match(key) and not re.search(r"只(?:需|想|要|看|说)|但(?:是)?|改成|告诉我|请问|我问的是|而是", key))
+                or (_WITHHOLD.match(key) and not re.search(r"只(?:需|想|要|看|说)|但(?:是)?|改成|告诉我|请问|我问的是|而是", key)
+                    and not view_only_question(text))
                 or _WITHDRAWN.search(key) or _AFTERWORD.search(key.rstrip("啊呀呢吧吗么哈了")))
 
 
@@ -351,12 +354,15 @@ def _storage_question(key):
 
 def question_key(text):
     """限制到本地协议可表示的整句，不能先删去限制词再当新问题。"""
-    if not isinstance(text, str):
+    if not isinstance(text, str) or unsafe_view_request(text):
         return ""
     key = visual_key(text).translate(_VARIANTS)
     if reported_speech(text):
         return ""
     key = re.sub(r"[“「]([a-z0-9\u4e00-\u9fff]{1,16})[”」]", r"\1", key)
+    # 时间表必须能由完整原问授权。通用标点规整不得把引语、停顿或残缺转写变成可复核问题。
+    if schedule_question(key):
+        return key.replace("〇", "零") if schedule_question(text) and len(key) <= 64 else ""
     # 仅“实体部件 + 打开了没有”改为等义的状态问法。开应用和复合操作仍受原限制。
     key = re.sub(r"((?:盖子?|盖板|门|窗户?|柜门|房门|车门|抽屉|拉链|箱子|盒子|伞)(?:现在|已经|还)?)是?"
                  r"打开(?:了没有|了没|了吗|着吗|的[吗嘛]|了嘛)([啊呀呢]?)$", r"\1是开着的吗\2", key)
@@ -374,8 +380,12 @@ def question_key(text):
 
 
 def is_printed_question(text):
-    """票据与印刷提示只供阅读。必须有可见文字来源，祈使支付、跳转和追加操作均不能匹配。"""
-    if not isinstance(text, str) or not 2 <= len(text) <= 80:
+    """票据、印刷提示和明确限定为当前画面的整句请求只供观察，不派发操作或检索。"""
+    if not isinstance(text, str) or not 2 <= len(text) <= 96:
+        return False
+    if view_only_question(text) and not reported_speech(text):
+        return True
+    if len(text) > 80:
         return False
     if _PRINTED_PURCHASE.fullmatch(question_key(text)):
         return True
@@ -442,9 +452,13 @@ def conversational_turn(text):
 
 def view_question(text):
     """提取确实依赖新画面的原问题。普通知识、上文复述、型号和独立的物品短答走原有通道。"""
+    if limited := view_only_question(text):
+        return "" if reported_speech(text) else limited
     key = question_key(text)
     if not key:
         return _reading_only(text)
+    if schedule_question(text):
+        return key
     if correction := _SIDE_CHANGE.fullmatch(key):
         return correction["side"] + correction["request"]
     if _PRINTED_PURCHASE.fullmatch(key) or _READING.search(key) or _MARK_PAIR.fullmatch(key) or _VISIBLE_FIELDS.search(key):

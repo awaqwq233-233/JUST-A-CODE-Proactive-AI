@@ -25,6 +25,22 @@ _REPEATED_SPEC = re.compile(
     r"(?P<condition>(?:开启|关闭)(?:主动)?降噪(?:功能)?|(?:主动)?降噪(?:开启|关闭))\s+(?P=field)[。.]?"
 )
 _HEADLINE = re.compile(r"^[一-龥]{2,8}[：:]\s*[一-龥]{2,18}\s+[一-龥]{2,}|(?:\[\d{1,3}\]\s*){2,}")
+_CROSS_REFERENCE = re.compile(
+    r"(?:详?见|参阅|参考|请看|如)(?:[上下]文|[上下]图|[上下]表|附图|附表)|"
+    r"(?:[上下]文|[上下]图|[上下]表)(?:将|会|已|中)?(?:详细)?(?:讲解|详解|说明|解释|提到|所示|所述)")
+_STORE = r"(?:防潮|防霉|避光)?(?:保存|储存|贮存|存放|储藏)"
+_STORAGE_ASK = re.compile(
+    r"(?P<name>[一-龥]{2,12}?)(?:开封后|开袋后|拆封后)?(?:应当?|要|该)?(?:如何|怎么|怎样|的)?"
+    + _STORE + r"(?:方法|要点|技巧|好|呢)?|(?:如何|怎么|怎样)" + _STORE + r"(?P<after>[一-龥]{2,12})")
+_OPTIONAL_COLD = re.compile(
+    r"(?:若|如(?:果)?)(?:需(?:要)?|希望|想要?)(?:短期|临时|短时)(?:保鲜|保存|储存|存放)"
+    r"(?:（(?:不超过|最多|至多)?\d{1,3}(?:小时|天|周|个月)）)?，(?:也)?可(?:以|选择|考虑)?"
+    r"(?:密封后|密封再)?(?P<mode>冷冻|冷藏)(?:（-?\d{1,2}(?:℃|°C)(?:以下|以上)?）)?"
+    r"(?:，(?:但|同时)?(?:需|要|应)?注意：(?P=mode)(?P<notes>[^；;。]+))?。")
+_COLD_NOTES = re.compile(
+    r"(?:仅|只能|可(?:以)?)(?:延缓|减缓|减慢|减少|延长|降低|抑制)[一-龥]{2,12}"
+    r"(?:，(?:仍)?(?:无法|难以)(?:完全)?(?:阻止|避免|防止|消除)[一-龥]{2,12})?"
+    r"(?:，(?:且|并)?(?:取出|解冻|取用)后[一-龥]{2,24}(?:，(?:减少|防止|避免|减轻)[一-龥]{2,14})?)?")
 _MEASURE = r"(?:海拔高(?:度)?|海拔|高程|高度|长度|宽度|里程|面积|容量|重量|总长|总面积)"
 _MEASURE_ASK = re.compile(_MEASURE + r"|多高|多长|多宽|多大|多重|多少(?:米|公里|千米|吨)")
 _CREDIT = re.compile(r"谁|何人|哪[个家方些]|单位|来源|日期|哪天|何时|什么时候|机构|作者|出处|署名|发布方|报道者|记者")
@@ -89,7 +105,32 @@ def _reason(line, query):
     return line
 
 
-def _narration(text, query, title, claim):
+def _storage_step(line, query, preview):
+    """仅在常规保存建议过长时，略去自带条件和操作的可选低温方案。原句、后段和保留段须分别核验。"""
+    head, _, tail = line.partition("；")
+    full = ("搜索摘要提到，" if preview else "") + line
+    if not tail or len(spoken_units(full)) <= 112:
+        return line
+    ask = _STORAGE_ASK.fullmatch(re.sub(r"\s+", "", query).strip("。？?"))
+    name = (ask["name"] or ask["after"]) if ask else ""
+    if not name or name not in head or re.search(r"冷[藏冻]|保鲜|多久|[长短]期|期限|温度|冰箱|几天", query):
+        return line
+    if (not re.fullmatch(r"[一-龥、， ]+", head)
+            or not re.search(r"(?:应|宜|建议|需要|最好|要)[^，]{0,18}(?:密封|避光|阴凉|干燥)", head)
+            or _UNCERTAIN.search(head) or re.search(r"若|虽然|冷冻|冷藏|说法|冰箱", head)):
+        return line
+    branch = _OPTIONAL_COLD.fullmatch(tail.replace(" ", ""))
+    if not branch or not _spoken(tail):
+        return line
+    if notes := branch["notes"]:
+        # 只接受描述低温方案效果和取出后处理的说明。不能省掉对前一个方案的修正或限制。
+        if (not _COLD_NOTES.fullmatch(notes) or name in notes
+                or re.search(r"上述|以上|前[者述文面]|常温|密封|干燥|阴凉|避光|例外|除非|否则|不|必须|禁止|才可|限于|风险", notes)):
+            return line
+    return head + "。"
+
+
+def _narration(text, query, title, claim, *, preview=False):
     """只对原文已通过的确定句式整理排版，再以同一问题、标题和结论复核，不接受模型提供的新文字。"""
     line = re.sub(r"(?<=[，；：])\s+(?=[一-龥])", "", text)
     measured = ""
@@ -98,6 +139,8 @@ def _narration(text, query, title, claim):
         line = measured or line
     elif _CAUSAL.search(query):
         line = _reason(line, query)
+    elif not claim and "；" in line:
+        line = _storage_step(line, query, preview)
     elif re.search(r"实行(?:每)?(?:周|星期)[一二三四五六日天末](?:全天|上午|下午)?"
                    r"(?:闭馆|闭园|休馆|闭市|休市|开放)的措施。$", line):
         line = line.removesuffix("的措施。") + "。"
@@ -247,7 +290,7 @@ def _candidate(key, text, title, query, meta, *, preview=False, preferred=False)
     if query:
         if not focus_quote(query, text, title):
             return None
-        narration, claim = _narration(text, query, title, quote_claim(query, text, title))
+        narration, claim = _narration(text, query, title, quote_claim(query, text, title), preview=preview)
     else:
         if not text.endswith(("。", "！", "!", ".")) and meta.get("focused") is not True:
             return None
@@ -337,22 +380,32 @@ def _omitted_dispute(tools, cited, quotes):
     return False
 
 
-def _include_subject(tools, line):
-    """同时问型号和参数时，先交代查的是哪件物品。只允许读完且引用的已核对公开物名。"""
-    from src.omni.phone_receipt import public_subject
-    source = tools.record["source"]
-    if source.get("job") != "assistant" or not re.search(r"型号|机型|哪一?款|什么牌|品牌", tools.task):
-        return line
-    subject = public_subject(source.get("view_fact", ""))
-    if not subject or subject in line:
-        return line
-    return _spoken("看起来像" + subject + "。" + line) or line
+def _spoken_choices(quotes, first):
+    """先选离开网页仍听得懂的完整句。同等条件下保留模型引用的原句，再按来源和检索首选排序。"""
+    choices = []
+    for quote in quotes:
+        exact = bool(first and first in (quote.text, spoken_units(quote.text)))
+        if not (exact or quote.preferred or quote.focused):
+            continue
+        text = quote.narration or quote.text
+        rank = (bool(_CROSS_REFERENCE.search(text)), not exact, quote.preview,
+                bool(_HEADLINE.search(text)), not quote.preferred, len(text) > 54)
+        choices.append((rank, quote, exact))
+    for _, quote, exact in sorted(choices, key=lambda choice: choice[0]):
+        if line := quote.speak(direct=exact or bool(quote.query)):
+            yield quote.key, line
 
 
 def select_quote(tools, citations, answer=""):
     """优先回答所问的事，保留已核对的数字、条件和否定。只选已引用的整句，不能截掉前后缀。"""
     quotes, conflict = [], []
     cited = dict.fromkeys(citations)
+    subject = ""
+    source = tools.record["source"]
+    if source.get("job") == "assistant" and "V1" in cited and public_lookup(tools, cited):
+        # 只从本轮完整读过并引用的画面候选重建物名。网页、转写和模型都不能替用户指认物品。
+        from src.omni.phone_receipt import public_subject
+        subject = public_subject(source.get("view_fact", ""))
     for key in cited:
         row = tools.materials.sources.get(key)
         if not row or key not in tools.read_ranges:
@@ -360,7 +413,10 @@ def select_quote(tools, citations, answer=""):
         meta = row["provenance"]
         if meta.get("kind") not in {"web", "web_page"}:
             continue
-        found = list(_lines(key, row, tools.read_ranges[key], _query(tools, meta)))
+        query = _query(tools, meta)
+        if subject and query != subject and not query.startswith(subject + " "):
+            continue
+        found = list(_lines(key, row, tools.read_ranges[key], query))
         if meta.get("conflict") and found:
             conflict.append(key)
         quotes.extend(found)
@@ -375,15 +431,12 @@ def select_quote(tools, citations, answer=""):
         return _CAUTION, conflict
     if disputed or _ABSTAIN.search(first) or _omitted_dispute(tools, cited, quotes):
         return "", []
-    include_subject = bool("V1" in cited and public_lookup(tools, cited))
-    for quote in quotes:
-        if first and first in (quote.text, spoken_units(quote.text)) and (line := quote.speak(direct=True)):
-            return (_include_subject(tools, line) if include_subject else line), [quote.key]
-    # 每个候选以实际签发后的长度决定，排在前面的超长句不能挡住后面的完整短答。
-    for quote in sorted(quotes, key=lambda q: (q.preview, bool(_HEADLINE.search(q.narration or q.text)),
-                                               not q.preferred, len(q.text) > 54)):
-        if (quote.preferred or quote.focused) and (line := quote.speak(direct=bool(quote.query))):
-            return (_include_subject(tools, line) if include_subject else line), [quote.key]
+    for key, line in _spoken_choices(quotes, first):
+        # 听到异步回执时画面可能已变。省略主语的养护、用法、参数都要带上原物名，一起核验口语长度。
+        if subject and subject not in line:
+            line = _spoken("看起来像" + subject + "。" + line)
+        if line:
+            return line, [key]
     return "", []
 
 

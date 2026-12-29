@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 
+from .phone_readings import percentage_limit, reading_clauses
 from .system_info import get_system_info
 
 _AVAILABLE = re.compile(r"剩|可用|还有|能用|可以用|够用|余量|空余|空着|富余")
@@ -15,7 +16,7 @@ _USED = re.compile(r"占用|用量|已用|用了|占了|使用情况|用掉|用�
 _RATE = re.compile(r"占用率|使用率|百分之|占比|用了几成")
 _IDLE = re.compile(r"空闲|余量|还剩|富余")
 _BATTERY = re.compile(r"电池电量：(\d{1,3})%(?:（(放电中|已接入电源，未充电|已接入电源|充电中)）)?")
-_DURATION = re.compile(r"多久|多长时间")
+_DURATION = re.compile(r"多久|多长时间|几个?小时|多少(?:个?小时|分钟)")
 _PAGES = re.compile(
     r"^内存：(?:活跃与有线页合计约 \d{1,6}\.\d GiB / )?共 (\d{1,6}\.\d) GiB(?:（不含压缩等类别，macOS）)?"
     r"，估算可用约 (\d{1,6}\.\d{1,3}) ([GM])iB，其中空闲约 (\d{1,6}\.\d{1,3}) ([GM])iB$", re.M)
@@ -79,7 +80,7 @@ def sample(field, question, reading):
         return Sample(field, "当前电量", int(battery[1]), True)
     if field == "memory" and (pages := _memory_estimate(raw)):
         total, available, free = pages
-        if _RATE.search(question):
+        if _RATE.search(question) or percentage_limit(question)[1] is not None:
             return Sample(field, "含缓存的内存占用约", round(100 * (total - free) / total, 1), True)
         if _USED.search(question):
             return Sample(field, "含缓存的内存占用", total - free)
@@ -179,14 +180,29 @@ def _spoken_size(value):
     return f"约{value:.1f}G"
 
 
+def _checked_percent(value, limit, digits=0):
+    """直接用当前读数和明确的百分数界线比较。在临界处保留小数，不能把近似值当作达标。"""
+    if limit is None:
+        return f"百分之{round(value, digits):g}"
+    value = round(value, 8)
+    if value == limit:
+        return f"百分之{limit}，刚好达到"
+    direction = "高于" if value > limit else "低于"
+    if round(value, 2) == limit:
+        return f"略{direction}百分之{limit}"
+    return f"百分之{round(value, 2):g}，{direction}百分之{limit}"
+
+
 def _memory_summary(raw, question):
     """可用量包含非活跃页，算占用率时只减空闲量，避免把缓存重复扣除。"""
     if sample := _memory_estimate(raw):
         total, available, free = sample
         usable = f"估算可用{_spoken_size(available)}"
-        if _RATE.search(question):
-            rate = round((total - free) * 100 / total, 1)
-            return f"物理内存占用约百分之{rate:g}，含缓存，{usable}"
+        limit = percentage_limit(question)[1]
+        if _RATE.search(question) or limit is not None:
+            rate = (total - free) * 100 / total
+            relation = "约" if limit is None else ""
+            return f"物理内存占用{relation}{_checked_percent(rate, limit, 1)}，含缓存，{usable}"
         if _USED.search(question):
             return f"内存共{total:g}G，已占用{_spoken_size(total - free)}，含缓存，{usable}"
         return f"物理内存共{total:g}G，{usable}，其中空闲{_spoken_size(free)}"
@@ -225,12 +241,15 @@ def _summary(field, raw, question):
     if field == "battery":
         match = _BATTERY.search(raw)
         if match and 0 <= int(match[1]) <= 100:
-            return f"电量还剩百分之{int(match[1])}" + ("，" + match[2] if match[2] else "")
+            amount = _checked_percent(int(match[1]), percentage_limit(question)[1])
+            return "电量还剩" + amount + ("，" + match[2] if match[2] else "")
     if field == "cpu":
         if (idle := _cpu_idle(raw)) is not None:
+            limit = percentage_limit(question)[1]
+            relation = "约" if limit is None else ""
             if _IDLE.search(question):
-                return f"最近一秒CPU空闲约百分之{round(idle)}"
-            return f"最近一秒CPU占用约百分之{round(100 - idle)}"
+                return "最近一秒CPU空闲" + relation + _checked_percent(idle, limit)
+            return "最近一秒CPU占用" + relation + _checked_percent(100 - idle, limit)
         match = re.search(r"最近 1/5/15 分钟负载：(\d{1,5}\.\d{1,2})/", raw)
         if match:
             return f"最近一分钟系统平均负载是{match[1]}，这不是占用率"
@@ -314,7 +333,11 @@ def read_requested(fields, question=""):
     choices = {"cpu", "memory", "time", "battery", "disk", "boot"}
     if not 2 <= len(fields) <= 3 or len(set(fields)) != len(fields) or not set(fields) <= choices:
         raise ValueError("无法识别所需的系统读数")
-    values = [read_status(name, question) for name in fields]
+    parts = reading_clauses(question)
+    if tuple(parts) != tuple(fields):
+        # 旧请求没有可靠子句边界时按各字段默认口径读取，不得把别项的阈值、空闲、时长串给它。
+        parts = {}
+    values = [read_status(name, parts.get(name, "")) for name in fields]
     states = {v.status for v in values}
     status = values[0].status if len(states) == 1 else "partial"
     return Reading("".join(v.answer for v in values), "\n".join(v.evidence for v in values), status)

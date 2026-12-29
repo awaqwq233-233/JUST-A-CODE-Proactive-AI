@@ -106,6 +106,7 @@ class Sum:
     value: Decimal
     declared: Decimal | None
     populated: int | None = None
+    date_disagreement: bool = False
 
     def expected(self):
         """在纠错提示中说明日期列的非空行数，避免把行数重新写成天数。"""
@@ -128,7 +129,18 @@ def _date_sum(label, values, declared):
             dates.add(item)
     if len({item[0] for item in dates}) > 1:
         return None
-    return Sum(label, "天", Decimal(len(dates)), _date_count(declared), populated)
+    text, separator, enumeration = _clean(declared).partition(":")
+    count = _date_count(text)
+    conflict = False
+    if separator and count is not None:
+        # “三天，后附日期”还要逐项比对。缺年份的明细只要求月日相符，不能将同一天重复计数。
+        supplied = _dates(enumeration)
+        if supplied is None:
+            return None
+        conflict = (len(supplied) != len(dates)
+                    or {day[1:] for day in supplied} != {day[1:] for day in dates}
+                    or len({day[0] for day in (*supplied, *dates) if day[0] is not None}) > 1)
+    return Sum(label, "天", Decimal(len(dates)), count, populated, conflict)
 
 
 def _column(header, rows, total, index):
@@ -189,6 +201,8 @@ class Summary:
 
     def cell_errors(self):
         """只针对已填写且口径明确的合计单元格提出同名草稿修订建议。"""
+        if any(s.date_disagreement for s in self.sums):
+            return ["表尾枚举的日期与明细不符。请逐日核对，用 write_table 同名重写草稿并重新提交"]
         wrong = [s.expected() for s in self.sums if s.declared is not None and s.value != s.declared]
         if not wrong:
             return []
@@ -234,20 +248,39 @@ class Summary:
         return []
 
 
-def inspect_summary(table, task=""):
-    """检查已回读的验收表格，只允许一个末尾总计，混合地区、货币、分组和来源行不相加。"""
+def _sum_heading(value, headers):
+    """只认可总计或明确指向真实列名的加总说明。“不含”“仅限”等子集说明不能按全列复算。"""
+    label = _clean(value)
+    if _TOTAL.fullmatch(label):
+        return True
+    match = re.fullmatch(r"(?:合计|总计|总和|汇总)\(按(?:上表|本表)?[“「‘]?([\w]{1,16})[”」’]?列(?:求和|相加|加总)\)", label)
+    return bool(match and [_clean(header).partition("(")[0] for header in headers[1:]].count(match[1]) == 1)
+
+
+def summary_rows(table):
+    """核验和播报共用同一行范围，注释、合计和实际明细各自只能计入一次。"""
     headers, rows = table["headers"], table["rows"]
     end = len(rows)
     while end and _ANNOTATION.fullmatch(_clean(rows[end - 1][0])):
         end -= 1
     if not end:
         return None
-    total = rows[end - 1] if _TOTAL.fullmatch(_clean(rows[end - 1][0])) else None
+    total = rows[end - 1] if _sum_heading(rows[end - 1][0], headers) else None
     details = rows[:end - int(total is not None)]
     labels = tuple(_clean(row[0]) if row[0] is not None else "" for row in details)
     if not labels or any(not label or _ANNOTATION.fullmatch(label)
                          or re.search(r"合计|汇总|总计|小计|总和", label) for label in labels):
         return None
+    return labels, details, total
+
+
+def inspect_summary(table, task=""):
+    """检查已回读的验收表格，只允许一个末尾总计，混合地区、货币、分组和来源行不相加。"""
+    headers = table["headers"]
+    grouped = summary_rows(table)
+    if not grouped:
+        return None
+    labels, details, total = grouped
     for index, header in enumerate(headers):
         if _GROUP.fullmatch(name := _clean(header)):
             groups = {_clean(row[index]) for row in details}

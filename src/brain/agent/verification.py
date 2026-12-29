@@ -82,7 +82,7 @@ def validate_artifacts(tools):
             errors.append('缺少文件：' + name)
     phone = getattr(tools, 'phone', False)
     if not phone or tools.record.get('source', {}).get('job') == 'assistant':
-        formats = None if phone else {'.csv', '.xlsx', '.docx'}
+        formats = None if phone else {'.csv', '.xlsx', '.docx', '.pptx'}
         if missing := missing_files(tools.task, tools.artifacts, formats=formats):
             errors.append(missing)
     for name, data in tools.artifacts.items():
@@ -110,6 +110,17 @@ def validate_artifacts(tools):
                         if table != source:
                             errors.append(name + '与实际数据表内容不一致')
                     checks.append({'file': name, 'sheet': title, 'rows': count, 'columns': table['headers']})
+            elif name.casefold().endswith('.pptx'):
+                from .phone_delivery import requested_slide_count, required_files
+                from .presentation import read_presentation
+                if '.pptx' not in required_files(tools.task):
+                    raise AgentRefused('未要求交付演示文稿')
+                slides = read_presentation(data)
+                expected = requested_slide_count(tools.task)
+                if expected is not None and len(slides) != expected:
+                    errors.append(name + f'包含{len(slides)}页，需要总共{expected}页')
+                size = sum(len(page['title']) + sum(map(len, page['points'])) for page in slides)
+                checks.append({'file': name, 'pages': len(slides), 'characters': size, 'readable': True})
             elif name.endswith('.docx'):
                 text = office_text(data, '.docx')
                 if not text.strip():

@@ -187,6 +187,11 @@ class LiveDevices:
                 self.pending_output = source[count:]
                 if isinstance(guard, PhoneGuard):
                     guard.consumed += count
+                    if guard.answer_copy is not None:
+                        guard.answer_copy.played = guard.consumed
+                    # 旧连接正在退出时，归还的文字也必须知道本次回调是否已经交付首块。
+                    if count and guard.report_claim is not None:
+                        guard.report_claim.delivered = True
             else:
                 # 前缀与原余音在同一次回调无缝衔接。单独计量，原始交付游标不能倒退或越过下一项。
                 guard.number_prefix = prefix[count:] if count < len(prefix) else None

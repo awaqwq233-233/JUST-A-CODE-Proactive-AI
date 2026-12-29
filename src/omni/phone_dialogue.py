@@ -7,7 +7,8 @@ import time
 from .dialogue import (abandoned_topic, greeting_answer, incomplete_transcript, playback_stop, request_body, spoken_clauses,
                        visual_key, visual_question_key)
 from .phone_context import conversational_turn, question_key, reported_speech, view_question
-from .phone_products import BRANDS, FAMILIES, FEATURES, TYPES
+from .phone_item_request import assistant_identity, item_request, unmarked
+from .phone_products import BRANDS, FAMILIES, FEATURES, TYPES, framed_item
 from .phone_target import DEPTH_POSITION, normalize_target, target_position
 
 _NOUNS = set(TYPES[0]) | {
@@ -37,12 +38,21 @@ def _names(words):
 
 
 _PRODUCT = _names(_NOUNS)
-_PRODUCT_TOKEN = re.compile(_PRODUCT)
 _BRAND_ORIENTATION = {
     "left": "左边", "right": "右边", "top": "上方", "bottom": "下方",
     "left-top": "左上角", "left-bottom": "左下角", "right-top": "右上角", "right-bottom": "右下角",
 }
 _BRAND_COLOR = re.compile(r"(?:深|浅|亮|暗|纯)?[红橙黄绿青蓝紫粉灰黑白金银棕橘咖]色")
+_BRAND_PLACE = re.compile(r"靠[门窗墙]|脚[边下]|[左右]手(?!边)|手[里上中]|桌(?:子|面)?上")
+_BRAND_MARK = re.compile(r"车标|[圆方]形?标|运动品牌|商标|logo")
+_FRONT_ITEM = re.compile(r"^前(?:面|方|头)的?(?:这|那)一?[台辆件只个部把双副]")
+_ITEM_WORDS = _names({"触控笔", "触屏笔", "耳罩子", "咖啡磨豆机", "磨豆机", "饮料", "汽水", "牛奶",
+                      "纸巾", "瓶子", "矿泉水", "果汁", "洗面奶", "洗洁精", "零食", "滑雪板", "皮包", "手袋"})
+_APPLIANCE = (r"(?:智能|便携|家用|车载|无线|桌面|厨房|商用|电动|小型|手持|迷你)?(?:空气|超声波|冷热|蒸汽|电子|电热)?"
+              r"(?:清洁|清洗|干燥|烘干|净化|净水|加湿|除湿|消毒|取暖|磨豆|饮水|测温|测距|测量|剃须|"
+              r"美容|按摩|搅拌|制冰|制氧|照明|养生|除螨|抽湿|供电|循环|感应|检测|检测气体|加热|过滤)"
+              r"(?:机|器|壶|仪|棒|笔|计|仪器|设备|装置|灯)")
+_BRAND_NOUN = re.compile(rf"{_ITEM_WORDS}|{_PRODUCT}|{_APPLIANCE}")
 _MAKER = _names(set(BRANDS[0]) | set(BRANDS[0].values()) | set(FAMILIES[0]) | set(FEATURES[0])
                 | {"Xbox", "DualSense", "DualShock", "PS4", "PS5", "JoyCon", "Pixel", "Redmi"})
 _UNIT = r"[个台款部只副块种把件支架双辆套盏对瓶管顶]"
@@ -119,21 +129,47 @@ def split_number(text):
     return not isinstance(text, str) or bool(_NUMBER_BREAK.search(text))
 
 
+def _brand_noun(key, kind):
+    """物品名完全来自本机词表。保留最长物名，不能将水杯和杯子、运动鞋和鞋误拆为两个目标。"""
+    from .phone_receipt import subject_names
+    key = _BRAND_MARK.sub("", _BRAND_PLACE.sub("", framed_item(key)))
+    products = set(_BRAND_NOUN.findall(key)) | subject_names(key)
+    products -= {"东西", "物品", "产品", "设备", "机器"}
+    products = {p for p in products if not any(p != other and p in other for other in products)}
+    if len(products) == 1:
+        return next(iter(products))
+    return kind if not products and kind in TYPES[0].values() else ""
+
+
 def brand_subject(text, kind=""):
-    """为已确认的品牌问题构造短目标名。只使用轴向、颜色及本地词表，遵守引擎的 48 字节限制。"""
+    """只构造本机提示，方位不代替原句的裁图许可。品牌目标最长 48 字节。"""
     key = visual_key(text)
     position = target_position(text)
-    if position == "unclear":
-        return ""
-    products = {item[0] for item in _PRODUCT_TOKEN.finditer(key)}
-    products -= {"东西", "物品", "产品", "设备", "机器"}
-    noun = next(iter(products)) if len(products) == 1 else kind
-    if not noun or not re.fullmatch(r"[a-z0-9\u4e00-\u9fff]{1,16}", noun):
-        return ""
     direction = _BRAND_ORIENTATION.get(position, "")
+    if position == "unclear" and (front := _FRONT_ITEM.match(key)) and not target_position(key[front.end():]):
+        # 仅本机提示保留单件物品的前方描述。图搜仍然使用原句的 unclear，不得据此裁图或外发。
+        direction = front[0]
+    elif position == "unclear":
+        return ""
+    places = set(_BRAND_PLACE.findall(key))
+    if not direction and len(places) == 1:
+        direction = next(iter(places)) + "的"
+    noun = _brand_noun(key, kind)
+    if not noun and direction and re.search(r"[这那]一?[个件台只]", key):
+        noun = "物品"
+    if not noun:
+        return ""
     colors = set(_BRAND_COLOR.findall(key))
     color = next(iter(colors)) if len(colors) == 1 else ""
-    for target in (direction + color + noun + "上的品牌标识", direction + noun, noun):
+    marker = _BRAND_MARK.search(key)
+    detail = "上的品牌标识"
+    if unmarked(key):
+        detail = "的品牌"
+    elif marker:
+        detail = "上的运动品牌标识" if marker[0] == "运动品牌" else "上" + marker[0] + "的品牌"
+    size = "小" if "小" + noun in key else ""
+    subject = direction + color + size + noun
+    for target in (subject + detail, subject + "的品牌", subject, direction + noun, noun):
         if len(target.encode("utf-8")) <= 48:
             return target
     return ""
@@ -187,7 +223,9 @@ def followup_text(text, *, suspended=False):
 def followup_request(text, *, suspended=False):
     """返回独立新问题及是否结束旧答。“等一下，我要问你”只占用前台，原答仍可接回。"""
     question = followup_text(text, suspended=suspended)
-    return question, bool(question and not _ASIDE.match("，".join(spoken_clauses(text))))
+    clauses = "，".join(spoken_clauses(text))
+    temporary = _ASIDE.match(clauses) or re.match(r"^(?:你|请你?)?先(?:停一?下|暂停一?下)(?:，|我要问|我问)", clauses)
+    return question, bool(question and not temporary)
 
 
 def _label_subject(key):
@@ -234,6 +272,28 @@ def _label_request_key(key):
     return re.sub(r"(?:什么|哪个)?(?:牌子|品牌)(?:和|的|以及)?(?=(?:什么|哪个)?(?:具体)?型号)", "", key)
 
 
+_OBJECT_PLACE = re.compile(r"^(?:我?(?:脚边|脚下|[左右]手(?!边)(?:上|里|拿着?)?)|靠(?:门|墙|窗)(?:边|旁)?)(?:的)?")
+_ONE_ITEM = re.compile(rf"^(?:[这那](?:一?(?:{_UNIT}|[根盒包罐袋条]))?|它)")
+
+
+def _item_subject(key):
+    """共用已有取景、品牌与外观词表。仅允许一个完整实物名，不能吞掉任务、私人限定语或第二物品。"""
+    from .phone_receipt import everyday_object
+    key = _OBJECT_PLACE.sub("", key)
+    key = _label_subject(framed_item(key))
+    if re.fullmatch(r"[这那]一?块表", key):
+        return True
+    noun = _ONE_ITEM.sub("", key)
+    if not noun:
+        return bool(key)
+    if color := _BRAND_COLOR.match(noun):
+        noun = noun[color.end():].removeprefix("的")
+    noun = re.sub(r"^(?:球形|球状|圆筒形?|长条形?|扁平|方块形?)的?", "", noun)
+    if modifier := _MODEL_MODIFIER.match("这个" + noun):
+        noun = ("这个" + noun)[modifier.end():]
+    return bool(_BRAND_NOUN.fullmatch(noun) or everyday_object(noun))
+
+
 def label_fields(text):
     """只认独立的型号、代际及命名配色追问，目测颜色和一般知识问句另走普通对话。"""
     if incomplete_transcript(text):
@@ -241,8 +301,10 @@ def label_fields(text):
     parts = spoken_clauses(text)
     key = "".join(parts)
     if (len(key) > 64 or not re.search(r"型号|机型|配色|官方颜色|图|照片|相片|代|哪|款|什么|啥", key)
-            or reported_speech(text)):
+            or reported_speech(text) or assistant_identity(key)):
         return ()
+    if item_request(key, _item_subject) == "model":
+        return ("model",)
     # 只对完整、无额外目的的换物分句做省略。“这是私人照片、不要上传”等限制不能被后半句覆盖。
     if len(parts) > 1 and (_NEW_SUBJECT.fullmatch(parts[0]) or _MODEL_TOPIC.fullmatch(parts[0])):
         parts = parts[1:]
@@ -309,7 +371,10 @@ def scene_question(text):
 
 def visual_turn(text):
     """当前视野、物品、品牌、全景和精确追问都必须绑定本次开口图。"""
-    return bool(label_fields(text) or view_question(text) or scene_question(text)
+    from .phone_brand import brand_question
+    from .phone_product_question import product_question
+    return bool(label_fields(text) or brand_question(text) or product_question(text)
+                or view_question(text) or scene_question(text)
                 or question_key(text) and visual_question_key(text))
 
 
@@ -340,7 +405,9 @@ def _keep_reply(key):
     if (re.match(r"^(?:你|请你?)?(?:先)?(?:不用|不必|不要|别)(?:替我|帮我)?"
                  r"(?:理我|接话|抢答|打断|搜|查(?!了)|记住|记下|保存|上传)", key)
             and not re.search(r"只(?:需|想|要|看|说)|但是|改成|告诉我|请问|我问的是|而是", key)):
-        return True
+        # “不用搜图，这是什么牌子”限制的是取证方式。只有整句可还原为单一只读问题才可插话。
+        from .phone_view_only import view_only_question
+        return not view_only_question(key)
     # 短引语本身可能听错。仅按明确的第三人称转述结构排除，保留直接向助手发问的句式。
     if re.fullmatch(r'(?:他|她|有人)问(?:你|我)?是不是(?:说|喊)(?:了|过)[“「"]?[\u4e00-\u9fffa-z0-9]{1,12}[”」"]?', key):
         return True
@@ -366,6 +433,22 @@ _COUNT_PREFIX = r"(?:请你|请|你?能不能|你?可以|能否|麻烦你?|你)?
 _COUNT_SUFFIX = r"(?:慢一?点儿?|可以吗|行吗|好吗|吧|吗)?"
 _ENDPOINT = r"[一二三四五六七八九十零0-9]{1,3}"
 _COUNT = re.compile(rf"{_COUNT_PREFIX}从({_ENDPOINT})(?:开始)?数到({_ENDPOINT}){_COUNT_SUFFIX}")
+# 长数列要求用户明确说出两端。短音频复听只校验原来支持的二十项，不能借近音触发长播。
+COUNT_LIMIT = 50
+LONG_COUNT_THRESHOLD = 20
+_SEQUENCE = re.compile(rf"[0-9]{{1,2}}(?:[、，][0-9]{{1,2}}){{0,{COUNT_LIMIT - 1}}}。")
+_PACE = r"(?:慢慢地?|慢一?点儿?|慢些|放慢速度)"
+_ORDER = r"(?:按(?:照)?顺序|依次|按顺序来|一个(?:接一|一)?个(?:地|的)?|挨个儿?)"
+_COUNT_OPENING = re.compile(
+    rf"(?:贾维斯|助手|jac)?(?:我想听你|我想让你|请你?|麻烦你?|你能不能|能不能|你可以|你)?"
+    rf"(?:帮我|给我|替我|先|来|{_PACE}|{_ORDER}|报(?:一?个|一下)?数|数个数|念一遍数字){{0,5}}"
+)
+_ORAL_COUNT = re.compile(
+    rf"(?P<lead>.{{0,26}}?)(?:从|由)(?P<start>{_ENDPOINT})(?:开始|起|(?:数|念|读|报)起)?"
+    rf"(?:一直)?(?P<direction>往上|向上|往下|向下|往回|倒着?)?(?:数|念|读|报)到(?P<end>{_ENDPOINT})"
+    rf"(?:为止|就(?:够|可以|行|好)了?)?(?:{_PACE}|(?:中间)?(?:别|不要)(?:漏|跳)(?:过|号|数|数字)?)?"
+    r"(?:好不好|行不行|可以吗|好吗|行吗|吧|呀|啊|吗)?"
+)
 _DESCENDING = re.compile(
     rf"({_COUNT_PREFIX})(?:从|由)({_ENDPOINT})(?:开始)?(?:往下|往回|向下)?倒着?数到({_ENDPOINT})({_COUNT_SUFFIX})"
 )
@@ -395,6 +478,33 @@ def small_number(word):
     return _SMALL_NUMBERS.get(word)
 
 
+def canonical_count(text: str) -> tuple[int, ...]:
+    """本地拼接和云端核对共用的输出协议。只接受整句同方向、同分隔符、没有漏号的数字序列。"""
+    if not isinstance(text, str) or not _SEQUENCE.fullmatch(text):
+        return ()
+    words = re.split(r"[、，]", text[:-1])
+    start, end = int(words[0]), int(words[-1])
+    step = 1 if start <= end else -1
+    numbers = tuple(range(start, end + step, step))
+    separator = "，" if "，" in text else "、"
+    return numbers if separator.join(map(str, numbers)) + "。" == text else ()
+
+
+def _oral_count(key):
+    """把完整口语计数化为标准句。前缀、方向和后缀分别核对，不从背景或多项命令抽取区间。"""
+    match = _ORAL_COUNT.fullmatch(key.translate(str.maketrans("两兩〇報幫讀唸順個", "二二零报帮读念顺个")))
+    if not match or not _COUNT_OPENING.fullmatch(match["lead"]):
+        return ""
+    start, end = small_number(match["start"]), small_number(match["end"])
+    if start is None or end is None:
+        return ""
+    if ((match["direction"] in ("往回", "倒", "倒着") and start <= end)
+            or (match["direction"] in ("往上", "向上") and start >= end)):
+        return ""
+    pace = "慢慢" if "慢" in key else ""
+    return f"{pace}从{match['start']}数到{match['end']}"
+
+
 def number_key(text):
     """识别两数间的算符和 ASR 的等号写法，小数点必须保留以免误作整数。"""
     if not isinstance(text, str):
@@ -407,7 +517,8 @@ def number_key(text):
         if _COUNT.fullmatch(key) or _ARITHMETIC.fullmatch(key):
             return ""
     else:
-        candidate = _ASK_MATH.sub("", "".join(spoken_clauses(spoken))).translate(_MATH_CHARS)
+        original = "".join(spoken_clauses(spoken)).translate(_MATH_CHARS)
+        candidate = _ASK_MATH.sub("", original)
         if _ARITHMETIC.fullmatch(candidate):
             key = candidate
         elif descending := _DESCENDING.fullmatch(candidate):
@@ -415,21 +526,29 @@ def number_key(text):
             if _SMALL_NUMBERS.get(start, -1) <= _SMALL_NUMBERS.get(end, 100):
                 return ""
             key = f"{prefix}从{start}数到{end}{suffix}"
+        elif not _COUNT.fullmatch(key) and (count := _oral_count(original)):
+            key = count
     # 仅阻断可能拼成整数的控制句，普通画面中列出的编号或保留了小数点的问句照常传递。
-    if split_number(spoken) and (_COUNT.fullmatch(key) or _ARITHMETIC.fullmatch(key)):
+    if (split_number(spoken) or re.search(r"\d\s+\d", spoken)) and (_COUNT.fullmatch(key) or _ARITHMETIC.fullmatch(key)):
         return ""
     return key
 
 
-def count_review_key(text):
-    """只构造原音复听的候选，不能直接作为识别结果或触发数列。"""
+def _review_words(text):
+    """只整理近音。首遍数字可能听错，尚不能用它的跨度否决后面经核实的短区间。"""
     key = re.sub(r"[树术速处處书输竖][到造照]", "数到", number_key(text))
     return key[:-1] + "十" if key.endswith("树") else key
 
 
+def count_review_key(text):
+    """只构造原音复听的短数列候选，不能直接作为识别结果或触发长数列。"""
+    key = _review_words(text)
+    return "" if (match := _COUNT.fullmatch(key)) and not _count_range(match, LONG_COUNT_THRESHOLD) else key
+
+
 def count_hint(first, scores, replay, new_scores, *, corroboration=None):
     """两次 CTC 只为 Whisper 提供复听线索，端点位置、置信和速度约束均在整句上核对。"""
-    left, right = count_review_key(first), count_review_key(replay)
+    left, right = _review_words(first), count_review_key(replay)
     a, b = _COUNT.fullmatch(left), _COUNT.fullmatch(right)
     if (not a or not b or len(scores) != len(left) or len(new_scores) != len(right)
             or not all(0 <= p <= 1 for seq in (scores, new_scores) for p in seq)
@@ -458,7 +577,7 @@ def corroborated_count(text, hint):
     key = count_review_key(text)
     match = _COUNT.fullmatch(hint) if isinstance(hint, str) and len(hint) <= 24 else None
     echo = _COUNT_ECHO.fullmatch(key)
-    if not match or not echo or ("慢" in key) != ("慢" in hint):
+    if not match or not echo or ("慢" in key) != ("慢" in hint) or not _count_range(match, LONG_COUNT_THRESHOLD):
         return ""
     start, end = (_SMALL_NUMBERS.get(value) for value in match.groups())
     first, last = echo.groups()
@@ -467,16 +586,24 @@ def corroborated_count(text, hint):
     return ""
 
 
+def _count_range(match, limit):
+    """只接受合法读数，两端都计入上限。单项零也属于非空区间。"""
+    start, end = (small_number(part) for part in match.groups())
+    if start is None or end is None or abs(end - start) >= limit:
+        return ()
+    step = 1 if start <= end else -1
+    return range(start, end + step, step)
+
+
 def number_answer(text):
     """独立的短数列与两数整算可直接核对。只认 0–99 的明确整数，不求值用户表达式。"""
     key = number_key(text)
     if match := _COUNT.fullmatch(key):
-        start, end = (_SMALL_NUMBERS.get(part) for part in match.groups())
-        if start is None or end is None or abs(end - start) >= 20:
+        numbers = _count_range(match, COUNT_LIMIT)
+        if not numbers:
             return ""
-        step = 1 if start <= end else -1
         separator = "，" if "慢" in key else "、"
-        return separator.join(str(n) for n in range(start, end + step, step)) + "。"
+        return separator.join(map(str, numbers)) + "。"
     expr = _ARITHMETIC.fullmatch(key)
     if not expr:
         return ""
@@ -538,7 +665,8 @@ _REPHRASE = re.compile(
     r"(?:纠正|更正)一下.{1,12}(?:应该|念作|读作|改成|改为|才是).{1,16})$"
 )
 _ORAL_QUESTION = re.compile(
-    r"(?:有何|有啥|有什么)(?:区别|不同|影响|关系|联系|建议|讲究|作用|用处|意义|关联|好处|坏处)|"
+    r"(?:有何|有啥|有什么)(?:区别|差别|差异|不同|影响|关系|联系|建议|讲究|作用|用处|意义|关联|好处|坏处)|"
+    r"(?:哪一?种|什么样的).{0,10}(?:比较|更|最)?(?:方便|合适|适合|实用|好用|划算)[呢呀啊]?$|"
     r"(?:属于|算是?|归入)哪一?[种类科属].{0,12}$|"
     r"(?P<verb>算|应?该|需?要|值|用|会|能|合适|属于)不(?P=verb).{1,18}$|"
     r"(?:会|有|能|可以|应该|适合|属于).{1,16}不[呀啊呢]?$|(?:多久|多长时间|哪里|哪儿|哪一年|何时|何处)[啊呀呢]?$|"
@@ -626,17 +754,24 @@ class PhoneGuard(threading.Event):
         self.topic = "reply"
         self.work_plan = None
         self.receipt_only = self.manual = False
+        self.report_claim = self.report_authorized = None
         self.view_question = self.verified_view = False
         self.visual_parts = ()
         self.frame_permissions = None
         self.view_time = time.monotonic_ns()
         self.awaiting_answer_until = 0.
         self.count_sequence = ""
+        self.long_count = False
         self.number_clips = ()
         self.number_prefix = None
+        self.answer_copy = self.replay_copy = None
         self.number_replayed = 0
         self.product_kind = ""
         self.product_position = ""
+        self.product_question = None
+        self.product_spec = None
+        self.product_detail = ""
+        self.product_speech = ""
         self.brand_requested = self.brand_inflight = False
         self.brand_delivery = None
         self._validity = ()
@@ -677,6 +812,10 @@ class PhoneGuard(threading.Event):
             self.progress.set()
             return None
         return self.progress
+
+    def playback_permissions(self):
+        """仅提供本段绑定的读权限，复述不能继承联网、控制或提交任务的权限。"""
+        return self._validity
 
     def bind_validity(self, predicate):
         """附加同轮设备或授权条件。条件只能读内存标志，不能取锁、访问设备或再次查询这个凭据。"""
