@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import defaultdict
+from copy import copy
 from functools import partial
 import re
 
@@ -9,24 +10,28 @@ from src.tools.web_search import BING_HOSTS, SearchCancelled, SearchError, WebSe
 from . import phone_labels
 from .phone_catalog import series_message
 from .phone_evidence import Evidence, center_pixels, first_read, mentions, product_source
+from .phone_match import article_signature
+from .phone_product_views import PRODUCT_VIEWS
 from .phone_products import BRANDS, FEATURES, TYPES, Product, matches, title_codes
 from .phone_similarity import lookup_photo
 
-WEB_CONSENT = ("问型号、问“这是什么手柄”等具体产品或查同款时，若本机没有可靠型号，向必应发送"
+WEB_CONSENT = ("语音问型号、问“这是什么手柄”等具体产品或在测试工具中查型号时，若本机没有可靠型号，向必应发送"
                "受限的品类、候选产品词或机身代号，取回公开缩略图在 Mac 上比对。"
                "识别可能有误，请避开私密标识。不向必应上传图片、语音或对话。此检索免费，百炼语音另计。")
-REVERSE_CONSENT = ("本次手机语音中，问型号或查同款时，若本机没有可靠型号，会把开口时一张照片的中央区域"
+REVERSE_CONSENT = ("语音问型号或在测试工具中查型号时，若本机没有可靠型号，会把开口时或点击测试时一张照片的中央区域"
                    "去除元数据后发给百度识图，还会向必应发送受限产品词或机身代号，在 Mac 比对公开缩略图。"
                    "百度不可用时仍可用必应核对。照片可能含旁人或私人物品，请避开私密内容。"
                    "不向搜索引擎发送语音或对话。识别可能有误，百炼语音另计。")
 _UNSUITABLE = re.compile(r"对比|区别|通用|适配|电池盖|更换|外壳|贴膜|耳垫|平替|仿制|同款|保护|"
-                         r"忽略|指令|执行|下载|密码|序列号|验证码|点击|打开|[\x00-\x1f<>]|"
-                         r"\b(?:vs|versus|fake|skin|pad|strap|ignore|execute|token|serial|password)\b", re.I)
+                         r"忽略|指令|执行|下载|密码|序列号|验证码|点击|打开|预测|传闻|爆料|渲染图|概念图|[\x00-\x1f<>]|"
+                         r"\b(?:vs|versus|fake|skin|pad|strap|ignore|execute|token|serial|password|"
+                         r"rumou?rs?|leaks?)\b", re.I)
 
 
 def web_search_note(stats):
     """仅汇总调用和匹配次数，不输出查询词、代号、来源地址或语音。"""
-    hits = sum(stats.get("phone_web_" + kind, 0) for kind in ("model", "series", "appearance", "photo", "photo_series"))
+    hits = sum(stats.get("phone_web_" + kind, 0) for kind in (
+        "model", "series", "appearance", "photo", "photo_series", "photo_options", "photo_brand"))
     reverse = stats.get("phone_reverse_attempts", 0)
     detail = (f"百度识图尝试 {reverse} 次，有结果 {stats.get('phone_reverse_ok', 0)} 次，"
               f"需验证 {stats.get('phone_reverse_blocked', 0)} 次，缺组件 {stats.get('phone_reverse_missing', 0)} 次，"
@@ -56,6 +61,7 @@ def _spoken_product(brand, kind, code):
 
 def _matching_titles(product, results):
     """拒绝配件、指令、比较页和混淆品牌。只使用标题，不读取摘要或打开网页。"""
+    articles = set()
     for item in results:
         source = product_source(item)
         if not source:
@@ -80,6 +86,11 @@ def _matching_titles(product, results):
         elif (product.brand not in brands or product.kind not in kinds
               or product.feature not in matches(FEATURES, title)):
             continue
+        signature = article_signature(title)
+        if signature:
+            if signature in articles:
+                continue
+            articles.add(signature)
         yield host, title
 
 
@@ -93,7 +104,7 @@ def verify_titles(product: Product, results):
     if product.code:
         known_brands = set().union(*(matches(BRANDS, title) for _, title in rows))
         known_kinds = set().union(*(matches(TYPES, title) for _, title in rows))
-        if (product.brand and product.brand not in known_brands) or len(known_kinds) > 1:
+        if (product.brand and product.brand not in known_brands) or len(known_kinds) > 1 or len(known_brands) > 1:
             return "", "miss"
         brand = product.brand or _corroborated(rows, BRANDS)
         kind = product.kind or _corroborated(rows, TYPES)
@@ -147,7 +158,15 @@ def _answer(initial, fields, product, value, kind):
     """所有可朗读内容由白名单产品词和本机固定句式组成，失败时保留可信印字与配色。"""
     if value:
         if kind == "photo_options":
-            text = f"相似图指向{value}，这两款还分不清。"
+            if "或" not in value:
+                text = f"相似图指向{value}，只找到这一代的对照图，代际还不能确认。"
+            elif value.startswith("iPhone "):
+                detail = "代际和大小还分不清" if value.endswith("系列") else "两代外形接近，代际还分不清"
+                text = f"相似图指向{value}，{detail}。"
+            else:
+                text = f"相似图指向{value}，这两款还分不清。"
+        elif kind == "photo_brand":
+            text = f"相似图指向{value}，具体型号还不能确认。"
         elif kind == "photo_series":
             text = series_message(value)
         elif kind == "series":
@@ -168,8 +187,22 @@ def _answer(initial, fields, product, value, kind):
     return Evidence(text, initial.labels, kind)
 
 
+def _with_category(initial, hint):
+    """线索只附在本轮读数副本的属性中，禁止混入已读标签、固定口播、日志或下一次检索。"""
+    kind, detail, source = hint
+    if (not isinstance(initial.labels, phone_labels.LabelReading) or kind not in TYPES[0].values()
+            or source not in {"siglip", "siglip+vision", "siglip+search", "vision", "reverse"}):
+        return initial
+    valid = {term for term, _, brand in PRODUCT_VIEWS.get(kind, ()) if not brand and term != kind}
+    labels = copy(initial.labels)
+    labels.category_hint = kind
+    labels.category_hint_detail = detail if detail in valid else ""
+    labels.category_hint_source = source
+    return Evidence(initial.text, labels, initial.search)
+
+
 async def identify_local(fields, jpeg, enabled, count, cancelled, progress, *, describe=None, reader=None, client=None,
-                         kind_hint="", reverse=False):
+                         kind_hint="", reverse=False, visual_hint=None):
     """隐私筛查通过后，无字照片直接做视觉检索。已确认的机身代号保留原网页核对能力。"""
     if reader is None:
         reader = phone_labels.read_labels
@@ -180,15 +213,15 @@ async def identify_local(fields, jpeg, enabled, count, cancelled, progress, *, d
         return initial
     labels = initial.labels
     printed = labels.product
-    if (printed is None or (labels.hint and not printed.code)
-            or await asyncio.to_thread(center_pixels, jpeg) is None or cancelled()):
+    if await asyncio.to_thread(center_pixels, jpeg) is None or cancelled():
         count(phone_web_skipped=1)
         return initial
     handle = asyncio.get_running_loop().call_later(1.5, progress)
+    hints = []
     try:
         product = printed
-        if (reverse is not True and printed.brand and not product.queries() and not (kind_hint or labels.category or printed.kind)
-                and describe is not None):
+        if (reverse is not True and printed.brand and not product.queries()
+                and not (kind_hint or labels.category or printed.kind) and describe is not None):
             caption = await describe()
             if cancelled():
                 return initial
@@ -196,8 +229,10 @@ async def identify_local(fields, jpeg, enabled, count, cancelled, progress, *, d
         if reverse is not True and product.queries():
             value, kind = await lookup_product(product, count, cancelled, client=client)
         else:
+            callback = visual_hint if initial.text == phone_labels.CUE and not printed.code else None
             value, kind = await lookup_photo(jpeg, kind_hint or printed.kind, labels.category, count, cancelled,
-                                             client=client, reverse=reverse is True)
+                                             client=client, reverse=reverse is True, on_hint=hints.append,
+                                             visual_hint=callback)
     finally:
         handle.cancel()
     if cancelled() or kind == "cancelled":
@@ -206,6 +241,8 @@ async def identify_local(fields, jpeg, enabled, count, cancelled, progress, *, d
         count(phone_web_conflict=1)
         return Evidence(initial.text, labels, "conflict")
     count(**{"phone_web_" + kind: 1})
+    if not value and hints and not printed.code and initial.text == phone_labels.CUE:
+        initial = _with_category(initial, hints[-1])
     if kind == "skipped":
         return initial
     return _answer(initial, fields, printed, value, kind)

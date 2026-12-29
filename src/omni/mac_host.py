@@ -7,24 +7,33 @@ import json
 from pathlib import Path
 import sys
 import threading
+import time
 
 from PySide6.QtCore import QCoreApplication, QObject, QProcess, QTimer, Qt, Signal
 
 from src.brain.model_config import BRAIN_LABELS, CLOUD_MODELS, MODEL
+from src.utils.config import phone_tools_notice
 from . import bailian_voice
 from .backend_control import BackendController, load_profile, save_profile
 from .bailian_config import BailianConfig
 from .desktop_runtime import DesktopRuntime, phone_notices
 from .gateway_client import ROOT
 from .dialogue import voice_event, voice_notice
+from .workbench_state import PREVIEW_TIMEOUT, TASK_NOTICES, phone_test_status, request_view_test, task_action, task_snapshot
 
 
-def settings_for_start(config, changes, selected, consent, image_consent=False, web_consent=False, reverse_consent=False):
+def settings_for_start(config, changes, selected, consent, image_consent=False, web_consent=False,
+                       reverse_consent=False, *, brand_consent=False, brand_mode=None,
+                       tools_consent=False, tools_brain=None, vision_review_consent=False):
     """以运行时实际授权的型号为准，拒绝使用过期界面状态启动云端会话。"""
     allowed = set(asdict(config)) - {'brain_model', 'gateway_consent_devices', 'bailian_consent',
-                                     'image_search_consent', 'web_search_consent', 'reverse_search_consent', 'omni_enabled'}
+                                     'image_search_consent', 'web_search_consent', 'reverse_search_consent',
+                                     'brand_search_consent', 'phone_tools_consent', 'phone_vision_review', 'omni_enabled'}
     values = {key: value for key, value in changes.items() if key in allowed}
-    cfg = replace(config, **values, brain_model=selected, gateway_consent_devices=True, bailian_consent=False)
+    cfg = replace(config, **values, brain_model=selected, gateway_consent_devices=True, bailian_consent=False,
+                  phone_vision_review=vision_review_consent)
+    # 新版工作台选用 USB 时会显式设置视频。先校验，不能替伪造或过期的复核请求补权限。
+    cfg.validate_phone_vision_review()
     if cfg.gateway_phone_usb:
         cfg.gateway_input_device = None
         cfg.omni_video_enabled = True
@@ -33,7 +42,17 @@ def settings_for_start(config, changes, selected, consent, image_consent=False, 
     cfg.image_search_consent = cfg.phone_image_search is True and image_consent is True
     cfg.web_search_consent = cfg.phone_web_search is True and web_consent is True
     cfg.reverse_search_consent = cfg.phone_reverse_search is True and reverse_consent is True
+    approved = {"web": cfg.web_search_consent, "reverse": cfg.reverse_search_consent,
+                "image": cfg.image_search_consent}
+    if type(brand_consent) is not bool or (brand_consent and (
+            not isinstance(brand_mode, str) or not approved.get(brand_mode))):
+        raise ValueError('请为本次检索方式重新确认品牌核对')
+    cfg.brand_search_consent = brand_consent
     cfg.validate_phone_search()
+    cfg.phone_tools_consent = tools_consent is True
+    cfg.validate_phone_tools()
+    if cfg.phone_tools and tools_brain != selected:
+        raise ValueError('任务大脑已变化，请重新确认本次手机语音任务')
     if cfg.omni_backend == 'bailian':
         if consent is not True:
             raise ValueError('需确认本次音画传输')
@@ -69,34 +88,6 @@ def checked_docs(manager, identifier, selected=None):
     return base64.b64encode(data).decode('ascii')
 
 
-def task_action(manager, message):
-    """按稳定编号处理任务控制，批准时再次核对界面实际展示过的动作摘要。"""
-    identifier, action = message['id'], message['action']
-    if action in {'pause', 'cancel'}:
-        manager.control(identifier, action)
-    elif action == 'resume':
-        manager.resume(identifier)
-    elif action == 'extend':
-        manager.resume(identifier, extra_seconds=1800, extra_calls=120)
-    elif action == 'supplement':
-        manager.resume(identifier, inputs={'files': message.get('files', [])}, note=message['note'],
-                       refresh=message.get('refresh') is True, reviewed=message.get('reviewed') is True)
-    elif action == 'approve':
-        with manager.lock:
-            request = manager.records[identifier].get('action_request')
-            if not request or request['digest'] != message.get('digest'):
-                raise ValueError('操作已变化，请重新核对')
-            manager.approve_action(identifier)
-    elif action == 'prioritize':
-        manager.prioritize(identifier)
-    elif action == 'delete':
-        manager.delete(identifier)
-    elif action == 'stopActions':
-        manager.stop_computer_actions()
-    else:
-        raise ValueError('不支持的任务操作')
-
-
 class MacHost(QObject):
     """复用桌面运行时和后端控制器，SwiftUI 独占窗口、菜单、输入和绘制。"""
 
@@ -106,7 +97,9 @@ class MacHost(QObject):
         """只建立本机管线，不读密钥、不申请设备权限。"""
         super().__init__()
         self.config = replace(config, brain_model=MODEL, bailian_consent=False,
-                              image_search_consent=False, web_search_consent=False, reverse_search_consent=False)
+                              image_search_consent=False, web_search_consent=False, reverse_search_consent=False,
+                              brand_search_consent=False, phone_tools=False, phone_tools_consent=False,
+                              phone_vision_review=False)
         self.profile = load_profile()
         self.runtime = DesktopRuntime(on_state_change=lambda running: self.event.emit('_running', running))
         self.runtime.brain_url = config.gateway_brain_url
@@ -124,6 +117,7 @@ class MacHost(QObject):
         self.process.finished.connect(self.shutdown)
         self.event.connect(self.dispatch, Qt.QueuedConnection)
         self.worker = ThreadPoolExecutor(1, thread_name_prefix='mac-commands')
+        self.controls = ThreadPoolExecutor(1, thread_name_prefix='mac-task-controls')
         self.encoder = ThreadPoolExecutor(1, thread_name_prefix='mac-preview')
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.update)
@@ -134,6 +128,8 @@ class MacHost(QObject):
         self.closing = self.closed = self.stop_backend = self.encoding = False
         self.tick = 0
         self.last_view = self.last_state = None
+        self.last_overview = {}
+        self.preview_at = self.frame_started = None
 
     def run(self, executable):
         """启动原生子进程，启动失败时关闭后端控制器并报告，避免两个窗口并发控制设备。"""
@@ -185,6 +181,7 @@ class MacHost(QObject):
                     self.send('quitFailed')
                 return
             self.phase = 'idle'
+            self.config = replace(self.config, phone_vision_review=False)
             self.send('clearVideo')
             if self.closing:
                 if not self.runtime.application_closing.is_set():
@@ -200,8 +197,15 @@ class MacHost(QObject):
         elif kind == '_frame':
             self.encoding = False
             client, image = data
-            if image and self.phase == 'live' and self.runtime.omni_client is client and self.runtime.state == 'ready':
+            started, self.frame_started = self.frame_started, None
+            if not self.preview_live() or self.runtime.omni_client is not client or started is None:
+                return
+            if image and time.monotonic() - started < PREVIEW_TIMEOUT:
+                self.preview_at = started
                 self.send('frame', image)
+            elif self.config.gateway_phone_usb:
+                # 手机采集端已将超时旧图置空，不能再叠加一次界面等待时间。
+                self.clear_preview()
         else:
             self.send(kind, data)
 
@@ -220,6 +224,10 @@ class MacHost(QObject):
             return
         if state.startswith('memory_') and not detail.get('answer'):
             return
+        if detail.get('managed') and detail.get('task_id') and not detail.get('website'):
+            if state in TASK_NOTICES:
+                self.event.emit('notice', TASK_NOTICES[state])
+            return
         self.event.emit('taskEvent', {'state': state, 'name': detail.get('name', ''),
                         'answer': detail.get('answer') or detail.get('code') or '',
                         'output': str(detail.get('output', ''))[:2000], 'path': detail.get('path')})
@@ -230,16 +238,29 @@ class MacHost(QObject):
         if self.closing:
             return
         if cmd == 'hello':
-            self.send('setup', {'config': asdict(self.config), 'profile': self.profile, 'models': BRAIN_LABELS,
-                                'phoneNotices': phone_notices()})
+            snapshot = asdict(replace(self.config, brand_search_consent=False, phone_vision_review=False,
+                                      phone_tools=False, phone_tools_consent=False))
+            notices = {voice: {model: phone_tools_notice(model, voice) for model in BRAIN_LABELS}
+                       for voice in ('gateway', 'bailian')}
+            self.send('setup', {'config': snapshot, 'profile': self.profile, 'models': BRAIN_LABELS,
+                                'phoneNotices': phone_notices(), 'phoneToolsNotices': notices})
             self.worker.submit(self.background, {'cmd': 'restore'})
         elif cmd == 'quit':
             self.shutdown()
         elif cmd == 'page':
+            if msg['page'] not in {'home', 'tasks', 'memory', 'settings', 'logs', 'hidden'}:
+                raise ValueError('无法识别这个工作台页面')
+            if self.page == msg['page']:
+                return
             self.page = msg['page']
             self.last_view = None
+            if self.page != 'home':
+                self.clear_preview()
             if self.page == 'memory':
                 self.worker.submit(self.background, {'cmd': 'loadMemory'})
+        elif cmd == 'testPhoneView':
+            self.send('notice', request_view_test(self.runtime, self.config, msg.get('kind'),
+                                                 self.preview_live(), self.fresh_preview()))
         elif cmd == 'backend':
             if self.backend.owned:
                 if self.phase == 'idle' or self.config.omni_backend == 'bailian':
@@ -251,8 +272,9 @@ class MacHost(QObject):
                 self.backend.start(self.profile)
         elif cmd == 'stop':
             self.stop()
-        elif cmd == 'cancel':
-            self.worker.submit(self.background, msg)
+        elif cmd in {'cancel', 'control'}:
+            # 控制请求保持顺序，不排在记忆更新、文档导出和设备枚举之后。
+            self.controls.submit(self.background, msg)
         elif cmd == 'website':
             if not self.runtime.choose_website(msg['token'], msg['index']):
                 raise ValueError('候选已失效，请重新说出网址')
@@ -265,7 +287,7 @@ class MacHost(QObject):
             if self.voice_busy:
                 raise ValueError('请等待音色操作完成')
             self.configure(cmd, msg)
-        elif cmd in {'submit', 'control', 'docs', 'memory', 'devices'}:
+        elif cmd in {'submit', 'docs', 'memory', 'devices'}:
             if cmd == 'submit':
                 if msg.get('model') != self.runtime.brain_model:
                     raise ValueError('任务模型已变化，请重新核对')
@@ -304,7 +326,10 @@ class MacHost(QObject):
         elif cmd == 'start':
             cfg = settings_for_start(self.config, msg['config'], self.runtime.brain_model, msg.get('consent'),
                                      image_consent=msg.get('imageConsent'), web_consent=msg.get('webConsent'),
-                                     reverse_consent=msg.get('reverseConsent'))
+                                     brand_consent=msg.get('brandConsent', False), brand_mode=msg.get('brandMode'),
+                                     reverse_consent=msg.get('reverseConsent'), tools_consent=msg.get('toolsConsent'),
+                                     tools_brain=msg.get('toolsBrain'),
+                                     vision_review_consent=msg.get('visionReviewConsent', False))
             if cfg.omni_backend == 'gateway' and self.backend.state not in {'ready', 'external'}:
                 raise ValueError('请先启动本地后端并等待就绪')
             if cfg.omni_video_enabled and not cfg.gateway_phone_usb:
@@ -312,6 +337,8 @@ class MacHost(QObject):
                 request_camera_permission(cfg.gateway_camera)
             self.config = cfg
             self.phase = 'starting'
+            # 先确认本次参数已锁定，极快的失败或停止也不能让两次 idle 状态吞掉启动回执。
+            self.update()
             self.start_thread = threading.Thread(target=self.start, daemon=True, name='mac-voice-start')
             self.start_thread.start()
 
@@ -332,7 +359,7 @@ class MacHost(QObject):
             cmd = msg['cmd']
             if cmd == 'restore':
                 self.runtime.start_tasks()
-            elif cmd == 'loadMemory':
+            elif cmd == 'loadMemory' and self.page == 'memory' and not self.closing:
                 self.runtime.start_memory()
             elif cmd == 'devices':
                 import sounddevice as sd
@@ -355,8 +382,11 @@ class MacHost(QObject):
                     self.runtime.set_task_inputs(inputs)
                 self.event.emit('submitted', text)
             elif cmd == 'control':
-                task_action(self.runtime.start_tasks(), msg)
-                self.event.emit('saved', '已处理任务操作')
+                manager = self.runtime.tasks
+                if manager is None or not manager.ready.is_set():
+                    manager = self.runtime.start_tasks()
+                task_action(manager, msg)
+                self.event.emit('notice', '已处理任务操作')
             elif cmd == 'cancel':
                 self.runtime.cancel_task()
             elif cmd == 'docs':
@@ -373,9 +403,13 @@ class MacHost(QObject):
 
     def start(self):
         """后台启动语音，失败时走同一停止和清理流程。"""
+        if self.phase != 'starting' or self.closing:
+            return
         try:
             self.runtime.start(self.config)
         except Exception as error:
+            if self.phase in {'stopping', 'retry'} or self.closing:
+                return
             self.event.emit('error', str(error))
             self.event.emit('_running', False)
 
@@ -384,6 +418,7 @@ class MacHost(QObject):
         if self.phase == 'stopping':
             return
         self.phase = 'stopping'
+        self.clear_preview()
 
         def release():
             """先停止语音并处理启动竞态，关闭程序时再保存持久任务和记忆。"""
@@ -394,6 +429,7 @@ class MacHost(QObject):
                     if self.start_thread.is_alive():
                         raise RuntimeError('语音仍在启动，请稍后重试停止')
                 if self.closing:
+                    self.controls.shutdown(wait=True)
                     self.worker.shutdown(wait=True)
                     self.runtime.close()
                 else:
@@ -414,9 +450,9 @@ class MacHost(QObject):
 
     def encode(self, client):
         """一次只编码一帧本机预览，不保存录像，也不复用云端的发送队列。"""
-        import cv2
         image = None
         try:
+            import cv2
             frame = client.get_latest_frame()
             if frame is not None:
                 ok, data = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 82])
@@ -425,29 +461,58 @@ class MacHost(QObject):
         finally:
             self.event.emit('_frame', (client, image))
 
+    def preview_live(self):
+        """只允许首页读取当前已就绪连接的预览，切页、停止和重连立即失效。"""
+        return (self.page == 'home' and self.phase == 'live' and self.runtime.running
+                and self.runtime.omni_client is not None and self.runtime.state == 'ready'
+                and self.config.omni_video_enabled and not self.closing)
+
+    def fresh_preview(self):
+        """从取帧开始计时，慢编码和丢帧都不能延长一次测试的有效期。"""
+        return self.preview_at is not None and time.monotonic() - self.preview_at < PREVIEW_TIMEOUT
+
+    def clear_preview(self):
+        """移除显示和在途的旧帧，不影响对话记录、任务和待选择网站。"""
+        self.frame_started = None
+        if self.preview_at is not None:
+            self.preview_at = None
+            self.send('frame', '')
+
     def update(self):
         """仅状态变化时通知原生界面，页面不可见时不读取记忆和任务列表。"""
         runtime, client = self.runtime, self.runtime.omni_client
         ctx = runtime.context
-        live = client and self.phase == 'live' and runtime.state == 'ready'
-        if live and self.page == 'home' and self.config.omni_video_enabled and not self.encoding and self.process.bytesToWrite() < 262144:
+        live = client and runtime.running and self.phase == 'live' and runtime.state == 'ready'
+        preview = self.preview_live()
+        if not preview or (self.preview_at is not None and not self.fresh_preview()):
+            self.clear_preview()
+        if preview and not self.encoding and self.process.bytesToWrite() < 262144:
             self.encoding = True
+            self.frame_started = time.monotonic()
             self.encoder.submit(self.encode, client)
-        stats = client.stats() if client else {}
-        seconds = stats.get('audio_blocks_sent', 0) // 10 if self.config.omni_backend == 'bailian' else stats.get('chunks_sent', 0)
-        phone = bool(live and self.config.gateway_phone_usb and callable(getattr(client, "playing_now", None)))
+        home = self.page == 'home' and not self.closing
+        audible = home and live
+        elapsed = getattr(client, 'elapsed_seconds', None)
+        seconds = elapsed() if home and runtime.running and callable(elapsed) else 0
+        phone = bool(audible and self.config.gateway_phone_usb and callable(getattr(client, "playing_now", None)))
+        test_ready, test_hint = phone_test_status(self.config, preview, self.fresh_preview())
         state = dict(phase=self.phase, state=runtime.state, backend=self.backend.state, owned=self.backend.owned,
-                     speaking=client.playing_now() if phone else ctx.is_speaking, thinking=ctx.is_thinking,
-                     listening=phone or ctx.is_listening,
-                     level=min(1, max(0, client.get_latest_mic_level() / .15)) if live else 0, seconds=seconds)
+                     testReady=test_ready, testHint=test_hint,
+                     speaking=client.playing_now() if phone else bool(audible and ctx.is_speaking),
+                     thinking=bool(audible and ctx.is_thinking), listening=phone or bool(audible and ctx.is_listening),
+                     level=min(1, max(0, client.get_latest_mic_level() / .15)) if audible else 0, seconds=seconds)
         if self.last_state != state:
             self.send('state', state)
             self.last_state = state
         self.tick += 1
-        if self.tick % 5 == 0 and not self.closing:
+        if self.tick % 5 == 0 and not self.closing and self.page != 'hidden':
+            overview = runtime.task_overview() if runtime.tasks else {}
+            if self.last_overview != overview:
+                self.last_overview = overview
+                self.send('taskOverview', overview)
             view = None
             if self.page == 'tasks' and runtime.tasks and runtime.tasks.ready.is_set():
-                view = runtime.tasks.list()
+                view = task_snapshot(runtime.tasks)
             elif self.page == 'memory' and runtime.memory:
                 view = runtime.memory.view()
             if view is not None and view != self.last_view:

@@ -15,7 +15,9 @@ from src.brain.lm_studio import BrainCancelled, check_cancelled
 from src.brain.task_runner import TaskResult
 from .boundary import AgentRefused, atomic_json, open_directory, source_diff
 from .cloud import CloudTask, UnavailableOpenClaw
-from .materials import Materials, workbook_bytes
+from .materials import Materials
+from .office_output import table_artifact
+from .phone_delivery import missing_files
 from .profile import ROOT, MODEL
 from .routing import cloud_reason
 from .runner import CACHE, serial_task
@@ -32,7 +34,8 @@ PERSONA = (
     "依次调用工具，最后必须调用finish；该工具只暂存结果，由程序核验交付。"
     "若只需改写指令中给出的短文本，直接调用finish，在answer里按字数和格式只交付所需正文，"
     "不额外加称呼、说明、字数或备选，不另写文件。"
-    "内容较长可分多次write_text追加；表格用write_table生成XLSX。预算12次工具、180秒。"
+    "内容较长可分多次write_text追加。需要表格时用write_table，明确要CSV就写.csv，其他表格用.xlsx。"
+    "只要求分析已有文件时可直接口头回答，不重复导出。预算12次工具、180秒。"
 )
 
 
@@ -80,7 +83,7 @@ class AssistantTools:
         if self.allow_web:
             specs.append(schema("web_search", "公开网络搜索，不传私有资料，最多三次。", {"query": text_spec()}))
         specs += [schema("write_text", "暂存或追加UTF-8文本文件，name只允许文件名。", {"name": text_spec(), "content": text_spec()}),
-                  schema("write_table", "暂存XLSX；rows_json为二维字符串数组的JSON，不执行公式。", {"name": text_spec(), "rows_json": text_spec()})]
+                  schema("write_table", "暂存表格。name 使用 .xlsx 或用户要求的 .csv，rows_json 是含唯一表头的二维数组 JSON。CSV 带 UTF-8 BOM，公式按文字保存。", {"name": text_spec(), "rows_json": text_spec()})]
         return specs
 
     def check(self):
@@ -192,15 +195,18 @@ class AssistantTools:
                 raise AgentRefused("单次文本草稿须为1–6000字节")
             return self._stage(args["name"], args["content"].encode("utf-8"), "txt", append=True)
         if name == "write_table":
-            return self._stage(args["name"], workbook_bytes(json.loads(args["rows_json"])), "xlsx")
+            data, extension = table_artifact(args["name"], json.loads(args["rows_json"]), compact=True)
+            return self._stage(args["name"], data, extension)
         if name == "finish":
             answer = args["answer"].strip()
             citations = [part.strip() for part in args["citations"].split(",") if part.strip()]
             if not answer or len(answer.encode("utf-8")) > 6000 or not set(citations) <= set(self.read_ranges):
                 raise AgentRefused("结果为空、超限或引用未实际读取的资料")
             if args["status"] == "completed":
-                if re.search(r"Excel|xlsx|表格", self.task, re.I) and not any(name.endswith('.xlsx') for name in self.artifacts):
-                    raise AgentRefused("用户要求表格，但尚未生成实际XLSX产物")
+                if not getattr(self, "phone", False):
+                    missing = missing_files(self.task, self.artifacts, formats={".csv", ".xlsx"})
+                    if missing:
+                        raise AgentRefused(missing)
                 material_request = re.search(r'(?:读取|提取|总结|汇总|整理|比较|对比).*(?:文件|附件|聊天|群.*消息|资料|这段|这份)', self.task)
                 needs_evidence = bool(self.materials.inventory()) or bool(material_request) or any(
                     spec["function"]["name"] in {"read_wechat", "system_state", "web_search"} for spec in self.schemas())

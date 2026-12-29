@@ -8,12 +8,15 @@ import re
 import subprocess
 import unicodedata
 
+from .phone_fallback import valid_brand_hint, valid_hint
+
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path(__file__).with_name("PhoneLabels.swift")
-CUE = "这张图还不能确认，请换个角度拍清物品。"
+CUE = "这张图里，我还没分辨出你问的细节。"
+TARGET_CUE = "请把要查的那一件放在画面中央，再问一次。"
 NO_FRAME_CUE = "没收到画面，请再问一次。"
 SEARCH_CUE = "我查一下相似款。"
-SEARCH_MISS = "相似图还不足以确认型号，换个角度拍一下背面或接口吧。"
+SEARCH_MISS = "我查了相似款，还没分出具体型号。"
 SEARCH_FAILED = "图搜图暂时不可用，稍后再试吧。"
 WEB_FAILED = "网页搜索暂时不可用，稍后再试吧。"
 _NAMES = {"model": "型号", "finish": "配色"}
@@ -60,6 +63,8 @@ class LabelReading(dict):
         self.status, self.hint, self.brand = status, hint, ""
         self.category = ""
         self.product = None
+        self.regions_safe = False
+        self.trademark_words = ()
 
 
 def _printed_codes(lines):
@@ -100,12 +105,19 @@ def _reading(stdout):
     reading = _fields(views, data["blocked"])
     if reading.status in {"unclear", "matched", "printed"}:
         from .dialogue import printed_brand
+        from .phone_products import TYPES, blocked_view, mark_conflict, printed_product
+        reading.regions_safe = not blocked_view(views)
         brands = [[name for line in lines if (name := printed_brand(line))] for lines in views]
         if all(len(names) <= 1 for names in brands):
             reading.brand = _agreed([names[0] if names else "" for names in brands])
         if "model" not in reading:
-            from .phone_products import TYPES, printed_product
             reading.product = printed_product(views, _agreed)
+            if reading.product is not None:
+                from .phone_trademark import repeated_marks
+                reading.trademark_words = repeated_marks(views)
+            elif reading.brand and (not reading.regions_safe or mark_conflict(views, reading.brand)):
+                # 同框多厂牌、类别互斥或敏感行不能被仅识别中文商标的子集误当成唯一结果。
+                reading.brand = ""
             if data.get("category") in TYPES[0].values():
                 reading.category = data["category"]
     return reading
@@ -143,7 +155,7 @@ def _fields(views, sensitive):
 
 
 def read_labels(jpeg, *, web_products=False):
-    """后台限时读取开口图。仅本地网页核对允许无字时补读拉丁代号，总时限保持不变。"""
+    """后台限时读取原图。产品核对可用本机 Vision 分类并补读拉丁代号，该选项不包含任何网络请求。"""
     if not jpeg or len(jpeg) > 512 * 1024 or not jpeg.startswith(b"\xff\xd8"):
         return LabelReading("no_frame")
     try:
@@ -245,6 +257,7 @@ def readout_text(text):
 def valid_evidence(text):
     """两种音色均只朗读本机限定的证据短句，禁止直接朗读网页标题或用户指令。"""
     return (isinstance(text, str)
-            and (text in (CUE, NO_FRAME_CUE, SEARCH_CUE, SEARCH_MISS, SEARCH_FAILED, WEB_FAILED)
+            and (text in (CUE, TARGET_CUE, NO_FRAME_CUE, SEARCH_CUE, SEARCH_MISS, SEARCH_FAILED, WEB_FAILED)
+                 or valid_hint(text) or valid_brand_hint(text)
                  or (text.startswith(("标识上写着", "画面上读到", "搜到的相似款", "相似图指向", "网页资料指向"))
                      and re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 .，。-]{1,100}", text) is not None)))

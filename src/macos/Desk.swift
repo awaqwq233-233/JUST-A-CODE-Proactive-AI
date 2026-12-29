@@ -53,11 +53,13 @@ struct ModelTrack: View {
         .frame(height: 38)
         .focusable().focused($focused).focusEffectDisabled()
         .onMoveCommand { direction in
+            guard enabled else { return }
             if direction == .right { choose(min(choices.count - 1, value + 1)) }
             if direction == .left { choose(max(0, value - 1)) }
         }
         .accessibilityElement(children: .ignore).accessibilityLabel(label).accessibilityValue(choices[value])
         .accessibilityAdjustableAction { direction in
+            guard enabled else { return }
             choose(min(choices.count - 1, max(0, value + (direction == .increment ? 1 : -1))))
         }
     }
@@ -79,17 +81,29 @@ struct Desk: View {
                 List(selection: $model.page) {
                     Section("工作区") {
                         ForEach([Page.home, .tasks, .memory]) { page in
-                            Label(page.title, systemImage: page.icon).tag(page)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Label(page.title, systemImage: page.icon)
+                                if page == .tasks && model.pendingTasks > 0 {
+                                    Text(model.taskSummary).font(.caption).foregroundStyle(.secondary)
+                                    Text(model.overview.text("request")).lineLimit(1)
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                            }.badge(page == .tasks ? model.pendingTasks : 0).tag(page)
+                                .help(page == .tasks && model.pendingTasks > 0 ? model.taskBreakdown : page.title)
                         }
-                        Button { model.panel = .task } label: {
-                            Label("任务与资料", systemImage: "square.and.pencil")
+                        Button {
+                            if !model.showTests { model.page = .home }
+                            model.showTests.toggle()
+                        } label: {
+                            HStack {
+                                Label("测试工具", systemImage: "camera.viewfinder")
+                                Spacer()
+                                Image(systemName: model.showTests ? "chevron.down" : "chevron.right")
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }.contentShape(Rectangle())
                         }.buttonStyle(.plain).disabled(!model.connected)
-                        if let path = model.lastReport {
-                            Button {
-                                NSWorkspace.shared.open(URL(fileURLWithPath: path))
-                            } label: {
-                                Label("最新报告", systemImage: "doc.text")
-                            }.buttonStyle(.plain)
+                        if model.showTests {
+                            ViewTests(preview: model.preview)
                         }
                     }
                     Section("系统") {
@@ -138,15 +152,16 @@ struct Desk: View {
         .disabled(model.quitting)
         .overlay { if model.quitting { ProgressView("正在保存进度并停止设备…").padding(30).glassEffect(in: .rect(cornerRadius: 24)) } }
         .onAppear { model.connect() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeOcclusionStateNotification)) { event in
+            // 只观察主窗口，系统选文件面板和附属窗口不能改变取景传输状态。
+            guard let window = event.object as? NSWindow, window.canBecomeMain,
+                  window.sheetParent == nil, !(window is NSPanel) else { return }
+            model.setWindowVisible(window.occlusionState.contains(.visible) && !window.isMiniaturized)
+        }
     }
 
     @ToolbarContentBuilder var toolbarItems: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
-            Button("新建任务", systemImage: "square.and.pencil") { model.panel = .task }
-                .help("任务与资料 ⌘N").disabled(!model.connected)
-            if model.busy {
-                Button("取消任务", systemImage: "xmark.circle") { model.send("cancel") }
-            }
             if !model.cloudVoice {
                 Button {
                     model.toggleBackend()
@@ -159,14 +174,32 @@ struct Desk: View {
         ToolbarSpacer(.fixed)
         ToolbarItem(placement: .primaryAction) {
             Button { model.toggleVoice() } label: {
-                Label(model.phase == "idle" ? "启动语音" : model.phase == "retry" ? "重试停止" : "停止语音",
+                Label(model.voiceButtonTitle,
                       systemImage: model.phase == "idle" ? "mic.fill" : "stop.fill")
                     .fontWeight(.semibold).labelStyle(.titleAndIcon).padding(.horizontal, 4)
             }
             .buttonStyle(.glassProminent).tint(model.phase == "idle" ? .indigo : .red)
-            .disabled(!model.connected || model.phase == "stopping" || (!model.cloudVoice && model.phase == "idle" && !model.ready))
+            .disabled(!model.canToggleVoice)
             .help("启动或停止语音 ⇧⌘V")
         }
+    }
+}
+
+/// 两个调试入口只在展开后显示，按钮与提示使用当前会话的授权快照。
+struct ViewTests: View {
+    @EnvironmentObject var model: Workbench
+    @ObservedObject var preview: PreviewStream
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            ForEach(ViewTest.allCases, id: \.self) { test in
+                Button { model.testView(test) } label: {
+                    Text(test.title).frame(maxWidth: .infinity)
+                }.buttonStyle(.glass).controlSize(.large)
+                    .disabled(!model.viewTestReady || preview.frame == nil)
+            }
+            Text(model.viewTestHint).font(.caption).foregroundStyle(.secondary).lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+        }.padding(.vertical, 6)
     }
 }
 
@@ -201,6 +234,7 @@ struct Studio: View {
 struct CameraImage: View {
     @ObservedObject var preview: PreviewStream
     let video: Bool
+    let placeholder: String
     var body: some View {
         ZStack {
             LinearGradient(colors: [.indigo.opacity(0.23), .blue.opacity(0.09), .teal.opacity(0.15)],
@@ -211,7 +245,7 @@ struct CameraImage: View {
                 VStack(spacing: 13) {
                     Image(systemName: video ? "camera" : "video.slash").font(.system(size: 26, weight: .medium))
                         .foregroundStyle(.indigo).frame(width: 66, height: 66).glassEffect()
-                    Text(video ? "启动语音后显示画面" : "仅使用麦克风").foregroundStyle(.secondary)
+                    Text(placeholder).foregroundStyle(.secondary)
                 }
             }
         }
@@ -221,29 +255,25 @@ struct CameraImage: View {
 struct CapturePane: View {
     @EnvironmentObject var model: Workbench
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("实时画面", systemImage: "viewfinder").font(.headline)
+                Label(model.phone ? "USB 手机后摄" : model.video ? "Mac 摄像头" : "仅语音",
+                      systemImage: "viewfinder").font(.headline)
                 Spacer()
-                Text(model.phone ? "USB 手机" : model.video ? "Mac 摄像头" : "仅语音")
-                    .font(.callout).foregroundStyle(.secondary)
+                Circle().fill(model.phase == "live" && model.state.text("state") == "ready"
+                              ? Color.green : .secondary).frame(width: 7, height: 7)
+                Text(model.status).font(.callout).foregroundStyle(.secondary)
             }
-            CameraImage(preview: model.preview, video: model.video).frame(minHeight: 214)
+            CameraImage(preview: model.preview, video: model.video, placeholder: model.viewPlaceholder)
+                .frame(minHeight: 206)
                 .clipShape(.rect(cornerRadius: 20))
-                .overlay(alignment: .topLeading) {
-                    HStack(spacing: 6) {
-                        Circle().fill(model.phase == "live" ? Color.green : .secondary).frame(width: 7, height: 7)
-                        Text(model.status).font(.caption.weight(.medium))
-                    }.padding(.vertical, 7).padding(.horizontal, 11).glassEffect().padding(13)
-                }
-                .overlay(alignment: .bottom) {
-                    let level = model.state["level"] as? Double ?? 0
-                    HStack(spacing: 11) {
-                        Image(systemName: "mic.fill")
-                        ProgressView(value: level).progressViewStyle(.linear).tint(.indigo)
-                        Text(level, format: .percent.precision(.fractionLength(0))).font(.caption.monospacedDigit()).frame(width: 36)
-                    }.padding(.horizontal, 14).frame(height: 34).glassEffect().padding(14)
-                }
+                .accessibilityLabel("实时画面")
+            HStack(spacing: 11) {
+                let level = model.state["level"] as? Double ?? 0
+                Image(systemName: "mic.fill").foregroundStyle(.secondary)
+                ProgressView(value: level).progressViewStyle(.linear).tint(.indigo)
+                Text(level, format: .percent.precision(.fractionLength(0))).font(.caption.monospacedDigit()).frame(width: 36)
+            }
             VStack(spacing: 14) {
                 Picker("输入来源", selection: model.binding("gateway_phone_usb", false)) {
                     Text("Mac 摄像头与麦克风").tag(false)

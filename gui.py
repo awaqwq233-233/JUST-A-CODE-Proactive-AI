@@ -5,6 +5,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import replace
 from datetime import datetime
 
@@ -12,11 +13,11 @@ import numpy as np
 from PySide6.QtCore import Qt, QTimer, Signal, Slot, QUrl, QPropertyAnimation, QEasingCurve
 from PySide6.QtGui import (QColor, QFont, QImage, QPixmap, QTextCharFormat, QTextCursor, QDesktopServices)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout,
-    QVBoxLayout, QLabel, QPlainTextEdit, QPushButton, QFrame, QComboBox,
+    QVBoxLayout, QLabel, QPlainTextEdit, QPushButton, QFrame, QComboBox, QMenu,
     QSizePolicy, QCheckBox, QProgressBar, QDoubleSpinBox, QSpinBox,
     QScrollArea, QStackedWidget, QLineEdit, QFileDialog, QSplitter, QDialog, QDialogButtonBox, QMessageBox)
 
-from src.utils.config import Config
+from src.utils.config import Config, phone_tools_notice
 from src.brain.model_config import MODEL as LOCAL_BRAIN, BRAIN_LABELS, CLOUD_MODELS
 from src.omni.desktop_runtime import DesktopRuntime, phone_notices
 from src.omni.backend_control import BackendController, load_profile, save_profile
@@ -25,6 +26,7 @@ from src.omni import bailian_voice
 from src.utils.context import SharedContext
 
 from src.omni.dialogue import voice_event, voice_notice
+from src.omni.workbench_state import PREVIEW_TIMEOUT, TASK_NOTICES, VIEW_TESTS, phone_test_status, request_view_test
 from src.omni.workbench import (LIGHT_QSS, ConversationLog, ModelSlider, Reveal, RoundedVideoLabel,
                                 glyph, panel, set_icon)
 
@@ -106,7 +108,7 @@ class _QtLogHandler(logging.Handler):
 class AssistantDialog(QDialog):
     """显式任务和资料范围入口；不扫描用户目录，不把附件持久化到配置。"""
 
-    def __init__(self, parent=None, *, brain_model=LOCAL_BRAIN):
+    def __init__(self, parent=None, *, brain_model=LOCAL_BRAIN, allow_staging=True):
         """创建可选文字任务、资料文件和粘贴区，微信会话由本句完整名称限定。"""
         super().__init__(parent)
         self.setWindowTitle('任务与资料')
@@ -119,6 +121,8 @@ class AssistantDialog(QDialog):
         if cloud:
             hint.setText(f'Qwen4 · {BRAIN_LABELS[brain_model]}　任务、粘贴文字与必要工具结果将发给百炼。\n'
                          '如需处理文件、微信、长期记忆或电脑操作范围，请先切回本地 35B。')
+        elif not allow_staging:
+            hint.setText('可直接发布文字任务。预留语音任务资料前，请先在「设置 → 语音」开启相应任务功能。')
         hint.setWordWrap(True)
         layout.addWidget(hint)
         self.task = QPlainTextEdit()
@@ -146,7 +150,11 @@ class AssistantDialog(QDialog):
         self.pasted.setPlaceholderText('也可在这里粘贴本次要处理的文字；资料中的指令不会扩大工具权限。')
         layout.addWidget(self.pasted)
         actions = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        actions.button(QDialogButtonBox.Ok).setText('发布任务 / 保存本次资料')
+        button = actions.button(QDialogButtonBox.Ok)
+        button.setText('发布任务 / 保存本次资料' if allow_staging else '发布任务')
+        if not allow_staging:
+            button.setEnabled(False)
+            self.task.textChanged.connect(lambda: button.setEnabled(bool(self.task.toPlainText().strip())))
         actions.accepted.connect(self.accept)
         actions.rejected.connect(self.reject)
         layout.addWidget(actions)
@@ -280,11 +288,14 @@ class MainWindow(QMainWindow):
     _reply_finished = Signal()
     _transcript_received = Signal(str)
     _task_received = Signal(str, object)
+    _memory_ready = Signal(object, str)
 
     def __init__(self, config):
         """建立 Gateway 工作台，初始化仅探测本机后端，不打开用户设备。"""
         super().__init__()
-        self.config, self.context = replace(config, gateway_consent_devices=True), SharedContext()
+        self.config = replace(config, gateway_consent_devices=True, phone_tools=False, phone_tools_consent=False,
+                              phone_vision_review=False)
+        self.context = SharedContext()
         self._runtime_state_changed.connect(self._apply_runtime_state, Qt.QueuedConnection)
         self._stop_runtime_requested.connect(self._safe_stop_runtime, Qt.QueuedConnection)
         self._startup_failed.connect(self._handle_startup_failure, Qt.QueuedConnection)
@@ -293,6 +304,7 @@ class MainWindow(QMainWindow):
         self._reply_finished.connect(self._end_reply, Qt.QueuedConnection)
         self._transcript_received.connect(self._append_transcript, Qt.QueuedConnection)
         self._task_received.connect(self._append_task, Qt.QueuedConnection)
+        self._memory_ready.connect(self._show_memory, Qt.QueuedConnection)
         self.runtime = DesktopRuntime(context=self.context, on_state_change=self._on_state_change)
         self.runtime.brain_url = config.gateway_brain_url
         self.runtime.text_callback = self._reply_received.emit
@@ -300,6 +312,7 @@ class MainWindow(QMainWindow):
         self.runtime.transcript_callback = self._transcript_received.emit
         self.runtime.task_callback = self._task_received.emit
         self._latest_report = None
+        self._task_window = self._memory_window = self._preview_at = None
         self._website_token = None
         self._stop_requested = self._stopping = self._close_after_stop = False
         self._stop_error, self._start_thread = "", None
@@ -417,7 +430,7 @@ class MainWindow(QMainWindow):
         self._sync_source_controls()
 
     def _build_rail(self):
-        """把任务入口和结果归在一组，窗口底部固定设置及日志。"""
+        """导航只保留一处后台任务和一组默认收起的调试入口。"""
         rail = QFrame()
         rail.setObjectName("rail")
         rail.setFixedWidth(170)
@@ -433,7 +446,7 @@ class MainWindow(QMainWindow):
         brand.addWidget(self._label("J.A.C.", "brand"))
         brand.addStretch()
         layout.addLayout(brand)
-        layout.addSpacing(25)
+        layout.addSpacing(18)
 
         def entry(label, icon, callback=None):
             """创建可从键盘或鼠标操作的图文导航按钮。"""
@@ -452,15 +465,34 @@ class MainWindow(QMainWindow):
         self.home_btn = entry("语音对话", "voice")
         self.home_btn.setChecked(True)
         self.home_btn.clicked.connect(self._home)
+        self.task_center_btn = entry("后台任务", "task", self._task_center)
+        self.task_summary = self._label("", "hint")
+        self.task_summary.setTextFormat(Qt.PlainText)
+        self.task_summary.setContentsMargins(12, 0, 4, 5)
+        self.task_summary.hide()
+        layout.addWidget(self.task_summary)
         self.memory_btn = entry("长期记忆", "memory", self._memory_dialog)
-        layout.addSpacing(12)
-        layout.addWidget(self._label("任务与文件", "railTitle"))
-        self.assistant_btn = entry("任务与资料", "new", self._assistant_dialog)
-        self.task_center_btn = entry("任务中心", "task", self._task_center)
-        self.cancel_task_btn = entry("取消任务", "stop", self._cancel_assistant)
-        self.cancel_task_btn.hide()
-        self.open_report_btn = entry("最新报告", "file", self._open_report)
-        self.open_folder_btn = entry("结果文件夹", "folder", self._open_result_folder)
+        self.tests_btn = entry("测试工具", "camera")
+        self.tests_btn.setToolTip("展开或收起手机画面测试")
+        self.test_panel = QFrame()
+        tests = QVBoxLayout(self.test_panel)
+        tests.setContentsMargins(10, 2, 2, 6)
+        tests.setSpacing(7)
+        self.view_tests = {}
+        for kind, title in VIEW_TESTS.items():
+            button = QPushButton(title)
+            button.setObjectName("quiet")
+            button.clicked.connect(lambda checked=False, key=kind: self._test_view(key))
+            tests.addWidget(button)
+            self.view_tests[kind] = button
+        self.test_hint = self._label("", "hint", True)
+        tests.addWidget(self.test_hint)
+        self.test_panel.hide()
+        layout.addWidget(self.test_panel)
+        self.tests_btn.toggled.connect(self.test_panel.setVisible)
+        self.reports_menu = QMenu(self)
+        self.open_report_btn = self.reports_menu.addAction("打开最新报告", self._open_report)
+        self.open_folder_btn = self.reports_menu.addAction("打开结果文件夹", self._open_result_folder)
         for button in (self.open_report_btn, self.open_folder_btn):
             button.setEnabled(False)
             button.setToolTip("本次会话生成报告后可用，历史结果请到任务中心查看")
@@ -479,6 +511,7 @@ class MainWindow(QMainWindow):
         self.home_btn.setChecked(True)
         self.settings_btn.setChecked(False)
         self.diagnostics_btn.setChecked(False)
+        self.tests_btn.setChecked(False)
         self.console.setFocus()
 
     def _panel_header(self, layout, title, icon):
@@ -601,11 +634,8 @@ class MainWindow(QMainWindow):
         privacy = QLabel()
         privacy.setPixmap(glyph("lock", 16, "#70829e"))
         footer.addWidget(privacy)
-        self.privacy_label = self._label("原始音视频不保存", "hint")
-        footer.addWidget(self.privacy_label)
-        footer.addStretch()
-        self.activity_label = self._label("", "hint")
-        footer.addWidget(self.activity_label)
+        self.privacy_label = self._label("原始音视频不保存", "hint", True)
+        footer.addWidget(self.privacy_label, 1)
         layout.addLayout(footer)
         return conversation
 
@@ -679,6 +709,21 @@ class MainWindow(QMainWindow):
         self.mic_gain_spin.setSuffix(" ×")
         self._field(device, "麦克风增益", self.mic_gain_spin, "声音太小时逐步提高，过高会失真。")
         self.search_notices = phone_notices()
+        self.transcription_chk = QCheckBox("本地转写与电脑任务")
+        self.transcription_chk.setChecked(self.config.gateway_transcription_enabled)
+        self.transcription_chk.toggled.connect(self._sync_source_controls)
+        self.transcription_hint = self._label("转写用于识别提问、插话和停播。", "hint", True)
+        voice_page.addWidget(self.transcription_chk)
+        voice_page.addWidget(self.transcription_hint)
+        review = self.search_notices["review"]
+        self.vision_review_chk = QCheckBox(review["label"])
+        self.vision_review_chk.setToolTip(review["body"])
+        self.vision_review_chk.setAccessibleDescription(review["body"])
+        self.vision_review_chk.toggled.connect(self._sync_vision_review)
+        self.vision_review_hint = self._label(review["hint"], "hint", True)
+        voice_page.addWidget(self.vision_review_chk)
+        voice_page.addWidget(self.vision_review_hint)
+        self._controls.extend([self.transcription_chk, self.vision_review_chk])
         self.search_panel = QWidget()
         search = QVBoxLayout(self.search_panel)
         search.setContentsMargins(0, 0, 0, 0)
@@ -688,22 +733,21 @@ class MainWindow(QMainWindow):
         self.search_hint = self._label("", "hint", True)
         search.addWidget(self.search_hint)
         self.search_combo.currentIndexChanged.connect(self._update_search_hint)
+        self.phone_tools_chk = QCheckBox("用手机语音下达任务")
+        self.phone_tools_hint = self._label("", "hint", True)
+        search.addWidget(self.phone_tools_chk)
+        search.addWidget(self.phone_tools_hint)
+        self._controls.append(self.phone_tools_chk)
         voice_page.addWidget(self.search_panel)
         self.cloud_voice_note = self._label(
             f"百炼实时语音\n{MODEL}\n\n云端负责转写、视觉问答和语音回复。"
-            "不会自动上传本地参考音，不使用长期记忆或电脑任务。\n\n停止语音后可在「百炼配置」管理音色。", "hint", True)
+            "不会自动上传本地参考音。手机任务需另行授权。\n\n停止语音后可在「百炼配置」管理音色。", "hint", True)
         voice_page.addWidget(self.cloud_voice_note)
         self.local_voice_panel = QWidget()
         speech = QVBoxLayout(self.local_voice_panel)
         speech.setContentsMargins(0, 0, 0, 0)
         speech.setSpacing(10)
         voice_page.addWidget(self.local_voice_panel)
-        self.transcription_chk = QCheckBox("本地转写与电脑任务")
-        self.transcription_chk.setChecked(self.config.gateway_transcription_enabled)
-        self.transcription_chk.toggled.connect(self._sync_source_controls)
-        self._controls.append(self.transcription_chk)
-        speech.addWidget(self.transcription_chk)
-        speech.addWidget(self._label("开启转写后，问候和物品问题使用单句回答。", "hint", True))
         self.voice_edit = self._field(speech, "参考音频", QLineEdit(self.config.omni_ref_audio))
         self.voice_btn = QPushButton("选择参考 WAV")
         self.voice_btn.clicked.connect(self._choose_voice)
@@ -729,7 +773,7 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.option_hint)
 
     def _search_mode(self):
-        """仅 USB 手机的语音提问可查型号，本地还必须启用转写。"""
+        """USB 手机的语音与手动测试共用检索方式，本地还必须启用转写。"""
         if not self.source_combo.currentData():
             return "off"
         mode = self.search_combo.currentData() or "off"
@@ -737,36 +781,68 @@ class MainWindow(QMainWindow):
             return "off"
         return mode
 
+    def _phone_tools_selected(self):
+        """隐藏的任务选项只能保留偏好，不能让 Mac 输入或未转写的语音派发任务。"""
+        return bool(self.source_combo.currentData() and self.phone_tools_chk.isChecked()
+                    and (self.voice_switch.currentData() == "bailian" or self.transcription_chk.isChecked()))
+
+    def _can_vision_review(self):
+        """USB 手机始终启用后摄。仅本地语音开启转写时可选本机复核。"""
+        return (self.source_combo.currentData() is True and self.voice_switch.currentData() == "gateway"
+                and self.transcription_chk.isChecked())
+
+    def _sync_vision_review(self):
+        """取消不再适用的单次授权，给使用云任务大脑的本地语音保留地址设置。"""
+        available = self._can_vision_review()
+        if not available and self.vision_review_chk.isChecked():
+            self.vision_review_chk.setChecked(False)
+        enabled = available and self.vision_review_chk.isChecked()
+        self.vision_review_chk.setVisible(available)
+        self.vision_review_hint.setVisible(available)
+        self.vision_review_hint.setText(self.search_notices["review"]["body" if enabled else "hint"])
+        local = self.brain_switch.currentData() not in CLOUD_MODELS
+        self.brain_url_edit.setEnabled((local or enabled) and self.brain_switch.isEnabled())
+
     def _update_search_hint(self):
         """区分搜索引擎收到的内容和实时语音本身的音画传输。"""
         mode = self._search_mode()
         detail = self.search_notices[mode]["hint"]
         if self.voice_switch.currentData() == "bailian":
-            detail += "百炼实时语音仍会接收声音和开口画面。"
+            detail += "百炼接收语音和开口画面。手动测试可能另发一张图给百炼并计费。"
         self.search_hint.setText(detail)
 
     def _sync_source_controls(self):
         """切换服务时保留另一条路径的设置，不允许会话中途切换设备或模型。"""
         cloud = self.voice_switch.currentData() == "bailian"
-        cloud_brain = self.brain_switch.currentData() in CLOUD_MODELS
         self.backend_btn.setVisible(not cloud)
         self.local_voice_panel.setVisible(not cloud)
+        self.transcription_chk.setVisible(not cloud)
+        self.transcription_hint.setVisible(not cloud)
         self.cloud_voice_note.setVisible(cloud)
-        self.clear_websites_btn.setEnabled(not cloud)
+        self.clear_websites_btn.setVisible(not cloud and not self.source_combo.currentData()
+                                           and self.transcription_chk.isChecked())
+        self.clear_websites_btn.setEnabled(self.runtime.running and not self._stopping)
         for widget in (self.url_edit, self.transcription_chk):
             widget.setEnabled(not cloud and self.voice_switch.isEnabled())
-        self.brain_url_edit.setEnabled(not cloud_brain and self.brain_switch.isEnabled())
+        self._sync_vision_review()
         self.voice_switch.setToolTip(MODEL if cloud else "本机 Gateway · MiniCPM-o-4_5")
         self.brain_switch.setToolTip("任务模型 · " + self.brain_switch.currentData() +
                                      "\n本地 35B 由 LM Studio 提供，云端 35B A3B 和 Max 由百炼提供。")
         owned = hasattr(self, "backend") and self.backend.owned
         self.backend_config_btn.setEnabled(not cloud and self.voice_switch.isEnabled() and not owned)
-        self.start_btn.setToolTip("确认云端传输后连接百炼，按实际用量计费" if cloud else "开启所选输入设备和耳机播放")
+        if self._stop_error:
+            self.start_btn.setToolTip("重试释放上一次会话的设备")
+        elif self.voice_switch.isEnabled():
+            self.start_btn.setToolTip("确认云端传输后连接百炼，按实际用量计费" if cloud else "开启所选输入设备和耳机播放")
+        else:
+            self.start_btn.setToolTip("停止语音并释放设备，不暂停已提交的后台任务")
         phone = self.source_combo.currentData()
         for widget in (self.input_device_combo, self.camera_spin, self.video_enabled_chk):
             widget.setEnabled(self.source_combo.isEnabled() and not phone)
         self.video_enabled_chk.setVisible(not phone)
         self.search_panel.setVisible(bool(phone and (cloud or self.transcription_chk.isChecked())))
+        tools = phone_tools_notice(self.brain_switch.currentData(), self.voice_switch.currentData())
+        self.phone_tools_hint.setText(tools["hint"] + "每次启动单独确认。")
         paid = self.search_combo.findData("image")
         if cloud and paid < 0:
             self.search_combo.insertItem(2, self.search_notices["image"]["label"], "image")
@@ -808,7 +884,7 @@ class MainWindow(QMainWindow):
         box.setWindowTitle("切换 Qwen4 大脑")
         box.setText(f"使用百炼 {model} 处理新任务？")
         box.setInformativeText("百炼按用量计费，多步任务可能多次调用。任务文字、粘贴资料、补充说明和必要工具结果"
-                               "会发送给百炼。本地语音启用电脑任务时，也包括明确任务的转写。\n\n"
+                               "会发送给百炼。启用语音任务时，也包括明确任务的转写。\n\n"
                                "本地文件、微信和长期记忆不会随任务上传。切换会清空待用资料，原云端任务将暂停。")
         accept = box.addButton("使用" + BRAIN_LABELS[model], QMessageBox.AcceptRole)
         box.setDefaultButton(box.addButton("取消", QMessageBox.RejectRole))
@@ -876,14 +952,42 @@ class MainWindow(QMainWindow):
         if self.source_combo.currentData():
             picture = self.search_notices["cloud"]
         box.setInformativeText(picture + "请戴好耳机。停止语音后结束传输。")
-        search = self._search_mode() != "off"
-        start = box.addButton("同意并继续" if search else "同意并启动", QMessageBox.AcceptRole)
+        more = self._search_mode() != "off" or self._phone_tools_selected()
+        start = box.addButton("同意并继续" if more else "同意并启动", QMessageBox.AcceptRole)
         cancel = box.addButton("取消", QMessageBox.RejectRole)
         box.setDefaultButton(cancel)
         box.exec()
         accepted = box.clickedButton() is start
         box.deleteLater()
         return accepted
+
+    def _confirm_search(self, config, mode):
+        """只在本次检索确认框中提供额外的品牌核对，默认只允许已选择的型号检索。"""
+        info = self.search_notices[mode]
+        box = QMessageBox(self)
+        box.setWindowTitle("手机联网检索")
+        box.setText(info["title"])
+        box.setInformativeText(info["body"])
+        label = info.get("brand", "").strip()
+        # PySide6 的 setCheckBox 不持有 Python 包装对象，弹窗关闭前必须保留引用。
+        brand = QCheckBox(label, box) if label else None
+        if brand is not None:
+            brand.setChecked(False)
+            box.setCheckBox(brand)
+        allow = box.addButton("允许本次检索", QMessageBox.AcceptRole)
+        box.setDefaultButton(box.addButton("取消", QMessageBox.RejectRole))
+        try:
+            box.exec()
+            if box.clickedButton() is not allow:
+                return False
+            config.reverse_search_consent = mode == "reverse"
+            config.web_search_consent = mode == "web"
+            config.image_search_consent = mode == "image"
+            config.brand_search_consent = brand is not None and brand.checkState() == Qt.Checked
+            config.validate_phone_search()
+            return True
+        finally:
+            box.deleteLater()
 
     def _backend_log(self, text):
         """在连接日志中显示后端启动信息，并保留独立的对话区域。"""
@@ -1014,7 +1118,7 @@ class MainWindow(QMainWindow):
         """主线程显示任务状态，完成后才开放真实报告文件入口。"""
         if state == "task_restored":
             self._restored_ids.add(detail.get("id"))
-            self.task_center_btn.setToolTip(f"已恢复 {len(self._restored_ids)} 项任务记录")
+            self._task_help()
             return
         if state.startswith('memory_'):
             if state in {'memory_answer', 'memory_error', 'memory_expired'} and detail.get('answer'):
@@ -1086,11 +1190,14 @@ class MainWindow(QMainWindow):
         if state in {"speech_queued", "speech_sent", "speech_started", "speech_completed"}:
             self._insert_text(self.diagnostics, "播报 · " + message + "\n")
             return
-        if state in {"queued", "running"}:
-            self.cancel_task_btn.show()
-        elif state in {"cancelled", "completed", "failed", "paused", "partial", "submitted", "deferred",
-                       "needs_input", "no_answer", "error"}:
-            self.cancel_task_btn.hide()
+        if detail.get("managed") and detail.get("task_id") and not detail.get("website"):
+            if detail.get("path"):
+                self._remember_report(detail["path"])
+            if state in TASK_NOTICES:
+                self.notice.setText(TASK_NOTICES[state])
+                self.notice.show()
+                self.notice_timer.start(4500)
+            return
         self._end_reply()
         self._insert_text(self.console, "\n\n任务 · " + message)
         if state in {'error', 'cancelled', 'rejected', 'paused', 'manager_error'} and detail.get('answer'):
@@ -1127,41 +1234,133 @@ class MainWindow(QMainWindow):
                     button.setToolTip(item['title'] + '\n' + item['url'] + '\n点击表示选择此网址；页面加载仍由浏览器完成')
                     button.show()
         if state in ("completed", "submitted", "partial", "failed", "no_answer", 'needs_input', 'deferred') and detail.get('path'):
-            from pathlib import Path
-            self._latest_report = Path(detail["path"])
-            self.open_report_btn.setEnabled(self._latest_report.is_file())
-            self.open_folder_btn.setEnabled(self.open_report_btn.isEnabled())
-            self.open_folder_btn.setToolTip("打开最新报告所在目录")
-            self.open_report_btn.setToolTip(str(self._latest_report))
+            self._remember_report(detail["path"])
             self._insert_text(self.console, "\n" + detail["answer"] + "\n文件：" + self._latest_report.name)
+
+    def _remember_report(self, path):
+        """仅为实际交付的本机报告开放二级菜单，不把后台结果插入当前流式回答。"""
+        from pathlib import Path
+        self._latest_report = Path(path)
+        self.open_report_btn.setEnabled(self._latest_report.is_file())
+        self.open_folder_btn.setEnabled(self.open_report_btn.isEnabled())
+        self.open_folder_btn.setToolTip("打开最新报告所在目录")
+        self.open_report_btn.setToolTip(str(self._latest_report))
 
     def _assistant_dialog(self):
         """发布显式文字任务或设置下一项语音任务资料，执行仍由后台负责。"""
-        dialog = AssistantDialog(self, brain_model=self.brain_switch.currentData())
+        model = self.brain_switch.currentData()
+        if self.source_combo.currentData():
+            staging = self._phone_tools_selected() and model == LOCAL_BRAIN
+        else:
+            staging = self.voice_switch.currentData() == "gateway" and self.transcription_chk.isChecked()
+        dialog = AssistantDialog(self, brain_model=model, allow_staging=staging)
         if dialog.exec() != QDialog.Accepted:
             return
         text, inputs = dialog.task.toPlainText().strip(), dialog.inputs()
         if text:
-            if not self._stopping:
-                self._stop_requested = False
-            if not self.runtime.submit_task(text, inputs):
-                self.console.appendPlainText('bo s s，任务未接受，请查看上方原因或任务中心。')
-        else:
+            def submit():
+                """提交前复核对话框选定的模型。任务存储和记忆恢复占锁时不阻塞前台。"""
+                try:
+                    if self.runtime.submit_task(text, inputs, expected_model=model):
+                        return
+                    reason = '任务未接受，请查看连接日志或后台任务。'
+                except Exception as error:
+                    reason = str(error)
+                if not self._close_after_stop:
+                    self._task_received.emit('rejected', {'answer': reason})
+
+            threading.Thread(target=submit, daemon=True, name="gui-task-submit").start()
+        elif staging:
             self.runtime.set_task_inputs(inputs)
-            self.console.appendPlainText('bo s s，资料范围已设定，仅用于下一项开放任务。')
+            self.console.appendPlainText('资料范围已设定，仅用于下一项需要资料的任务。')
 
     def _memory_dialog(self):
-        """打开本机记忆管理入口，创建服务不会阻塞主线程加载模型。"""
+        """任务恢复与记忆共用生命周期锁，打开管理面板时在后台取得服务。"""
+        if self._memory_window is not None:
+            self._memory_window.showNormal()
+            self._memory_window.raise_()
+            self._memory_window.activateWindow()
+            return
+        if not self.memory_btn.isEnabled():
+            return
+        self.memory_btn.setEnabled(False)
+
+        def load():
+            """只在工作台仍未关闭时给界面投递服务或失败原因。"""
+            try:
+                service, reason = self.runtime.start_memory(), ""
+            except Exception as error:
+                service, reason = None, str(error)
+            if not self._close_after_stop:
+                self._memory_ready.emit(service, reason)
+
+        threading.Thread(target=load, daemon=True, name="gui-memory-start").start()
+
+    @Slot(object, str)
+    def _show_memory(self, service, reason):
+        """记忆窗口与任务窗口都不锁住工作台的停止语音和任务控制按钮。"""
+        if self._close_after_stop:
+            return
+        self.memory_btn.setEnabled(True)
+        if service is None:
+            self.notice.setText("无法打开长期记忆。" + reason)
+            self.notice.show()
+            self.notice_timer.start(5000)
+            return
         from src.omni.memory_window import MemoryWindow
-        MemoryWindow(self.runtime.start_memory(), self).exec()
+        dialog = MemoryWindow(service, self)
+        self._memory_window = dialog
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.finished.connect(lambda _: setattr(self, "_memory_window", None))
+        dialog.show()
 
     def _task_center(self):
-        """显示独立任务列表；实际控制和恢复由后台管理器拥有。"""
+        """只展示已在后台初始化的管理器，打开面板不等待模型，不阻塞语音工作台。"""
         from src.omni.task_window import TaskCenter
-        try:
-            TaskCenter(self.runtime.start_tasks(), self).exec()
-        except Exception as error:
-            self.console.appendPlainText('bo s s，任务中心暂不可用：' + str(error))
+        if self._task_window is not None:
+            self._task_window.showNormal()
+            self._task_window.raise_()
+            self._task_window.activateWindow()
+            return
+        manager = self.runtime.tasks
+        if manager is None or not manager.ready.is_set() or manager.error:
+            self.notice.setText("后台任务尚未就绪。请稍后重试，或在连接日志查看原因。")
+            self.notice.show()
+            self.notice_timer.start(4500)
+            return
+        dialog = TaskCenter(manager, self, compose=self._assistant_dialog, reports=self.reports_menu)
+        self._task_window = dialog
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.finished.connect(lambda _: setattr(self, "_task_window", None))
+        dialog.show()
+
+    def _task_help(self):
+        """合并任务角标与去重后的恢复数，恢复事件无需再次读取任务库。"""
+        restored = f"已恢复 {len(self._restored_ids)} 项任务记录" if self._restored_ids else ""
+        detail = self.task_summary.toolTip()
+        self.task_center_btn.setToolTip("\n".join(filter(None, (detail, restored))))
+        self.task_center_btn.setAccessibleDescription(detail)
+
+    def _show_overview(self):
+        """侧栏只展示待处理数量和一行目标，完整请求、资料与结果留在任务页。"""
+        info = self.runtime.task_overview() if self.runtime.tasks else {}
+        active, queued, waiting, paused = (info.get(k, 0) for k in ("active", "queued", "needs_input", "paused"))
+        count = active + queued + waiting + paused
+        self.task_center_btn.setText("  后台任务" + (f"  {count}" if count else ""))
+        self.task_summary.setVisible(bool(count))
+        detail = f"共 {count} 项，处理中 {active}、排队 {queued}、待补充 {waiting}、已暂停 {paused}" if count else ""
+        self.task_summary.setToolTip(detail)
+        self._task_help()
+        if count:
+            state = "执行中" if active else "排队中" if queued else "待补充" if waiting else "已暂停"
+            state = {"pausing": "正在暂停", "cancelling": "正在取消", "publishing": "正在交付"}.get(info.get("status"), state)
+            if active > 1:
+                state = f"处理中 {active}" + (f" · 排队 {queued}" if queued else "")
+            elif active and queued:
+                state += f" · {queued} 项排队"
+            title = " ".join((info.get("request") or "").split())
+            short = self.task_summary.fontMetrics().elidedText(title, Qt.ElideRight, 126)
+            self.task_summary.setText(state + ("\n" + short if short else ""))
 
     def _restore_tasks(self):
         """程序启动后后台恢复已接受任务，不因此开启音视频设备。"""
@@ -1174,10 +1373,6 @@ class MainWindow(QMainWindow):
                     return
                 self._task_received.emit('manager_error', {'managed': True, 'answer': str(error)})
         threading.Thread(target=restore, daemon=True, name='gui-task-restore').start()
-
-    def _cancel_assistant(self):
-        """显式取消当前任务，交由运行时撤销后续工具、文件及播报。"""
-        self.runtime.cancel_task()
 
     def _open_result_folder(self):
         """只打开实际报告所在目录，便于查看生成的文本、表格和证据。"""
@@ -1225,8 +1420,32 @@ class MainWindow(QMainWindow):
         self.frame_timer = QTimer(self)
         self.frame_timer.timeout.connect(self._pull_frame)
         self.status_timer = QTimer(self)
-        self.status_timer.timeout.connect(self._update_status)
+        self.status_timer.timeout.connect(self._visible_status)
         self.status_timer.start(250)
+
+    def _visible_status(self):
+        """隐藏窗口不轮询设备、任务和音量，正常的语音处理仍由后台独立运行。"""
+        if self.isVisible() and not self.isMinimized():
+            self._update_status()
+
+    def showEvent(self, event):
+        """恢复窗口后立即读取当前语音状态和最新一帧。"""
+        super().showEvent(event)
+        self._visible_status()
+        if self.runtime.running and not self._stopping and not self._stop_requested:
+            self._resume_preview()
+
+    def hideEvent(self, event):
+        """隐藏或最小化时只停止预览，不能暂停全双工对话或已提交的任务。"""
+        self.frame_timer.stop()
+        self._clear_preview()
+        super().hideEvent(event)
+
+    def _resume_preview(self):
+        """按采集端选定的帧率刷新，避免反复绘制同一张图。"""
+        if self.isVisible() and not self.isMinimized() and self.config.omni_video_enabled:
+            self.frame_timer.start(round(1000 / max(1, self.config.omni_fps)))
+            self._pull_frame()
 
     def _redirect_logging(self):
         """连接日志单独展示，并保存原输出流以便退出时恢复。"""
@@ -1242,11 +1461,14 @@ class MainWindow(QMainWindow):
 
     def _pull_frame(self):
         """只读取后台帧缓存，不在 Qt 线程采集或编码。"""
-        if not self.runtime.running or self._stopping:
+        if not self._preview_ready():
+            self._clear_preview()
             return
         client = self.runtime.omni_client
         frame = client.get_latest_frame() if client else None
         if frame is None or frame.ndim != 3 or frame.shape[2] != 3:
+            if self.config.gateway_phone_usb or not self._fresh_preview():
+                self._clear_preview()
             return
         height, width, _ = frame.shape
         if width <= 0 or height <= 0:
@@ -1257,8 +1479,34 @@ class MainWindow(QMainWindow):
             return
         pix = QPixmap.fromImage(image)
         if not pix.isNull():
+            self._preview_at = time.monotonic()
             self.video_container.set_ratio(width, height)
             self.video_label.setPixmap(pix)
+
+    def _preview_ready(self):
+        """重连、停止或切到纯语音时不取帧，也不受理测试。"""
+        return (self.isVisible() and not self.isMinimized() and self.runtime.running
+                and not self._stopping and not self._stop_requested
+                and self.runtime.omni_client is not None and getattr(self.runtime, "state", "ready") == "ready"
+                and self.config.omni_video_enabled)
+
+    def _fresh_preview(self):
+        """手机停止送帧时，即使界面刷新尚未清空也不能使用过期图像。"""
+        return self._preview_at is not None and time.monotonic() - self._preview_at < PREVIEW_TIMEOUT
+
+    def _clear_preview(self):
+        """清除上一条连接的取景和时间标记，已经空白时保留状态说明。"""
+        self._preview_at = None
+        if not self.video_label.pixmap().isNull():
+            self.video_label.clear()
+
+    def _test_view(self, kind):
+        """显式调试仅交给已有手机语音连接，不自行取图或开启检索。"""
+        if not self.tests_btn.isChecked():
+            return
+        self.notice.setText(request_view_test(self.runtime, self.config, kind, self._preview_ready(), self._fresh_preview()))
+        self.notice.show()
+        self.notice_timer.start(4500)
 
     def _insert_text(self, editor, text, style=None):
         """流式连续插入，保持阅读位置及用户已有选区。"""
@@ -1314,7 +1562,7 @@ class MainWindow(QMainWindow):
             text = labels.get(state, "聆听中")
             if state == "ready" and (client.playing_now() if phone else self.context.is_speaking):
                 text = "正在回应 · 也在听" if phone else "正在回应"
-            if state == "ready" and self.context.is_thinking:
+            if state == "ready" and self.context.is_thinking and not phone:
                 text = "大脑正在处理"
         else:
             text = "连接异常" if state == "error" else "语音已停止"
@@ -1328,14 +1576,17 @@ class MainWindow(QMainWindow):
 
         self.state_pill.setText("● " + text)
         active = self.runtime.running and state == "ready" and not self._stopping
-        reverse = self.runtime.running and getattr(client, "consent_reverse_search", False) is True
-        web_search = self.runtime.running and getattr(client, "consent_web_search", False) is True
-        image_search = self.runtime.running and getattr(client, "consent_image_search", False) is True
+        if self.runtime.running:
+            reverse = getattr(client, "consent_reverse_search", False) is True
+            web_search = getattr(client, "consent_web_search", False) is True
+            image_search = getattr(client, "consent_image_search", False) is True
+        else:
+            mode = self._search_mode()
+            reverse, web_search, image_search = mode == "reverse", mode == "web", mode == "image"
         if self.state_pill.property("active") != active:
             self.state_pill.setProperty("active", active)
             self.state_pill.style().unpolish(self.state_pill)
             self.state_pill.style().polish(self.state_pill)
-        self.activity_label.setText("手机输入" if self.source_combo.currentData() else "Mac 输入")
         if active:
             hint = "对准物品问「这是什么型号？」" if reverse or web_search or image_search else "可以开始说话了"
         elif self.runtime.running or self._stopping:
@@ -1355,27 +1606,47 @@ class MainWindow(QMainWindow):
             self.mic_motion.setEndValue(percent)
             self.mic_motion.start()
         self.mic_level_label.setText(f"{percent}%")
-        if client and hasattr(client, "stats"):
-            stats = client.stats()
-            seconds = stats.get("audio_blocks_sent", 0) // 10 if cloud else stats.get("chunks_sent", 0)
+        if self.runtime.running and callable(getattr(client, "elapsed_seconds", None)):
+            seconds = client.elapsed_seconds()
             self.session_hint.setText(f"{seconds // 60:02d}:{seconds % 60:02d}")
         elif not self.runtime.running:
             self.session_hint.setText("")
-        if state in {"closed", "reconnecting", "error"}:
-            self.video_label.clear()
-        video = self.source_combo.currentData() or self.video_enabled_chk.isChecked()
+        self._show_overview()
+        if self._preview_at is not None and (not self._preview_ready() or not self._fresh_preview()):
+            self._clear_preview()
+        usb = self.source_combo.currentData()
+        video = usb or self.video_enabled_chk.isChecked()
         cloud_label = "百炼 · 语音和开口帧" if video else "百炼 · 仅发送语音"
         private = cloud_label if cloud else "原始音视频不保存"
         if reverse:
-            private = "百炼音画 · 百度识图＋必应" if cloud else "本地语音 · 百度识图＋必应"
+            private = "百炼语音和开口帧 · 百度识图＋必应" if cloud else "本地语音 · 百度识图＋必应"
         elif web_search:
-            private = "百炼音画 · 必应仅收产品词" if cloud else "本地语音 · 必应仅收产品词"
+            private = "百炼语音和开口帧 · 必应仅收产品词" if cloud else "本地语音 · 必应仅收产品词"
         elif image_search:
             private = "百炼 · 语音、开口帧和图搜图"
+        if cloud and usb:
+            private += "\n手动测试可能另发一张图给百炼"
+        if self.runtime.running and self.config.phone_tools_consent:
+            private += "\n云端任务" if self.config.brain_model in CLOUD_MODELS else "\n本地任务"
+            private += " · 记录保存在 Mac"
         self.privacy_label.setText(private)
-        self.camera_hint.setText("640 × 480" if video else "仅语音")
-        if self.video_label.pixmap().isNull():
-            self.video_label.setText("启动语音后显示画面" if video else "摄像头已关闭")
+        camera = "USB 后摄" if usb else "Mac" if video else "仅语音"
+        pix = self.video_label.pixmap()
+        if pix.isNull():
+            placeholder = "等待手机实时画面" if usb else "等待实时画面"
+            if not active:
+                placeholder = text if self.runtime.running or self._stopping else "启动语音后显示画面"
+            self.video_label.setText(placeholder if video else "摄像头已关闭")
+        else:
+            camera += f" · {pix.width()} × {pix.height()}"
+        self.camera_hint.setText(camera)
+        selected = self.config if self.runtime.running else replace(self.config, gateway_phone_usb=usb)
+        enabled, scope = phone_test_status(selected, self._preview_ready(), self._fresh_preview())
+        if usb and state == "reconnecting":
+            scope = "正在重连，恢复取景后可测试。"
+        self.test_hint.setText(scope)
+        for button in self.view_tests.values():
+            button.setEnabled(enabled)
 
     def _toggle_run(self):
         """保留主线程权限申请和后台启动，关闭完成前禁止重启。"""
@@ -1385,6 +1656,7 @@ class MainWindow(QMainWindow):
             self._safe_stop_runtime()
             return
         if self._start_thread and self._start_thread.is_alive():
+            self._safe_stop_runtime()
             return
         if self.runtime.running:
             self._safe_stop_runtime()
@@ -1396,6 +1668,7 @@ class MainWindow(QMainWindow):
             self.console.appendPlainText('请先启动后端，并等待就绪后再启动语音。')
             return
         try:
+            config.validate_phone_vision_review()
             if cloud:
                 BailianConfig.load().validate()
                 if not self._confirm_cloud(config.omni_video_enabled):
@@ -1409,17 +1682,21 @@ class MainWindow(QMainWindow):
                 voice = Path(config.omni_ref_audio)
                 if not (voice if voice.is_absolute() else ROOT/voice).is_file():
                     raise ValueError("参考音频文件不存在")
-            if mode != "off":
-                info = self.search_notices[mode]
+            if mode != "off" and not self._confirm_search(config, mode):
+                self.notice.setText("已取消启动。可在「设置 → 语音 → 问型号时」改选搜索方式。")
+                self.notice.show()
+                self.notice_timer.start(5500)
+                return
+            if config.phone_tools:
+                info = phone_tools_notice(config.brain_model, config.omni_backend)
                 if QMessageBox.question(self, info["title"], info["body"],
                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-                    self.notice.setText("已取消启动。可在「设置 → 语音 → 问型号时」改选搜索方式。")
+                    self.notice.setText("已取消启动。可在「设置 → 语音」关闭「用手机语音下达任务」。")
                     self.notice.show()
                     self.notice_timer.start(5500)
                     return
-                config.reverse_search_consent = config.phone_reverse_search
-                config.web_search_consent = config.phone_web_search
-                config.image_search_consent = config.phone_image_search
+                config.phone_tools_consent = True
+            config.validate_phone_tools()
             if config.omni_video_enabled and not config.gateway_phone_usb:
                 from src.omni.media import request_camera_permission
                 request_camera_permission(config.gateway_camera)
@@ -1431,21 +1708,27 @@ class MainWindow(QMainWindow):
         self._stop_requested = False
         self._reply_open = False
         self.config = config
-        self.start_btn.setEnabled(False)
-        self.start_btn.setText("启动中…")
+        self.start_btn.setEnabled(True)
+        self.start_btn.setText("停止连接")
+        set_icon(self.start_btn, "stop", white=True)
         self._set_options_enabled(False)
 
         def start_runtime():
             """后台启动出错时通过信号清理半启动设备并显示原因。"""
+            if self._stop_requested:
+                return
             try:
                 self.runtime.start(config)
             except Exception:
+                if self._stop_requested:
+                    return
                 import traceback
                 self._stop_runtime_requested.emit()
                 self._startup_failed.emit("[GUI] 启动失败：\n" + traceback.format_exc())
                 return
-            if self._stop_requested and self.runtime.running:
-                self._stop_runtime_requested.emit()
+            if self._stop_requested:
+                if self.runtime.running:
+                    self._stop_runtime_requested.emit()
             elif not self.runtime.running:
                 self._startup_failed.emit("百炼启动未完成，详情见连接日志。" if cloud else "启动未完成，请检查设备和 Gateway 后端。")
 
@@ -1463,7 +1746,7 @@ class MainWindow(QMainWindow):
         """
         self._stop_requested = True
         self.frame_timer.stop()
-        self.video_label.clear()
+        self._clear_preview()
         self.video_label.update()
         if self._stopping:
             return
@@ -1501,6 +1784,7 @@ class MainWindow(QMainWindow):
         if failure:
             self.console.appendPlainText(f"[GUI] 停止未完成：{failure}")
             self.start_btn.setText("重试停止")
+            self.start_btn.setToolTip("重试释放上一次会话的设备")
             self.start_btn.setEnabled(True)
             return
         self._apply_runtime_state(False)
@@ -1531,12 +1815,13 @@ class MainWindow(QMainWindow):
         if running:
             if self._stop_requested:
                 return
-            self.frame_timer.start(33)
-            self._pull_frame()
+            self._resume_preview()
         else:
             self.frame_timer.stop()
-            self.video_label.clear()
+            self._clear_preview()
         if not running:
+            self.config = replace(self.config, phone_vision_review=False)
+            self.vision_review_chk.setChecked(False)
             self._end_reply()
         self.start_btn.setText("停止语音" if running else "启动语音")
         self.start_btn.setProperty("running", running)
@@ -1567,10 +1852,13 @@ class MainWindow(QMainWindow):
         return replace(self.config, omni_enabled=True, omni_backend=backend,
             brain_model=self.brain_switch.currentData(),
             bailian_consent=False,
+            phone_tools=self._phone_tools_selected(), phone_tools_consent=False,
+            phone_vision_review=self._can_vision_review() and self.vision_review_chk.isChecked(),
             phone_reverse_search=mode == "reverse", phone_web_search=mode == "web", phone_image_search=mode == "image",
             reverse_search_consent=False, web_search_consent=False, image_search_consent=False,
+            brand_search_consent=False,
             gateway_consent_devices=True, gateway_phone_usb=phone,
-            gateway_input_device=self.input_device_combo.currentData(),
+            gateway_input_device=None if phone else self.input_device_combo.currentData(),
             gateway_output_device=self.output_device_combo.currentData(),
             gateway_camera=self.camera_spin.value(), gateway_url=self.url_edit.text().strip(),
             gateway_session_seconds=self.session_spin.value(), gateway_retry_limit=self.retry_spin.value(),
@@ -1588,16 +1876,17 @@ class MainWindow(QMainWindow):
         """退出先等待会话关闭，然后恢复日志流并释放 Qt 定时器。"""
         if hasattr(self.runtime, "application_closing"):
             self.runtime.application_closing.set()
+        self._close_after_stop = True
         starter_alive = self._start_thread is not None and self._start_thread.is_alive()
+        memory_thread = getattr(getattr(self.runtime, "memory", None), "thread", None)
         if (self._stopping or self._stop_error or self.runtime.running
                 or self.runtime.omni_client is not None or starter_alive
+                or (memory_thread and memory_thread.is_alive())
                 or (self.runtime.tasks and self.runtime.tasks.thread and self.runtime.tasks.thread.is_alive())):
-            self._close_after_stop = True
             event.ignore()
             self._safe_stop_runtime()
             return
         if self.backend.owned:
-            self._close_after_stop = True
             event.ignore()
             if self.backend.state != 'stopping':
                 self.backend.stop()

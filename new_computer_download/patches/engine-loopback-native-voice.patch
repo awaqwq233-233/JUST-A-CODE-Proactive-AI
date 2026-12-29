@@ -525,10 +525,27 @@ index ab524b3..25efd36 100644
 +// Prepare a bounded literal utterance; call only between synchronous duplex decodes.
 +bool omni_prepare_task_speech(omni_context * ctx, const std::string & id, const std::string & text);
 diff --git a/tools/server/server-omni.cpp b/tools/server/server-omni.cpp
-index 851038a..2751e37 100644
+index 851038a..95fd65f 100644
 --- a/tools/server/server-omni.cpp
 +++ b/tools/server/server-omni.cpp
-@@ -411,7 +411,7 @@ int main(int argc, char ** argv) {
+@@ -375,15 +375,12 @@ int main(int argc, char ** argv) {
+         std::string session_id = req.path_params.at("session_id");
+         LOG_INF("Close session requested: %s\n", session_id.c_str());
+ 
+-        auto * session = state.session_mgr.get(session_id);
+-        if (!session || session->state != SessionState::ACTIVE) {
++        if (!state.session_mgr.request_transport_close(session_id)) {
+             res_error(res, format_error_response("session not found", "not_found"));
+             res.status = 404;
+             return;
+         }
+ 
+-        state.session_mgr.request_transport_close(session_id);
+-
+         // close is a completion primitive: do not return until inference
+         // threads are stopped and the shared omni_context is safe to reuse.
+         {
+@@ -411,7 +408,7 @@ int main(int argc, char ** argv) {
      });
  
      // start server
@@ -537,8 +554,142 @@ index 851038a..2751e37 100644
  
      // cleanup
      {
+diff --git a/tools/server/session.cpp b/tools/server/session.cpp
+index 07ca72a..51132e1 100644
+--- a/tools/server/session.cpp
++++ b/tools/server/session.cpp
+@@ -32,9 +32,18 @@ std::string SessionManager::generate_uuid() {
+ }
+ 
+ std::string SessionManager::allocate() {
+-    std::lock_guard<std::mutex> lock(mtx_);
++    std::unique_lock<std::mutex> lock(mtx_);
++    if (active_ && active_->closing) {
++        // 握手默认读超时为 5 秒，另给推理线程 2 秒收尾。超时保留原会话。
++        const std::string previous = active_->session_id;
++        if (!released_.wait_for(lock, std::chrono::seconds(7), [&] {
++                return !active_ || active_->session_id != previous;
++            })) {
++            return "";
++        }
++    }
+ 
+-    if (active_ && active_->state != SessionState::CLOSED) {
++    if (stopping_ || (active_ && active_->state != SessionState::CLOSED)) {
+         return ""; // fail-fast: only one active session
+     }
+ 
+@@ -82,19 +91,27 @@ void SessionManager::set_close_callback(const std::string & session_id, std::fun
+     active_->close_ws = std::move(cb);
+ }
+ 
+-void SessionManager::request_transport_close(const std::string & session_id) {
++bool SessionManager::request_transport_close(const std::string & session_id, bool notify_peer) {
+     std::function<void()> close_ws;
+     {
+         std::lock_guard<std::mutex> lock(mtx_);
+-        if (!active_ || active_->session_id != session_id) {
+-            return;
++        if (!active_ || active_->session_id != session_id ||
++            active_->state != SessionState::ACTIVE || active_->closing ||
++            (notify_peer && !active_->close_ws)) {
++            return false;
++        }
++        active_->closing = true;
++        if (notify_peer) {
++            // 先唤醒仍在解码的同一代；等待其结束时不得持有管理锁。
++            if (active_->octx) active_->octx->break_event.store(true);
++            close_ws = active_->close_ws;
+         }
+-        close_ws = active_->close_ws;
+     }
+ 
+     if (close_ws) {
+         close_ws();
+     }
++    return true;
+ }
+ 
+ void SessionManager::close(const std::string & session_id) {
+@@ -120,6 +137,7 @@ void SessionManager::close(const std::string & session_id) {
+         omni_free(to_free->octx);
+         to_free->octx = nullptr;
+     }
++    released_.notify_all();
+ }
+ 
+ void SessionManager::on_disconnect() {
+@@ -139,6 +157,7 @@ void SessionManager::on_disconnect() {
+         omni_free(to_free->octx);
+         to_free->octx = nullptr;
+     }
++    released_.notify_all();
+ }
+ 
+ bool SessionManager::has_active() const {
+@@ -150,10 +169,12 @@ void SessionManager::shutdown() {
+     std::unique_ptr<OmniSession> to_free;
+     {
+         std::lock_guard<std::mutex> lock(mtx_);
++        stopping_ = true;
+         to_free = std::move(active_);
+     }
+ 
+     if (to_free && to_free->owns_octx && to_free->octx) {
+         omni_free(to_free->octx);
+     }
++    released_.notify_all();
+ }
+diff --git a/tools/server/session.h b/tools/server/session.h
+index 167a553..e06515c 100644
+--- a/tools/server/session.h
++++ b/tools/server/session.h
+@@ -5,6 +5,7 @@
+ #include <memory>
+ #include <mutex>
+ #include <functional>
++#include <condition_variable>
+ 
+ struct omni_context;
+ 
+@@ -27,6 +28,7 @@ struct OmniSession {
+     bool owns_octx = false;
+     double created_at = 0.0;
+     std::function<void()> close_ws;
++    bool closing = false;
+ };
+ 
+ // SessionManager — manages the single active backend session.
+@@ -36,7 +38,7 @@ public:
+     ~SessionManager();
+ 
+     // Allocate a new session (UNINITIALIZED state). Returns session_id.
+-    // Fails if an active session already exists.
++    // 只等待已经开始退出的上一代，活跃或初始化中的连接仍立即拒绝。
+     std::string allocate();
+ 
+     // Activate a session after successful init. Sets octx pointer.
+@@ -48,7 +50,8 @@ public:
+     // Register/trigger transport close without holding the manager lock while
+     // invoking the callback.
+     void set_close_callback(const std::string & session_id, std::function<void()> cb);
+-    void request_transport_close(const std::string & session_id);
++    // 按代原子认领关闭，WS 自主离线不触发自己的关闭回调。
++    bool request_transport_close(const std::string & session_id, bool notify_peer = true);
+ 
+     // Close and forget a session. Releases omni_context if owned.
+     void close(const std::string & session_id);
+@@ -64,6 +67,8 @@ public:
+ 
+ private:
+     mutable std::mutex mtx_;
++    std::condition_variable released_;
++    bool stopping_ = false;
+     std::unique_ptr<OmniSession> active_;
+     std::string generate_uuid();
+ };
 diff --git a/tools/server/ws_handler.cpp b/tools/server/ws_handler.cpp
-index 5cf6427..c591dd5 100644
+index 5cf6427..497e789 100644
 --- a/tools/server/ws_handler.cpp
 +++ b/tools/server/ws_handler.cpp
 @@ -20,6 +20,22 @@
@@ -718,7 +869,52 @@ index 5cf6427..c591dd5 100644
      // Full-duplex requires index=0 prefill before the first frame. This
      // initializes the system prompt and starts the duplex encoder/LLM pipeline.
      if (parsed_init.mode == "full_duplex" || !parsed_init.ref_audio_b64.empty()) {
-@@ -694,8 +843,13 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -677,6 +826,27 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+         }
+     }
+ 
++    // HTTP 关闭回调可能晚于 WS 自主断开。仅在回调期间保活该连接，
++    // 退出作用域才等待回调，不持有会话锁、推理锁或新连接的锁。
++    struct CloseLease {
++        std::mutex mutex;
++        std::mutex processing;
++        std::atomic<bool> retiring{false};
++        httplib::ws::WebSocket * socket = nullptr;
++    };
++    auto link = std::make_shared<CloseLease>();
++    link->socket = &ws;
++    struct Detach {
++        CloseLease & link;
++        // 先让已开始的回调结束，迟到的回调不得再访问该连接。
++        ~Detach() {
++            std::lock_guard<std::mutex> lock(link.mutex);
++            link.socket = nullptr;
++        }
++    } detach{*link};
++
++    // 创建回调和处理每一帧时隔离同代回收，阻塞读本身不占推理资源。
++    std::unique_lock<std::mutex> initializing(link->processing);
+     // Activate session
+     {
+         std::lock_guard<std::mutex> lock(octx_mutex);
+@@ -685,17 +855,27 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+             fail_fast(session_id, "activate_failed");
+             return;
+         }
+-        session_mgr.set_close_callback(session_id, [&ws, session_id]() {
++        session_mgr.set_close_callback(session_id, [link, session_id]() {
++            std::lock_guard<std::mutex> guard(link->mutex);
++            if (!link->socket) return;
++            link->retiring.store(true);
+             // Preserve protocol ordering for older runtimes: emit session.closed
+             // before the transport close wakes a blocked ws.read().
+-            ws.send(make_session_closed(session_id, "client_closed").dump());
+-            ws.close(httplib::ws::CloseStatus::Normal, "client_closed");
++            link->socket->send(make_session_closed(session_id, "client_closed").dump());
++            link->socket->close(httplib::ws::CloseStatus::Normal, "client_closed");
++            // HTTP 不得在上一帧仍使用共享上下文时清理推理线程。
++            std::lock_guard<std::mutex> drained(link->processing);
+         });
      }
  
      // Send session.created
@@ -734,7 +930,7 @@ index 5cf6427..c591dd5 100644
      LOG_INF("WS /backend: session %s activated, mode=%s\n", session_id.c_str(), parsed_init.mode.c_str());
  
      // ================================================================
-@@ -713,6 +867,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -713,6 +893,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
          bool accumulate = false;
          std::vector<float> accum;
          bool emitted_audio = false;
@@ -742,7 +938,7 @@ index 5cf6427..c591dd5 100644
      };
      auto audio_state = std::make_shared<AudioCbState>();
      audio_state->session_id = session_id;
-@@ -749,6 +904,30 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -749,15 +930,41 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
          }
      };
  
@@ -773,7 +969,29 @@ index 5cf6427..c591dd5 100644
      // ================================================================
      // Step 3: Read loop — process input.append messages
      // ================================================================
-@@ -1082,6 +1261,84 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+     std::string raw;
+     int response_seq = 0;
++    initializing.unlock();
+ 
+     while (true) {
+         read_result = ws.read(raw);
+-        if (read_result != httplib::ws::ReadResult::Text) {
++        std::lock_guard<std::mutex> processing(link->processing);
++        if (read_result != httplib::ws::ReadResult::Text || link->retiring.load()) {
+             break; // WS closed or error
+         }
+ 
+@@ -1015,7 +1222,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+                     }
+                 }
+ 
+-                if (session_mgr.get(session_id) == nullptr) {
++                // 关闭可能让解码请求在生成 text_done 之前退出，不能与回收互等。
++                if (link->retiring.load() || session_mgr.get(session_id) == nullptr) {
+                     if (decode_thread.joinable()) decode_thread.join();
+                     goto cleanup;
+                 }
+@@ -1082,6 +1290,84 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                  return;
              }
  
@@ -858,7 +1076,7 @@ index 5cf6427..c591dd5 100644
              TempMediaFiles tmp_files;
              int input_index = ++msg_counter;
              double prefill_ms = 0.0;
-@@ -1117,16 +1374,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1117,16 +1403,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
              tmp_files.audio_path.clear();
              tmp_files.image_path.clear();
  
@@ -877,7 +1095,7 @@ index 5cf6427..c591dd5 100644
  
              // Decode: start background thread, poll text_queue on this thread
              std::string debug_dir = session_output_dir;
-@@ -1140,13 +1389,22 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1140,13 +1418,22 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
              }
  
              const auto t_generate_start = std::chrono::steady_clock::now();
@@ -902,7 +1120,7 @@ index 5cf6427..c591dd5 100644
  
              // Poll text_queue
              while (true) {
-@@ -1162,7 +1420,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1162,7 +1449,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                          octx->text_queue.pop_front();
                      }
  
@@ -911,7 +1129,7 @@ index 5cf6427..c591dd5 100644
                          break;
                      }
                  }
-@@ -1176,6 +1434,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1176,6 +1463,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                                                   elapsed_ms(t_generate_start),
                                                   elapsed_ms(t_request_start), 0,
                                                   turn_vision_slices)));
@@ -920,7 +1138,7 @@ index 5cf6427..c591dd5 100644
                          break; // Done for this input
                      } else if (frag == "__END_OF_TURN__") {
                          // Turn ended — will be handled by response.done
-@@ -1184,7 +1444,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1184,7 +1473,7 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                          const std::string text = sanitize_utf8_stream(utf8_pending, frag);
                          full_text += text;
                          if (!text.empty()) {
@@ -929,7 +1147,18 @@ index 5cf6427..c591dd5 100644
                                  session_id, response_id, text,
                                  make_runtime_metrics(octx, prefill_ms,
                                                       elapsed_ms(t_generate_start),
-@@ -1210,10 +1470,11 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1194,8 +1483,8 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+                     }
+                 }
+ 
+-                // Check if session was closed externally
+-                if (session_mgr.get(session_id) == nullptr) {
++                // 双工预填充也可能因关闭而没有 text_done；先退出当前帧再回收。
++                if (link->retiring.load() || session_mgr.get(session_id) == nullptr) {
+                     // Session was closed externally (e.g. HTTP close endpoint)
+                     // Join the decode thread and exit both loops
+                     if (decode_thread.joinable()) {
+@@ -1210,10 +1499,11 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
              }
              double generate_ms = elapsed_ms(t_generate_start);
              {
@@ -943,7 +1172,7 @@ index 5cf6427..c591dd5 100644
                          session_id, response_id, text,
                          make_runtime_metrics(octx, prefill_ms,
                                               elapsed_ms(t_generate_start),
-@@ -1226,6 +1487,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
+@@ -1226,6 +1516,10 @@ void handle_ws_backend(httplib::ws::WebSocket & ws,
                  std::lock_guard<std::mutex> lk(audio_state->mtx);
                  emitted_audio = audio_state->emitted_audio;
              }
@@ -954,3 +1183,47 @@ index 5cf6427..c591dd5 100644
              if (!full_text.empty() || emitted_audio) {
                  // Full-duplex speak responses also need an explicit completion
                  // boundary; pure listen steps are represented by listen delta only.
+@@ -1246,9 +1540,10 @@ cleanup:
+     // ================================================================
+     LOG_INF("WS /backend: session %s disconnected\n", session_id.c_str());
+ 
+-    // Send session.closed (best-effort)
+-    std::string close_ev = make_session_closed(session_id, "client_disconnected").dump();
+-    ws.send(close_ev);
++    // 先标记同一代正在关闭。若 HTTP 已认领，避免重复发送关闭事件。
++    if (session_mgr.request_transport_close(session_id, false)) {
++        ws.send(make_session_closed(session_id, "client_disconnected").dump());
++    }
+ 
+     // On disconnect, stop inference and recycle the shared context (via
+     // omni_prepare_for_reuse) rather than freeing it — the model stays loaded
+diff --git a/vendor/cpp-httplib/httplib.h b/vendor/cpp-httplib/httplib.h
+index 0b1cd0c..5af05d0 100644
+--- a/vendor/cpp-httplib/httplib.h
++++ b/vendor/cpp-httplib/httplib.h
+@@ -3808,6 +3808,7 @@ private:
+   int unacked_pings_ = 0;
+   std::atomic<bool> closed_{false};
+   std::mutex write_mutex_;
++  std::recursive_mutex read_mutex_;
+   std::thread ping_thread_;
+   std::mutex ping_mutex_;
+   std::condition_variable ping_cv_;
+@@ -20040,6 +20041,7 @@ inline bool WebSocket::send_frame(Opcode op, const char *data, size_t len,
+ }
+ 
+ inline ReadResult WebSocket::read(std::string &msg) {
++  std::lock_guard<std::recursive_mutex> reader(read_mutex_);
+   while (!closed_) {
+     Opcode opcode;
+     std::string payload;
+@@ -20163,6 +20165,9 @@ inline void WebSocket::close(CloseStatus status, const std::string &reason) {
+   // RFC 6455 Section 7.1.1: after sending a Close frame, wait for the peer's
+   // Close response before closing the TCP connection. Use a short timeout to
+   // avoid hanging if the peer doesn't respond.
++  // 已有读线程时由它接收对端关闭帧。错误分支也可从同一读线程发起关闭。
++  std::unique_lock<std::recursive_mutex> reader(read_mutex_, std::try_to_lock);
++  if (!reader.owns_lock()) { return; }
+   strm_.set_read_timeout(CPPHTTPLIB_WEBSOCKET_CLOSE_TIMEOUT_SECOND, 0);
+   Opcode op;
+   std::string resp;

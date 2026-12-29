@@ -1,11 +1,36 @@
-"""标准库生成新 Office 产物，保留中文、数值类型和基本可读版式。"""
+"""标准库生成新 Office 和 CSV 产物，保留中文并阻止数据被当成公式。"""
+import codecs
+import csv
 import io
 import math
+import re
+import unicodedata
 import zipfile
+from xml.etree.ElementTree import ParseError
 from xml.sax.saxutils import escape
 
 from .boundary import AgentRefused
 from .table_tools import checked_rows
+
+
+def draft_page(artifacts, name, offset):
+    """从本任务内存草稿分页取文字。文件名只查字典，不访问路径、公式、链接或其他任务。"""
+    from .materials import office_text
+    if type(offset) is not int or offset < 0:
+        raise AgentRefused("草稿偏移须为非负整数，第一页从 0 开始")
+    if not isinstance(name, str) or not re.fullmatch(r"[\w\- ]{1,60}\.(?:txt|csv|xlsx|docx)", name):
+        raise AgentRefused("只接受本任务已保存的 txt、csv、xlsx 或 docx 草稿名称")
+    data = artifacts.get(name)
+    if not isinstance(data, bytes):
+        raise AgentRefused("未找到同名草稿，请核对写入工具返回的名称")
+    try:
+        if name.endswith((".txt", ".csv")):
+            text = data.decode("utf-8-sig")
+        else:
+            text = office_text(data, "." + name.rsplit(".", 1)[1])
+    except (ValueError, KeyError, IndexError, OSError, zipfile.BadZipFile, ParseError) as error:
+        raise AgentRefused("草稿格式异常，请核对并修订同名草稿") from error
+    return {"text": text[offset:offset + 1200], "length": len(text), "offset": offset}
 
 
 def archive_bytes(files):
@@ -32,6 +57,82 @@ def clean_text(value):
     if any(ord(c) < 32 and c not in '\n\r\t' for c in value):
         raise AgentRefused('产物包含不可写入Office的控制字符')
     return escape(value)
+
+
+def _csv_text(value):
+    """保留普通负数，转义可能被表格软件解析为公式的文字，包含全角前缀与不可见前导字符。"""
+    text = "" if value is None else str(value)
+    if any(ord(ch) < 32 and ch not in "\r\n\t" for ch in text):
+        raise AgentRefused("CSV 单元格包含控制字符")
+    first = next((ch for ch in text if not ch.isspace() and unicodedata.category(ch) != "Cf"), "")
+    unsafe = unicodedata.normalize("NFKC", first) in {"=", "+", "-", "@"}
+    if text.startswith(("\t", "\n", "\r")) or (
+            unsafe and not re.fullmatch(r"-[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", text)):
+        text = "'" + text
+    if len(text) > 5000:
+        raise AgentRefused("CSV 单元格转为安全文字后超过 5000 字")
+    return text
+
+
+def csv_projection(table):
+    """按 CSV 实际能保存的文本形式投影原表，验收时逐个单元格与这一结果比较。"""
+    headers = [_csv_text(value) for value in table["headers"]]
+    if len(set(headers)) != len(headers):
+        raise AgentRefused("CSV 表头转为安全文字后出现重名")
+    return {"headers": headers, "rows": [[_csv_text(value) for value in row] for row in table["rows"]]}
+
+
+def csv_bytes(rows):
+    """输出带 UTF-8 BOM、CRLF 和标准字段引号的 CSV，表格软件可直接读取中文。"""
+    if not isinstance(rows, list) or not rows or any(not isinstance(row, list) for row in rows):
+        raise AgentRefused("CSV 须提供包含表头的二维数组")
+    if any(not isinstance(value, str) or len(value) > 5000 for value in rows[0]):
+        raise AgentRefused("CSV 表头须是有界文字")
+    table = csv_projection(checked_rows(rows))
+    output = io.StringIO(newline="")
+    writer = csv.writer(output, quoting=csv.QUOTE_ALL, lineterminator="\r\n")
+    writer.writerow(table["headers"])
+    writer.writerows(table["rows"])
+    return output.getvalue().encode("utf-8-sig")
+
+
+def read_csv_artifact(data):
+    """严格回读本程序生成的 CSV。拒绝编码丢失、列数不齐和未转义公式，避免把破损草稿交给用户。"""
+    if not data.startswith(codecs.BOM_UTF8):
+        raise AgentRefused("CSV 缺少 UTF-8 BOM")
+    rows = []
+    try:
+        stream = io.StringIO(data.decode("utf-8-sig", errors="strict"), newline="")
+        for row in csv.reader(stream, strict=True):
+            if rows and len(row) != len(rows[0]):
+                raise AgentRefused("CSV 各行列数不同")
+            if len(rows) >= 10001 or len(row) > 40:
+                raise AgentRefused("CSV 超出表格行列限制")
+            if any(_csv_text(value) != value for value in row):
+                raise AgentRefused("CSV 存在未转义的公式前缀")
+            rows.append(row)
+    except (csv.Error, UnicodeDecodeError) as error:
+        raise AgentRefused("CSV 编码或引号格式错误") from error
+    return checked_rows(rows)
+
+
+def table_artifact(name, rows, *, compact=False):
+    """按调用者明确选择的扩展名生成表格。保留旧桌面工具的行列上限和纯文本 XLSX 行为。"""
+    extension = name.rpartition(".")[2] if isinstance(name, str) else ""
+    if extension.lower() not in {"csv", "xlsx"}:
+        raise AgentRefused("表格请使用 .xlsx 或 .csv 文件名")
+    if not isinstance(rows, list) or any(not isinstance(row, list) for row in rows):
+        raise AgentRefused("表格须提供包含表头的二维数组")
+    if extension.lower() == "csv":
+        if compact and (len(rows) > 200 or any(
+                not 1 <= len(row) <= 20 or any(len(str(cell)) > 2000 for cell in row)
+                for row in rows)):
+            raise AgentRefused("表格须不超过 200 行、每行 1–20 列、每格 2000 字")
+        return csv_bytes(rows), extension
+    if compact:
+        from .materials import workbook_bytes
+        return workbook_bytes(rows), extension
+    return xlsx_bytes(rows), extension
 
 
 def xlsx_bytes(rows):

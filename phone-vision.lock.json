@@ -1,0 +1,15 @@
+{
+  "model": "qwen3.5-9b",
+  "repository": "lmstudio-community/Qwen3.5-9B-GGUF",
+  "revision": "1379f25c6b505a3fc737bd7818cb09389cf807c1",
+  "files": {
+    "Qwen3.5-9B-Q4_K_M.gguf": {
+      "bytes": 5627044256,
+      "sha256": "cd76ec205963b3b33350093e6904d9de16c4e666fd104e1f632d25c7f15f2a13"
+    },
+    "mmproj-Qwen3.5-9B-BF16.gguf": {
+      "bytes": 921704480,
+      "sha256": "330d17547bfdbcd0e7a0cb3f4b06b4ceeac0aaa1e449122d9d66ef957aeb74b3"
+    }
+  }
+}

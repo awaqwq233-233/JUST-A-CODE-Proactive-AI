@@ -1,7 +1,7 @@
 """单件实物的免费在线查图。只下载有界公开缩略图，照片在本机比较，任何标题都不是指令。"""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from html.parser import HTMLParser
 from itertools import zip_longest
@@ -10,12 +10,14 @@ import math
 import subprocess
 
 from src.tools.web_search import SearchCancelled, SearchError, WebSearchClient, bing_thumbnail_id
-from .phone_catalog import model_family, named_model
+from .phone_catalog import catalog_item, model_family
+from .phone_equipment_titles import visual_seed
 from .phone_evidence import cloud_crop, product_source
 from .phone_gamepad import gamepad_match
 from .phone_handset import pro_family, refinement, title_tone
-from .phone_match import Sources, reconcile, verify_sources
-from .phone_photo import allowed_query, check_family, prepare
+from .phone_match import Sources, article_signature, reconcile, spoken_model, verify_sources, visual_refinement
+from .phone_photo import allowed_query, check_family, independent_indices, independent_scores, prepare
+from .phone_product_shapes import valid_shape_query
 
 MAX_IMAGES = 24
 
@@ -28,6 +30,8 @@ class Candidate:
     site: str
     url: str
     tone: str = ""
+    brand: str = ""
+    signature: bytes = b""
 
 
 class _ImageList(HTMLParser):
@@ -36,7 +40,7 @@ class _ImageList(HTMLParser):
     def __init__(self, kind):
         """限制候选数量，防止极长页面占据转写和回放线程。"""
         super().__init__()
-        self.kind, self.items = kind, []
+        self.kind, self.items, self.general = kind, [], []
 
     def handle_starttag(self, tag, attrs):
         """每项同时核查商品来源、标题和缩略图主机。"""
@@ -53,8 +57,15 @@ class _ImageList(HTMLParser):
         if not isinstance(row, dict) or not bing_thumbnail_id(row.get("turl")):
             return
         source = product_source({"title": row.get("t"), "url": row.get("purl")})
-        if source and (name := named_model(source[1], self.kind)):
-            self.items.append(Candidate(name, source[0], row["turl"], title_tone(source[1]) if pro_family(name) else ""))
+        if source:
+            item = catalog_item(source[1], self.kind, infer=bool(self.kind))
+            if item.name:
+                tone = title_tone(source[1]) if pro_family(item.name) else ""
+                signature = article_signature(source[1]) if item.kind else b""
+                self.items.append(Candidate(item.name, source[0], row["turl"], tone, item.brand, signature))
+            elif item.kind and item.brand and len(self.general) < 8:
+                self.general.append(Candidate("", source[0], row["turl"], brand=item.brand,
+                                              signature=article_signature(source[1])))
 
 
 def candidates(data, kind):
@@ -64,28 +75,28 @@ def candidates(data, kind):
     page = _ImageList(kind)
     page.feed(data.decode("utf-8", "replace"))
     page.close()
-    return page.items
+    # 品牌页用于补充无具体型号的空位，不挤掉能区分版本的图片。
+    return (page.items + page.general)[:48]
 
 
 def shortlist(pages):
     """先覆盖不同来源和相似款。还有空位时补同站的侧面和背面，佐证仍按主域去重。"""
-    seen, used, result, extra = set(), {}, [], {}
-    for batch in zip_longest(*pages):
-        for row in batch:
-            if row is None:
-                continue
-            key = bing_thumbnail_id(row.url)
-            pair = row.model, row.site
-            if not key or key in seen:
-                continue
-            seen.add(key)
-            if used.get(pair, 0) < 2:
-                used[pair] = used.get(pair, 0) + 1
-                result.append(row)
-                if len(result) >= MAX_IMAGES:
-                    return result
-            else:
-                extra.setdefault(pair, []).append(row)
+    used, result, extra, articles = {}, [], {}, {}
+    rows = [row for batch in zip_longest(*pages) for row in batch if row is not None]
+    rows.sort(key=lambda row: not row.model)
+    keys = (bing_thumbnail_id(row.url) or None for row in rows)
+    for i in independent_indices(rows, keys):
+        row = rows[i]
+        pair = row.model or row.brand, row.site
+        if row.signature and articles.setdefault(row.signature, row.site) != row.site:
+            continue
+        if used.get(pair, 0) < 2:
+            used[pair] = used.get(pair, 0) + 1
+            result.append(row)
+            if len(result) >= MAX_IMAGES:
+                return result
+        else:
+            extra.setdefault(pair, []).append(row)
     # 从各图集交替补位，每款每站最多六个视角。只存在一个来源的型号无从交叉核对。
     for batch in zip_longest(*(rows[:4] for (model, _), rows in extra.items()
                                if len({r.site for r in result if r.model == model}) > 1)):
@@ -101,7 +112,8 @@ def choose(matches, *, fallback=False):
     """两张不同图、两个主域都相像才播报。另一个版本几乎同分或更近时不报具体型号。"""
     per_model = {}
     for item, score in matches:
-        if type(score) not in (int, float) or not math.isfinite(score) or not -1.001 <= score <= 1.001:
+        if (not item.model or type(score) not in (int, float)
+                or not math.isfinite(score) or not -1.001 <= score <= 1.001):
             continue
         sites = per_model.setdefault(item.model, {})
         sites[item.site] = max(sites.get(item.site, -2.), score)
@@ -126,11 +138,16 @@ def choose(matches, *, fallback=False):
     return name, "photo"
 
 
-async def _download(photo, client, count, cancelled):
+async def _download(photo, client, count, cancelled, reverse_task=None, seed_task=None):
     """共用有界网络客户端，不追随跳转，不连接结果原站，不访问 API 凭据。"""
-    async def index(query):
-        """只向国内入口交付本机预置的产品词，不把问题或模型自由文本传出。"""
-        if cancelled() or not allowed_query(query):
+
+    async def index(query, *, refined=False):
+        """只向国内入口交付本机预置词或经双路核对后重建的商品名。"""
+        if cancelled() or not query:
+            return []
+        if not allowed_query(query) and not (refined and (
+                catalog_item(query, photo.kind, infer=True).lookup() == query
+                or len(photo.queries) == 3 and valid_shape_query(query, photo.kind))):
             return []
         try:
             count(phone_web_attempts=1, phone_web_image_pages=1)
@@ -140,7 +157,33 @@ async def _download(photo, client, count, cancelled):
             count(phone_web_page_errors=1)
             return None
 
-    pages = await asyncio.gather(*(index(query) for query in photo.queries))
+    # 通用产品先查两个外观图集，保留竞争产品。第三页可以用本轮反搜及网页都指向的规范型号。
+    pending = {task for task in (reverse_task, seed_task) if task is not None}
+    reserve = bool(pending) and photo.kind not in {"", "手机", "手柄"}
+    initial = photo.queries[:2] if reserve or photo.bar else photo.queries[:3]
+    pages = await asyncio.gather(*(index(query) for query in initial))
+    if reserve and not cancelled():
+        done, _ = await asyncio.wait(pending, timeout=4.5)
+        evidence = reverse_task.result() if reverse_task in done else None
+        refined = evidence.equipment_query(pages, photo.kind) if evidence else ""
+        backup = next(iter(photo.queries[2:]), "")
+        # 只有品牌和品类时，同品牌的预置检索词通常保留了更具体的可见特征。
+        if refined and backup and refined.endswith(" 实拍"):
+            brand = catalog_item(backup, photo.kind, infer=True).brand
+            if brand and brand == evidence.suggestion.brand:
+                refined = ""
+        if not refined and seed_task in done and not seed_task.cancelled():
+            seed = seed_task.result()
+            if seed and seed.kind == photo.kind:
+                refined = visual_refinement(seed, photo.queries, pages, evidence)
+        extra = refined if refined and refined not in initial else backup
+        if extra and extra not in initial:
+            page = await index(extra, refined=extra == refined)
+            # 可选模型无新词或超时，原有三页顺序不变，避免挤掉原来可用的缩略图。
+            if reverse_task is None and extra == backup:
+                pages.append(page)
+            else:
+                pages.insert(0, page)
     if cancelled():
         return "", "cancelled", ()
     if photo.bar:
@@ -182,27 +225,26 @@ async def _download(photo, client, count, cancelled):
         await asyncio.gather(*tasks, return_exceptions=True)
     if cancelled():
         return "", "cancelled", ()
-    if sum(not image for image in images) * 2 > len(images):
+    required = [image for row, image in zip(rows, images) if row.model] or images
+    if sum(not image for image in required) * 2 > len(required):
         # 大半参考图取不到时不能归咎于取景，也不能用少量幸存图片排除近似版本。
         return "", "error", ()
     # 两个不同的 CDN 编号也可能返回同一张文件，不能让它为自己作证。
-    unique, conflicts = {}, set()
-    for row, image in zip(rows, images):
-        if image:
-            digest = sha256(image).digest()
-            if unique.setdefault(digest, (row, image))[0].model != row.model:
-                conflicts.add(digest)
-    for digest in conflicts:
-        unique.pop(digest)
+    hashes = (sha256(image).digest() if image else None for image in images)
+    unique = [(rows[i], images[i]) for i in independent_indices(rows, hashes)]
     if not unique:
-        return "", "error", ()
-    items, images = zip(*unique.values())
+        return "", "ambiguous", ()
+    items, images = zip(*unique)
     scores, pixels = await asyncio.to_thread(photo.compare, images, cancelled)
     if cancelled():
         return "", "cancelled", ()
     if len(scores) != len(items) or all(value is None for value in scores):
         return "", "error", ()
     count(phone_web_compared=sum(value is not None for value in scores))
+    if pixels and photo.kind not in {"手机", "手柄"}:
+        scores = await asyncio.to_thread(independent_scores, items, pixels, scores)
+        if cancelled():
+            return "", "cancelled", ()
     value, status = choose(zip(items, scores), fallback=photo.vector is None)
     if photo.kind == "手柄" and pixels:
         match = await asyncio.to_thread(gamepad_match, photo.image, photo.queries, items, images, scores,
@@ -214,7 +256,7 @@ async def _download(photo, client, count, cancelled):
     return value, status, tuple(zip(items, scores))
 
 
-async def _gallery(photo, count, cancelled, client):
+async def _gallery(photo, count, cancelled, client, reverse_task=None, seed_task=None):
     """图库不可用时保留另一路已经获得的证据，查询总量与旧版一致。"""
     if not photo.queries:
         return "", "skipped", ()
@@ -222,7 +264,7 @@ async def _gallery(photo, count, cancelled, client):
     try:
         async with asyncio.timeout(16):
             async with (client or WebSearchClient()).image_batch() as batch:
-                return await _download(photo, batch, count, cancelled)
+                return await _download(photo, batch, count, cancelled, reverse_task, seed_task)
     except SearchCancelled:
         return "", "cancelled", ()
     except (TimeoutError, OSError, SearchError, ValueError, subprocess.SubprocessError, RuntimeError):
@@ -244,11 +286,48 @@ async def _reverse(photo, count, cancelled):
     if status != "ok" or cancelled():
         return None
     result = verify_sources(summary, rows, photo.kind)
+    alternate = getattr(photo, "alternate_kind", "")
+    if alternate and not result.rows and not result.suggestion.brand:
+        other = verify_sources(summary, rows, alternate)
+        if other.inferred_kind() == alternate:
+            result = other
     count(phone_reverse_sites=len({site for _, site in result.rows}))
     return result
 
 
-async def lookup_photo(jpeg, kind_hint, category, count, cancelled, *, client=None, reverse=False):
+def _hint(photo, pairs, sources):
+    """只为后续看图复核提供品类线索，搜索词、用户原话和任何型号都不算分类依据。"""
+    source = getattr(photo, "hint_source", "")
+    if not source:
+        return None
+    if source in {"siglip", "pending"}:
+        articles = dict(sources.articles)
+        sites = {articles.get(row.signature, row.site) for row, score in pairs
+                 if row.site and type(score) in (int, float) and .75 <= score <= 1.001}
+        if len(sites) >= 2 or sources.inferred_kind() == photo.kind:
+            if source == "pending":
+                return photo.kind, "", "siglip+search"
+            source = "siglip+search"
+        elif source == "pending":
+            return None
+    return photo.kind, getattr(photo, "hint_detail", ""), source
+
+
+async def _local_seed(callback, kind, cancelled):
+    """限时并行取一次本机看图建议。失败或过期只影响第三个图集，不影响已获证据。"""
+    try:
+        if not cancelled():
+            async with asyncio.timeout(4.5):
+                data = await callback()
+                if not cancelled():
+                    return visual_seed(data, kind)
+    except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+async def lookup_photo(jpeg, kind_hint, category, count, cancelled, *, client=None, reverse=False, on_hint=None,
+                       visual_hint=None):
     """同一张隐私筛查过的开口图并行核对。仅必应模式不创建浏览器、也不上传图片。"""
     try:
         image = await asyncio.to_thread(cloud_crop, jpeg)
@@ -257,24 +336,48 @@ async def lookup_photo(jpeg, kind_hint, category, count, cancelled, *, client=No
         photo = await asyncio.to_thread(prepare, image, kind_hint, category)
         if cancelled():
             return "", "cancelled"
-        if not photo.queries and reverse is not True:
+        supplement = callable(visual_hint) and photo.kind not in {"手机", "手柄"}
+        if not photo.queries and reverse is not True and not supplement:
             return "", "skipped"
         task = asyncio.create_task(_reverse(photo, count, cancelled)) if reverse is True else None
+        seed_task = (asyncio.create_task(_local_seed(visual_hint, photo.kind, cancelled)) if supplement else None)
         try:
-            value, status, pairs = await _gallery(photo, count, cancelled, client)
+            alternate = getattr(photo, "alternate_kind", "") if not kind_hint else ""
+            if task and (alternate or not photo.kind and not photo.queries):
+                # 图库没有覆盖到该外形时，要求摘要与至少一条独立标题的品类和品牌一致。
+                # 只重试已授权的固定品类检索，不会再次上传照片。
+                evidence = await task
+                if evidence and (kind := evidence.inferred_kind()) and (not photo.kind or kind == alternate):
+                    photo = replace(photo, kind=kind, queries=(kind,), hint_source="reverse", hint_detail="")
+            if seed_task and not photo.kind and not kind_hint and not photo.queries:
+                if seed := await seed_task:
+                    photo = replace(photo, kind=seed.kind, queries=(seed.kind,))
+            if cancelled():
+                return "", "cancelled"
+            value, status, pairs = await _gallery(photo, count, cancelled, client, task, seed_task)
             if cancelled() or status == "cancelled":
                 return "", "cancelled"
             sources = await task if task else Sources()
         finally:
-            if task:
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+            active = [item for item in (task, seed_task) if item is not None]
+            for item in active:
+                item.cancel()
+            if active:
+                await asyncio.gather(*active, return_exceptions=True)
         if cancelled():
             return "", "cancelled"
         # 没有可用的本地品类时，反搜是唯一检索路径。浏览器或网络故障与镜头角度无关。
         if task is not None and status == "skipped":
             status = "error" if sources is None else "miss"
-        value, status = reconcile(photo, value, status, pairs, sources or Sources())
-        return check_family(photo.queries, value, status) if photo.vector is not None else (value, status)
+        sources = sources or Sources()
+        value, status = reconcile(photo, value, status, pairs, sources)
+        if status == "photo":
+            value = spoken_model(photo, value, pairs, sources)
+        if photo.vector is not None:
+            value, status = check_family(photo.queries, value, status)
+        if not value and on_hint is not None and not cancelled():
+            if hint := _hint(photo, pairs, sources):
+                on_hint(hint)
+        return value, status
     except (TimeoutError, OSError, ValueError, subprocess.SubprocessError, RuntimeError):
         return "", "error"

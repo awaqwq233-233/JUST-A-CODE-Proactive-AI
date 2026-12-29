@@ -6,16 +6,20 @@ import time
 import numpy as np
 
 from .dialogue import short_caption, visual_key
+from .phone_answer import refine_answer, visual_prompt
+from .phone_measurement import evidence_for, grounded, resolve_evidence
+from .phone_parts import combine_parts, part_answer, part_prompt
 from .phone_dialogue import PhoneGuard, preparing_visual
 
 
 class ProductProbe:
     """仅让同一台 Mac 上的 MiniCPM 静默补看一次开口图。结果不进入字幕、播报或任务系统。"""
 
-    def __init__(self, sequence, jpeg, guard):
+    def __init__(self, sequence, jpeg, guard, *, appearance=False):
         """单独使用产品请求编号，避免与普通视觉回答、迟到回执或下一问混淆。"""
         self.identifier = f"product:{sequence}"
         self.jpeg, self.guard = jpeg, guard
+        self.appearance = appearance
         self.sent = False
         self.result = asyncio.get_running_loop().create_future()
 
@@ -29,6 +33,9 @@ class ProductProbe:
         if busy:
             return None
         self.sent = True
+        if self.appearance:
+            return {"id": self.identifier, "kind": "question",
+                    "question": "根据画面中主要实物的外形结构和标志说出最可能的品牌和品类没有文字也请判断能看出的类别不要猜代号"}
         return {"id": self.identifier, "kind": "question",
                 "question": "只说画面中央实物的品类和外形比如游戏手柄或三摄手机没有品牌文字也要辨认不要猜型号"}
 
@@ -66,6 +73,9 @@ class VisualReply:
         self.can_request = True
         self.request_jpeg = None
         self.retry_empty = self.retried = False
+        self.partial = ""
+        self.parts = ()
+        self.view_answer = False
         self._observe = getattr(pipeline, "note_phone_visual", None)
 
     def _stage(self, name):
@@ -92,6 +102,11 @@ class VisualReply:
             self.kind, self.subject = kind, subject
             self.owns, self.pending, self.requests, self.sample = False, None, 0, None
             self.last_caption = ''
+            self.partial = ""
+            self.view_answer = isinstance(guard, PhoneGuard) and guard.view_question
+            self.parts = getattr(guard, "visual_parts", ()) if self.view_answer and kind == "question" else ()
+            if watch or not turn_jpeg or remaining < 12:
+                self.parts = ()
             self.retry_empty = self.retried = False
             self.last_request = self.last_check = now - 5
         if self.retry_empty and self.request_jpeg is not None:
@@ -136,12 +151,15 @@ class VisualReply:
         self.request_jpeg = jpeg
         kind = self.kind
         if (isinstance(guard, PhoneGuard) and turn_jpeg is not None and not watch
-                and kind in {"object", "brand", "scene", "activity"}):
+                and kind in {"object", "brand", "scene", "activity", "question"}):
             # 已经发起的单帧问题能用原帧重新回答。依赖上文的追问和持续观察不伪造新上下文。
             guard.interruptible = True
         request = {'id': self.pending, 'kind': kind}
         if kind == "question":
-            request["question"] = subject
+            if self.parts:
+                request["question"] = part_prompt(self.parts[int(self.retried)])
+            else:
+                request["question"] = visual_prompt(subject, retry=bool(self.partial)) if self.view_answer else subject
         elif kind in {'object', 'brand'}:
             if not self.focus:
                 request['kind'] = 'scene'
@@ -177,13 +195,31 @@ class VisualReply:
                 event.get('state') == 'rejected' and self.kind in {"object", "brand", "question"})
             self.retry_empty = retryable and not self.retried and self.requests < 10
             self.owns = self.retry_empty
+            if self.parts and self.retried and self.partial and retryable:
+                self._stage("caption")
+                return combine_parts(self.partial, "")
             return None
         text = event.get('text')
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 140 or re.search(r'[<>\x00-\x1f\x7f]', text):
             self.owns = False
+            if self.parts and self.retried and self.partial:
+                self._stage("caption")
+                return combine_parts(self.partial, "")
             return None
         sentence = short_caption(text, self.kind, self.subject)
-        if self.kind == "question" and visual_key(sentence) == self.subject:
+        if self.parts:
+            # 原问题仍供同轮整体复核。两项只消费本来就有的最多两次视觉请求，首项绝不单独抢播。
+            part = part_answer(self.parts[int(self.retried)], sentence, self.partial)
+            if not self.retried:
+                self.partial = part
+                self.retry_empty = True
+                return None
+            sentence = combine_parts(self.partial, part) or "这一帧没有取得清楚的描述。"
+            self.last_caption = sentence.rstrip("。")
+            self._stage("caption")
+            return sentence
+        if self.kind == "question" and visual_key(sentence) in (
+                self.subject, visual_prompt(self.subject, retry=bool(self.partial))):
             # 有些短答会先复述问句。只保留其后的回答，纯复读则使用原问题重试一次。
             rest = text.strip()[len(sentence):].strip()
             if rest:
@@ -193,6 +229,19 @@ class VisualReply:
                     self.retry_empty = True
                     return None
                 sentence = "这次没能回答，请换个说法。"
+        if self.kind == "question" and self.view_answer:
+            sentence, incomplete = refine_answer(self.subject, sentence, text)
+            evidence = evidence_for(self.subject)
+            if evidence:
+                incomplete = not grounded(evidence, sentence, self.subject)
+            if incomplete and not self.retried and self.requests < 10:
+                self.partial = sentence
+                self.retry_empty = True
+                return None
+            if evidence and (incomplete or self.partial):
+                sentence = resolve_evidence(evidence, self.partial, sentence, self.subject)
+            elif incomplete and self.partial and len(self.partial) > len(sentence):
+                sentence = self.partial
         if (self.focus and self.kind == "object" and not self.retried
                 and sentence in {"看不清具体是哪一种。", "没看清这件物品。"}
                 and re.search(r"鼠标|键盘|耳机|手表|手机|相机|电脑|显示器|音箱|电器|充电器|咖啡豆", self.subject)):

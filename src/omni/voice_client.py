@@ -162,6 +162,11 @@ class VoiceClient:
         with self._lock:
             return dict(self._stats)
 
+    def elapsed_seconds(self) -> int:
+        """工作台只读已发音频的单个计数，允许落后一帧，不等待统计、任务和播报锁。"""
+        blocks = self._stats.get("audio_blocks_sent")
+        return blocks // 10 if blocks is not None else self._stats.get("chunks_sent", 0)
+
     def start(self, timeout=180) -> bool:
         """在专用 asyncio 线程启动并等待 ready；超时完整停止，供 GUI 运行时调用。"""
         with self._lifecycle_lock:

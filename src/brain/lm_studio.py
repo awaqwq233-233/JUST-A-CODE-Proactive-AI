@@ -6,11 +6,10 @@ import asyncio
 from dataclasses import dataclass
 import json
 import time
-from urllib.parse import urlsplit
 
 import httpx
 
-from .model_config import MODEL, REASONING_EFFORTS, reasoning_effort, supports_brain
+from .model_config import MODEL, REASONING_EFFORTS, local_endpoint, reasoning_effort, supports_brain
 
 
 class BrainError(RuntimeError):
@@ -45,16 +44,14 @@ class LMStudioClient:
     """使用已有 httpx 依赖访问 loopback；不加载或自动切换其他模型。"""
 
     def __init__(self, base_url="http://127.0.0.1:12345", model=MODEL,
-                 timeout=90, transport=None):
+                 timeout=90, transport=None, *, exact_key=False):
         """校验本机地址和请求时限；transport 供离线协议测试注入。"""
-        url = urlsplit(base_url)
-        if (url.scheme != "http" or url.hostname not in {"127.0.0.1", "localhost", "::1"}
-                or url.username or url.password or url.query or url.fragment
-                or url.path not in {"", "/"}):
+        if not local_endpoint(base_url):
             raise ValueError("大脑地址须为无路径的本机 HTTP 地址")
         if not model or not 0 < timeout <= 300:
             raise ValueError("模型标识不能为空，请求超时须为 0–300 秒")
         self.base_url, self.model = base_url.rstrip("/"), model
+        self.exact_key = exact_key or model == MODEL
         self.timeout, self.transport = timeout, transport
         self.last_usage = {}
         self.reasoning_effort = reasoning_effort()
@@ -62,12 +59,12 @@ class LMStudioClient:
     def require_loaded_model(self):
         """通过原生清单核对目标实例已加载且支持视觉、工具和所选思考档位。"""
         try:
-            with httpx.Client(trust_env=False, transport=self.transport, timeout=5) as client:
+            with httpx.Client(trust_env=False, transport=self.transport, timeout=min(self.timeout, 5)) as client:
                 response = client.get(self.base_url + "/api/v1/models")
                 response.raise_for_status()
                 models = response.json()["models"]
             for model in models:
-                if self.model == MODEL and model.get("key") != MODEL:
+                if self.exact_key and model.get("key") != self.model:
                     continue
                 for instance in model.get("loaded_instances", []):
                     if instance.get("id") == self.model:

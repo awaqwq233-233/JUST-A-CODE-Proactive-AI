@@ -10,6 +10,31 @@ from src.utils.context import SharedContext
 
 
 @pytest.mark.skipif(sys.version_info[:2] != (3, 11), reason="生产 Gateway GUI 使用 Python 3.11")
+@pytest.mark.parametrize("tools", [False, True])
+@pytest.mark.parametrize("model", [desktop.MODEL, *desktop.CLOUD_MODELS])
+def test_vision_review_is_local_and_independent(monkeypatch, tools, model):
+    """复用正式构造器，拦截真实设备与网络。选 9B 不更换大脑也不签发检索权限。"""
+    monkeypatch.setattr(desktop.GatewayClient, "start", lambda self, timeout: True)
+    monkeypatch.setattr(desktop.GatewayClient, "stop", lambda self: None)
+    monkeypatch.setattr(desktop.BailianConfig, "load", lambda: pytest.fail("不得读取真实凭据"))
+    runtime = desktop.DesktopRuntime()
+    runtime.brain_model = model
+    cfg = Config(gateway_consent_devices=True, gateway_phone_usb=True, phone_vision_review=True,
+                 gateway_brain_url="http://127.0.0.1:23456", brain_model=model, phone_tools=tools,
+                 phone_tools_consent=tools)
+    runtime.start(cfg)
+    try:
+        client = runtime.omni_client
+        assert client.consent_vision_review and runtime.brain_model == client.brain_model == model
+        assert client._reviewer.client.base_url == cfg.gateway_brain_url and client._reviewer.model == "qwen3.5-9b"
+        assert not client.consent_web_search and not client.consent_reverse_search and not client.consent_brand_search
+        assert bool(client.phone_work_factory) == tools
+        assert runtime.memory is runtime.tasks is None
+    finally:
+        runtime.stop()
+
+
+@pytest.mark.skipif(sys.version_info[:2] != (3, 11), reason="生产 Gateway GUI 使用 Python 3.11")
 def test_desktop_requires_consent_without_constructing_client(monkeypatch):
     """未同意前不能构造客户端或访问设备。"""
     calls = []
@@ -172,7 +197,8 @@ def test_local_terminal_status_releases_brain_busy(state):
 @pytest.mark.parametrize("cloud,mode", [
     (False, "reverse"), (False, "web"), (True, "reverse"), (True, "web"), (True, "image"),
 ])
-def test_phone_session_keeps_files_memory_and_desktop_voice_separate(monkeypatch, cloud, mode):
+@pytest.mark.parametrize("brand", [False, True])
+def test_phone_session_keeps_files_memory_and_desktop_voice_separate(monkeypatch, cloud, mode, brand):
     """手机问答不消费桌面待交的文件或接收桌面记忆，语音用量单独进入原生日志。"""
     captured, logs, words = {}, [], []
 
@@ -211,14 +237,18 @@ def test_phone_session_keeps_files_memory_and_desktop_voice_separate(monkeypatch
     runtime.set_task_inputs({"file": "保留"})
     cfg = Config(gateway_consent_devices=True, gateway_phone_usb=True, gateway_transcription_enabled=not cloud,
                  omni_backend="bailian" if cloud else "gateway", bailian_consent=cloud,
+                 brand_search_consent=brand,
                  **{f"phone_{mode}_search": True, f"{mode}_search_consent": True})
     runtime.start(cfg)
+    assert captured["consent_brand_search"] is brand and runtime.omni_client.consent_brand_search is brand
     assert captured["consent_web_search"] is (mode == "web")
     assert captured["consent_reverse_search"] is (mode == "reverse")
     if cloud:
         assert captured["consent_image_search"] is (mode == "image")
+        assert "consent_vision_review" not in captured
     else:
         assert "consent_image_search" not in captured
+        assert captured["consent_vision_review"] is False
     assert all(captured.get(key) is None for key in ("context_provider", "task_submitter", "memory_provider"))
     assert runtime.task_inputs == {"file": "保留"}
     runtime.set_task_inputs({"file": "待交"})

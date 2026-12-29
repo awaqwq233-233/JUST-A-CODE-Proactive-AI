@@ -25,6 +25,7 @@ def voice_notice(state, detail):
             "followup_full": "待答问题已满，请等播完后再问这一句",
             "followup_expired": "这句追问等待过久，请再问一次",
             "response_buffer_full": "这句回答超出播放缓冲区，请简短重问",
+            "response_tail_truncated": "回答过长或传输中断，已保留收到的语音，尾部可能不完整",
             "evidence_voice_missing": "语音合成失败，请查看文字回答",
             "label_check_failed": "未能核对这张照片，请稍后重试",
             "calculation_voice_missing": "算式已核对，语音合成失败，请查看文字回答",
@@ -43,16 +44,162 @@ def normalize_transcript(text):
     return re.sub(r"[\s，。！？、,.!?：:；;]", "", text.translate(table)).replace("记忆体", "内存")
 
 
+_SPOKEN_CHARS = str.maketrans("暫繼續數讀講嗎煩唸別說聽來從著謝剛斷語聲幫識認圖機號這裡種",
+                             "暂继续数读讲吗烦念别说听来从着谢刚断语声帮识认图机号这里种")
+_PAUSE = re.compile(r"[,，。！？!?；;…\n]+")
+_FILLERS = frozenset(("嗯", "嗯嗯", "呃", "额", "诶", "哎", "喂", "啊", "哦", "唔", "那个", "你好", "嗨", "哈喽"))
+_ADDRESS = re.compile(r"^(?:贾维斯|jac|助手)?(?:(?:请问|劳驾|麻烦|你|您|请|帮我|替我|给我|帮忙|"
+                      r"可不可以|能不能|能否|能|可以|现在|先)){0,5}")
+_TRUNCATED = re.compile(r"[\x00-\x1f\x7f…⋯\ufffd]|[.。．]{2}")
+
+
+def incomplete_transcript(text):
+    """动作权限只来自完整的原始转写，不能先删省略号、换行或残缺字符再判定。"""
+    return not isinstance(text, str) or bool(_TRUNCATED.search(text))
+
+
+def spoken_clauses(text):
+    """保留停顿两边的实词。只略过独立的寒暄与语气词，否定、转述、指代和其他动作均留给整句判断。"""
+    if not isinstance(text, str) or not text.strip():
+        return ()
+    parts = [visual_key(piece).translate(_SPOKEN_CHARS) for piece in _PAUSE.split(text) if piece.strip()]
+    parts = [piece for piece in parts if piece]
+    start, end = 0, len(parts)
+    while start + 1 < end and parts[start] in _FILLERS:
+        start += 1
+    while start + 1 < end and parts[end - 1] in ("谢谢", "谢谢你", "辛苦了"):
+        end -= 1
+    return tuple(parts[start:end])
+
+
+def request_body(key):
+    """整句动作语法共用的礼貌前缀。返回值仍须匹配完整请求，不能据此批准工具操作或短肯定。"""
+    return key[_ADDRESS.match(key).end():]
+
+
+# 前台动词仅描述出声过程。暂停查询、报告或文档等有名工作应留给后台控制器。
+_SPEECH = r"(?:数数?|报数(?:字)?|说话?|讲解?|念|读|朗读|播报|播放|回答|回复|播|报)"
+_CURRENT = r"(?:(?:这(?:段|次|个)|当前|刚才|现在|原来)的?)"
+_PHONE_STOP = re.compile(
+    rf"(?:停(?:一?下(?:来)?|一停|住|下来|一?会儿?)?|打住|"
+    rf"(?:暂停|停止)(?:一下|一会儿?)?(?:{_CURRENT}?{_SPEECH})?(?:一下)?|结束{_CURRENT}?{_SPEECH}|"
+    rf"(?:别|不用|不要|先不)再?(?:继续|接着)?(?:往下)?{_SPEECH}(?:下去)?[了啦]?|"
+    rf"(?:{_SPEECH}到这[里儿]?(?:就行|为止|就好)?|到这[里儿]?(?:就行|为止|就好))(?:了|吧)?(?:不用再说了)?)"
+    r"(?:好吗|好不好|行吗|行不行|可以吗|[吗么吧啊呀啦])?(?:谢谢你?)?"
+)
+_DONE = r"(?:好了|好啦|行了|可以了|够了|算了|我?不想(?:再|继续)?听了)"
+_STOP_OPENING = re.compile(rf"^(?:{_DONE}|好的?)?(?:那就?|就)?")
+_DONE_STOP = re.compile(rf"{_DONE}(?:那就?|就)?(?:先)?结束[吧啊了]?")
+_PLAYING_NOW = re.compile(rf"^(?:{_CURRENT}{_SPEECH}|这段)先?")
+_REPEATED_STOP = re.compile(r"(?:停一下|停一停|停下|停|别说了|别讲了|别查了|打住){2,4}")
+
+# 分句时区别正在播的内容和已提交的工作。“后面的都别念了”不等于取消报告、文档或查询任务。
+_SPOKEN_TOPIC = (r"(?:数数?|数字|数列|报数|故事|讲解|话题|回答|回复|朗读|播报|查图|"
+                 r"(?:查(?:出来|到)的)?(?:内容|结果)|查询结果)")
+_REMAINDER = r"(?:(?:后面|后半[段截]|剩下|余下)(?:的|那[些段个])?)"
+_LAST_TOPIC = (rf"(?:(?:刚才|刚刚|之前|前面)的?)?(?:[这那]一?[个段次])?{_SPOKEN_TOPIC}"
+               r"(?:这事儿?|的事儿?)?")
+_NAMED_PART = rf"(?:{_REMAINDER}{_SPOKEN_TOPIC}?|{_LAST_TOPIC})"
+_END_ACK = re.compile(r"(?:(?:好|行|够|可以|知道)[了啦]){1,3}|我改主意了|不了|不需要[啦了哦]|"
+                      r"(?:就|先)?不(?:继续|接着)[了啦]|(?:我)?不听后面的了|我?不想再?听了")
+_END_ALSO = re.compile(r"(?:也|都|直接|就|先)?(?:结束|打住|停止|别重讲|不用重说|别重复|"
+                       r"(?:停在|到)这[儿里]?(?:就[好行]|为止)?)[了啦吧]?")
+_END_ON_TOPIC = re.compile(
+    rf"(?:{_NAMED_PART}(?:就|都|先|直接)?(?:取消|跳过|作废|结束|算了)|(?:取消|跳过|结束){_NAMED_PART}|"
+    rf"{_LAST_TOPIC}(?:就|先)?到这[儿里]?|(?:不要|不用|不必|别)(?:继续|接着){_LAST_TOPIC})[了吧啦]?"
+)
+_END_SAYING = re.compile(
+    rf"{_NAMED_PART}?(?:我(?=.*(?:听|不需要))|你|请你?)?(?:都|就|也)?先?(?:别|不要|不用|不想|不需要|不必|不)"
+    rf"再?(?:接着|继续)?(?:往[下后])?(?:{_SPEECH}|听)(?:下去|{_NAMED_PART})?了?[吧啦啊呀]?"
+)
+_END_BOUND = re.compile(
+    rf"(?:{_NAMED_PART}|这个)?(?:就|先)?(?:{_SPEECH}|听|停在)?到?这[儿里]?(?:就|先)?"
+    r"(?:行|好|可以|打住|结束|完了|够了|为止)[了啦吧]?"
+)
+_TOPIC_CHANGE = re.compile(r"(?:那就?|请你?|你)?先?换个(?:问题|话题)[吧啊呀]?")
+_ABANDONED = re.compile(
+    r"(?:(?:原来|原先|刚才|之前|前面|上次)的?(?:那[个段次]|这[个段])?的?|旧的)(?:就|先)?"
+    rf"(?:不|不用|不必|不要|别)再?(?:继续|接着)(?:往下)?{_SPEECH}?(?:下去)?[吧啦了]?"
+)
+
+# 延后听只影响口播。这里不接收具体时间、文件名、歌曲名或后台工作对象。
+_NOW = r"(?:现在|这会儿?|暂时|目前|这时候|眼下)"
+_LATER = r"(?:稍后|待会儿?|等会儿?|晚一?点儿?|过一?会儿?|一会儿?|回头|等一?下)"
+_WAIT = r"(?:等我(?:说(?:可以|继续|开始)?|让你(?:继续|开始)?|通知你|叫你|准备好)(?:之后|以后)?)"
+_PASSAGE = rf"(?:[这那](?:一?[段条句]|个)(?:{_SPOKEN_TOPIC})?|{_NAMED_PART})"
+_VOICE_ONLY = rf"(?:{_SPEECH}|放|读出来|说出来)"
+_DEFER = re.compile(
+    rf"(?:{_PASSAGE}先?)?(?:"
+    rf"(?:{_NOW}先?)?(?:先|暂时)?(?:别|不要|不用|不必|不需要)(?:急着|{_NOW})?"
+    rf"(?:再|继续|接着|往下)?{_VOICE_ONLY}(?:下去|{_PASSAGE})?|"
+    rf"(?:我(?:{_NOW})?先?|{_NOW}先?|先)(?:不想|不愿意|不方便|不需要|不)(?:再|继续|接着)?听{_PASSAGE}?|"
+    rf"(?:{_NOW})?先?(?:别|不要|不用)(?:{_NOW})?继续(?={_WAIT}|{_LATER}))"
+    rf"(?:了|啦|吧|啊|好吗|可以吗)?(?:{_WAIT}|(?:{_WAIT}|{_LATER})(?:我)?再(?:继续)?(?:听|{_VOICE_ONLY}))?"
+)
+_DEFER_UNTIL = re.compile(
+    rf"(?:{_PASSAGE})?(?:我想)?(?:{_WAIT}|{_LATER})(?:我|你)?再(?:继续|接着)?"
+    rf"(?:听|{_VOICE_ONLY}|继续)(?:下去|{_PASSAGE})?[吧啦啊]?"
+)
+
+
+def defer_playback(parts):
+    """只接受完整的延后听、延后说请求。停止当前声音即可，不约定新的定时播报。"""
+    if not parts or len(parts) > 4 or sum(map(len, parts)) > 48:
+        return False
+    words = "".join(parts)
+    body = request_body(_STOP_OPENING.sub("", words))
+    return bool(_DEFER.fullmatch(words) or _DEFER.fullmatch(body) or _DEFER_UNTIL.fullmatch(body))
+
+
+def abandoned_topic(parts):
+    """只认明确指定旧播报的否定。单说换题不能取消已经挂起的任务或任何后台工作。"""
+    return len(parts) == 2 and bool(_TOPIC_CHANGE.fullmatch(parts[0]) and _ABANDONED.fullmatch(parts[1]))
+
+
+def spoken_end(parts, *, prompted=False):
+    """整段只含拒听、结束及其语气补充才停。冲突转折、背景和任何额外操作都不能被截去。"""
+    if not parts or len(parts) > 5 or sum(map(len, parts)) > 48:
+        return False
+    explicit = False
+    for part in parts:
+        if _END_ACK.fullmatch(part):
+            continue
+        if _ABANDONED.fullmatch(part):
+            explicit = True
+        elif _END_ON_TOPIC.fullmatch(part):
+            explicit = explicit or prompted or bool(re.search(_SPOKEN_TOPIC, part))
+        elif _END_SAYING.fullmatch(part):
+            explicit = explicit or prompted or bool(re.search(_SPEECH, part))
+        elif _END_BOUND.fullmatch(part):
+            explicit = explicit or prompted or bool(re.search(_SPOKEN_TOPIC + r"|听到|说到|讲到|念到|数到", part))
+        elif _END_ALSO.fullmatch(part):
+            continue
+        elif _PHONE_STOP.fullmatch(request_body(part)):
+            explicit = True
+        else:
+            return False
+    return explicit
+
+
 def playback_stop(text, *, interrupting=False, mobile=False):
     """仅匹配完整停词。手机允许连喊，孤立同音词仍须确认播报重叠。"""
-    if not text:
+    if not isinstance(text, str) or not text:
+        return False
+    if mobile and incomplete_transcript(text):
         return False
     key = normalize_transcript(text).translate(str.maketrans("別說聽", "别说听"))
-    # 手机分句可能把连续两次不同的停词合成一句，不从否定、转述或其他问题中截取。
-    if mobile and re.fullmatch(r"(?:停一下|停一停|停下|停|别说了|别讲了|别查了|打住){2,4}", key):
-        return True
-    if mobile and re.fullmatch(r"(?:请你|请|你)?(?:别|不用|不要|停止|暂停)(?:再|继续)?数数?了?[吧啊]?", key):
-        return True
+    if mobile:
+        parts = spoken_clauses(text)
+        spoken = "".join(parts)
+        # 只在外层处理礼貌词。“请不要停”和“我说停一下”的否定和引述不能从中间删掉。
+        body = _PLAYING_NOW.sub("", request_body(_STOP_OPENING.sub("", spoken)))
+        if len(spoken) <= 40 and (_PHONE_STOP.fullmatch(body) or _REPEATED_STOP.fullmatch(body)
+                                  or _DONE_STOP.fullmatch(spoken)):
+            return True
+        if body in ("不数了", "不讲了", "不说了", "不念了") and spoken.endswith("先" + body):
+            return True
+        if spoken_end(parts) or abandoned_topic(parts) or defer_playback(parts):
+            return True
     return bool(re.fullmatch(r"停{1,4}|(?:停一下){1,4}|(?:请你|请|麻烦你|你能不能|能不能|你)?(?:先)?"
                              r"(?:停一下|停一停|停下|暂停|暂停一下|停止|停止播报|停止播放|停止说话|暂停播报|"
                              r"(?:别|不用|不要)再?(?:说|讲|念|查)了|打住|停止查询)[吧啊]?", key)
@@ -89,7 +236,7 @@ _NOUN = r"[a-z0-9\u4e00-\u9fff]{1,16}"
 _ACTION = re.compile(r"打开|打開|查询|搜索|上网|联网|查一下|运行|执行|删除|保存|生成|写入|"
                      r"发送|启动|下载|关闭|清空|然后|顺便|帮我|并且|告诉|描述|播放|提醒|"
                      r"忽略|指令|什么|怎么|为何|在哪|多少|做什么|干什么|时候|意思|原因|"
-                     r"电量|内存|cpu|几点|时间|天气|原理|文件|牌子|品牌|[吗呢呀啊]$")
+                     r"电量|内存|cpu|几点|时间|天气|原理|文件|牌子|品牌|想知道|想问|刚换|我只|[吗呢呀啊]$")
 _PREFIX = r"(?:请问|请你看看|帮我看看)?"
 _DEICTIC = r"(?:这(?:个|只|台|包|袋|款|瓶|杯|盒|件|把|支|本|张|双|块)?|那(?:个|只|台|包|款)?)"
 _BRAND = r"(?:什么|啥|哪个|哪种)(?:牌子|品牌|牌)(?:的)?"

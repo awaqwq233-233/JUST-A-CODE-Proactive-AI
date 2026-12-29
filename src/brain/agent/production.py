@@ -23,6 +23,23 @@ class AgentUnavailable(BrainError):
     """独立环境缺失或版本不符；不得自动回落旧模型执行路径。"""
 
 
+class StageContextFull(BrainError):
+    """受信插件主动截断本次过长的输入。保留已提交的工具检查点，不代表任务已经完成。"""
+
+
+def _context_full(result, task_id):
+    """只接受同一会话唯一终态中的固定错误，网页正文、模型回答和工具参数不能申请新的阶段。"""
+    if (not isinstance(result, dict) or not task_id or result.get("session_id") != task_id
+            or result.get("finish_reason") != "error"):
+        return False
+    terminal = result.get("terminal")
+    if not isinstance(terminal, list) or len(terminal) != 1 or not isinstance(terminal[0], dict):
+        return False
+    reason = terminal[0].get("reason")
+    return (isinstance(reason, dict) and reason.get("kind") == "error"
+            and isinstance(reason.get("error"), dict) and reason["error"].get("message") == "JAC context budget")
+
+
 def check_installation():
     """在采集前以独立解释器核对全部版本与插件，不调用模型或下载资源。"""
     python = CACHE / "venv/bin/python"
@@ -284,6 +301,9 @@ class HarnessBrain:
                 raise BrainError("Agent 运行失败，见本地任务记录")
             result = json.loads((self.run_dir / "worker.out").read_text(encoding="utf-8"))
             expected_finish = "blocked" if execute is None or stop_tool else "completed"
+            if (not cloud and domain == "assistant" and stop_tool == "finish" and boundary.trace
+                    and len(boundary.trace) == len(boundary.calls) and _context_full(result, self.task_id)):
+                raise StageContextFull("本轮上下文已满，已保存工具进度")
             if result.get("session_id") != self.task_id or result.get("finish_reason") != expected_finish:
                 raise BrainError("Agent 未完整完成回合")
             if len(boundary.trace) != len(boundary.calls) or not boundary.trace:

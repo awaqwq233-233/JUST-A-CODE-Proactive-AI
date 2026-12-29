@@ -52,8 +52,18 @@ class MemoryWindow(QDialog):
         layout.addLayout(pending_buttons)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
-        self.timer.start(500)
         self.refresh()
+
+    def showEvent(self, event):
+        """只在记忆面板可见时刷新本机快照。"""
+        super().showEvent(event)
+        self.refresh()
+        self.timer.start(500)
+
+    def hideEvent(self, event):
+        """窗口隐藏不再读取记忆列表，不中止用户已提交的更正。"""
+        self.timer.stop()
+        super().hideEvent(event)
 
     def send(self, op, **values):
         """单次变更提交到后台，有未完成操作时不覆盖其回执。"""

@@ -9,11 +9,13 @@ from . import bailian_protocol as protocol, phone_labels
 from .bailian_usage import usage_counts
 from .phone_dialogue import matches_calculation, number_answer
 from .phone_interrupt import RESUME_CUES
+from .phone_receipt import observation, valid_cloud_line
 
 
 # 仅这几条固定句允许在一次启动内复用。检索结果、画面文字和算式均不留存。
-FIXED = frozenset((*RESUME_CUES.values(), phone_labels.CUE, phone_labels.NO_FRAME_CUE, phone_labels.SEARCH_CUE,
-                   phone_labels.SEARCH_MISS, phone_labels.SEARCH_FAILED, phone_labels.WEB_FAILED))
+FIXED = frozenset((*RESUME_CUES.values(), phone_labels.CUE, phone_labels.TARGET_CUE, phone_labels.NO_FRAME_CUE,
+                   phone_labels.SEARCH_CUE, phone_labels.SEARCH_MISS, phone_labels.SEARCH_FAILED,
+                   phone_labels.WEB_FAILED))
 _CALCULATION = re.compile(r"([0-9]{1,2}(?:加上?|减去?|乘以?|除以?)[0-9]{1,2})等于负?[0-9]{1,4}。")
 
 
@@ -35,12 +37,30 @@ class NarrationGuard:
 
 
 def permitted(text):
-    """仅允许固定句、重新验算通过的两数整算及本机组装的证据句进入播报指令。"""
+    """仅允许固定句、整算、型号证据和签发的公开任务回执；普通文字没有任务补读权限。"""
     if not isinstance(text, str) or not 1 <= len(text) <= 128:
         return False
+    if type(text) is not str:
+        return valid_cloud_line(text)
     if match := _CALCULATION.fullmatch(text):
         return number_answer(match[1] + "等于几") == text
     return text in FIXED or phone_labels.valid_evidence(text)
+
+
+def prompt_timeout(text):
+    """允许通过签发校验的天气等短摘要按字数收齐尾音，保留普通短句原有的费用和等待边界。"""
+    if valid_cloud_line(text):
+        return min(42, max(9, 5 + len(text) // 3))
+    return 6 if text in FIXED else 9
+
+
+def _readout(text):
+    """只有签发的任务回执可以把百分号、摄氏度预先换成口语。数值、范围和限定语保持原样。"""
+    line = phone_labels.readout_text(text)
+    if valid_cloud_line(text):
+        line = re.sub(r"(?<![\d.])(\d{1,3}(?:\.\d+)?)\s*%", r"百分之\1", line)
+        line = re.sub(r"(?<=\d)\s*(?:℃|°[Cc])", "摄氏度", line)
+    return line
 
 
 def _key(text):
@@ -118,11 +138,31 @@ async def render(ws, voice, text, count, cancelled):
     """按 Manual 事件时序提交提示音，等 committed 后仅请求一次，不占用主连接的输入与响应队列。"""
     if cancelled() or not permitted(text):
         return None
-    await protocol.initialize_prompt(ws, voice, phone_labels.readout_text(text))
+    if not await protocol.initialize_prompt(ws, voice, _readout(text), cancelled=cancelled):
+        return None
+    return await _submit(ws, voice, text, count, cancelled)
+
+
+async def render_scene(ws, voice, jpeg, count, cancelled):
+    """只为本次主动点击提交一张图，沿用已选实时音色。图和答复均不进入主会话或播报缓存。"""
+    image = protocol.encode_image(jpeg)
+    if not image or cancelled():
+        return None
+    await protocol.initialize_scene(ws, voice)
+    return await _submit(ws, voice, None, count, cancelled, image=image)
+
+
+async def _submit(ws, voice, text, count, cancelled, *, image=None):
+    """独立连接先发合成触发音，再附可选的单张图。手动提交和请求只执行一次。"""
     for audio in _trigger():
         if cancelled():
             return None
         await protocol.send(ws, "input_audio_buffer.append", audio=audio)
+    if image:
+        if cancelled():
+            return None
+        await protocol.send(ws, "input_image_buffer.append", image=image)
+        count(phone_debug_images=1, images_sent=1)
     if cancelled():
         return None
     await protocol.send(ws, "input_audio_buffer.commit")
@@ -140,7 +180,10 @@ async def render(ws, voice, text, count, cancelled):
         cancelled.requested = True
     await protocol.send(ws, "response.create")
     # 主对话从 created 得知一次自动请求。这里由客户端显式发起，断开前没有回执也须提示费用未知。
-    count(cloud_prompt_requests=1, responses_created=1)
+    if image:
+        count(phone_debug_scene_requests=1, responses_created=1)
+    else:
+        count(cloud_prompt_requests=1, responses_created=1)
     return await _receive(ws, voice, text, count, cancelled)
 
 
@@ -150,7 +193,8 @@ async def _receive(ws, voice, text, count, cancelled):
     fragments, pcm = "", []
     audio_done = invalid = False
     samples = 0
-    for _ in range(768):
+    duration = max(18, prompt_timeout(text))
+    for _ in range(768 * duration // 18):
         event = await protocol.receive(ws)
         kind = event["type"]
         if kind in ("response.created", "response.done"):
@@ -171,11 +215,18 @@ async def _receive(ws, voice, text, count, cancelled):
                 transcript = final_transcript(response, part, transcript)
                 if (invalid or cancelled() or response.get("status") != "completed" or not audio_done
                         or not transcript or not pcm or samples < 4800
-                        or (fragments and _key(fragments) != _key(transcript))
-                        or not (matches(text, transcript) or matches(phone_labels.readout_text(text), transcript))):
+                        or (fragments and _key(fragments) != _key(transcript))):
                     return None
                 result = np.concatenate(pcm)
-                return result if np.abs(result).max() > .001 else None
+                if np.abs(result).max() <= .001:
+                    return None
+                if text is None:
+                    # 只有手动看图采用本次原声，不允许把生成内容二次送入朗读、指令或记忆接口。
+                    line = observation(transcript)
+                    return (line, result) if line else None
+                if matches(text, transcript) or matches(_readout(text), transcript):
+                    return result
+                return None
         if cancelled():
             return None
         if kind not in ("response.audio.delta", "response.audio.done",
@@ -196,7 +247,7 @@ async def _receive(ws, voice, text, count, cancelled):
         if kind == "response.audio.delta":
             block = protocol.decode_audio(event.get("delta"))
             samples += len(block)
-            if audio_done or samples > 18 * 24000:
+            if audio_done or samples > duration * 24000:
                 return None
             pcm.append(block)
         elif kind == "response.audio.done":

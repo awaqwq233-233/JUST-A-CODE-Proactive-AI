@@ -106,6 +106,20 @@ def test_refine_only_with_two_distinct_supported_sites():
     assert title_tone("glacier blue") == "浅蓝"
 
 
+def test_common_finish_balances_only_a_publicly_corroborated_generation():
+    """第三页补查的是已有两站记录但图集稀疏的相邻代，不能从单条或推算的号码扩词。"""
+    bar = CameraBar(2.29, "银")
+    assert len(bar.queries()) == 2 and any("银" not in query for query in bar.queries())
+    common = [candidate("iPhone 25 Pro", f"{i}.cn", "银") for i in range(5)]
+    rare = [candidate("iPhone 26 Pro", f"{i}.com", "银") for i in range(2)]
+    other = [candidate("iPhone 28 Pro", f"{i}.net", "银") for i in range(2)]
+    assert refinement(bar, [common, rare]) == "iPhone 26 Pro 银色 实拍"
+    assert refinement(bar, [common, [rare[0], rare[0]]]) == "iPhone 25 Pro 银色 实拍"
+    assert refinement(bar, [common, other]) == "iPhone 25 Pro 银色 实拍"
+    assert refinement(bar, [common[:3], rare]) == "iPhone 25 Pro 银色 实拍"
+    assert not refinement(bar, [[common[0]], [rare[0]]])
+
+
 def test_verify_sources_filters_title_noise_and_reprints():
     """只采信单款原站标题，摘要不能变成第二站。新配色词只允许做同机颜色对照。"""
     sources = verify_sources("iPhone 16 Pro Max", [
@@ -254,3 +268,47 @@ def test_more_results_cannot_defeat_a_visually_closer_single_site():
     """有一张更相似但缺少佐证的竞争图时，不给出由图库收录数量决定的错误代际。"""
     pairs = matches("iPhone 17 Pro", tone="银") + [(candidate("iPhone 23 Pro", "x.cn"), .915)]
     assert reconcile(handset(tone="银"), "", "ambiguous", pairs, Sources()) == ("iPhone Pro", "photo_series")
+
+
+@pytest.mark.parametrize("tone", ["银", "黑", ""])
+def test_single_generation_gallery_can_give_only_a_tentative_match(tone):
+    """同壳同色的唯一候选可作对照，但不能据此肯定具体代际。反搜双站核对仍可解除限制。"""
+    from src.omni import phone_web
+    from src.omni.phone_labels import valid_evidence
+    subject = handset(tone=tone)
+    pairs = matches("iPhone 23 Pro", tone=tone)
+    value, state = reconcile(subject, "", "miss", pairs, Sources("iPhone 23 Pro"))
+    assert (value, state) == ("iPhone 23 Pro", "photo_options")
+    answer = phone_web._answer(phone_web.Evidence("", {}), ("model",), None, value, state)
+    assert valid_evidence(answer.text) and "只找到这一代" in answer.text and "代际还不能确认" in answer.text
+    sources = Sources("", (("iPhone 23 Pro", "a.cn"), ("iPhone 23 Pro", "b.cn")))
+    assert reconcile(subject, "", "miss", pairs, sources) == (value, "photo")
+
+
+def test_unclear_camera_span_keeps_two_supported_generation_families():
+    """两代各有双站图源、几何尺寸分不清时允许列出两代系列，不能断言是标准款。"""
+    from src.omni import phone_web
+    from src.omni.phone_labels import valid_evidence
+    pairs = matches("iPhone 23 Pro", tone="银") + matches("iPhone 24 Pro Max", tone="银", best=.87)
+    value, state = reconcile(handset(2.42, "银"), "", "miss", pairs, Sources())
+    assert (value, state) == ("iPhone 24 Pro系列或iPhone 23 Pro系列", "photo_options")
+    answer = phone_web._answer(phone_web.Evidence("", {}), ("model",), None, value, state)
+    assert valid_evidence(answer.text) and "代际和大小还分不清" in answer.text
+
+
+def test_neutral_back_with_a_wide_gap_preserves_a_well_supported_competitor():
+    """图库偏重某代，另一代有多站支持时列出候选，不能把三四家同款图当成唯一版本。"""
+    pairs = [(candidate("iPhone 25 Pro", f"{i}.cn", "银"), .93) for i in range(3)]
+    pairs += matches("iPhone 26 Pro", tone="银", best=.85)
+    assert reconcile(handset(tone="银"), "", "ambiguous", pairs, Sources()) == (
+        "iPhone 25 Pro或iPhone 26 Pro", "photo_options")
+
+
+def test_moderate_handset_neighbours_can_support_the_series_but_not_a_generation():
+    """三家中等相似度和机身布局可说明共同系列，只有两个域名或相互矛盾的反搜则不能。"""
+    subject = handset(tone="银")
+    pairs = [(candidate("iPhone 25 Pro", f"{i}.cn", "银"), .81) for i in range(3)]
+    assert reconcile(subject, "", "miss", pairs, Sources()) == ("iPhone Pro", "photo_series")
+    assert reconcile(subject, "", "miss", pairs[:2] + pairs[:1], Sources()) == ("", "miss")
+    direct = Sources("", tuple((f"iPhone {num} Pro", f"site{i}.com") for i in range(2) for num in (23, 25)))
+    assert reconcile(subject, "", "miss", pairs, direct) == ("", "ambiguous")

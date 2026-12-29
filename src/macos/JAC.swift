@@ -54,9 +54,9 @@ struct JACApp: App {
                 Button("百炼配置…") { model.send("credentials") }.disabled(!model.unlocked)
             }
             CommandMenu("工作台") {
-                Button(model.phase == "idle" ? "启动语音" : "停止语音") { model.toggleVoice() }
+                Button(model.voiceButtonTitle) { model.toggleVoice() }
                     .keyboardShortcut("v", modifiers: [.command, .shift])
-                    .disabled(!model.connected || model.phase == "stopping")
+                    .disabled(!model.canToggleVoice)
                 Button("停止电脑操作") { model.send("control", ["id":"", "action":"stopActions"]) }
                     .keyboardShortcut(".", modifiers: [.command, .shift])
                 Divider()

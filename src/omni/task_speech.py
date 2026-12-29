@@ -92,7 +92,9 @@ class SpeechJob:
     memory_revision: int | None = None
     memory_refs: list = field(default_factory=list)
     pcm: list = field(default_factory=list)
-    count_tail: tuple[str, ...] = ()
+    remaining_lines: tuple[str, ...] = ()
+    phone_receipt: bool = False
+    sample_limit: int = 26 * 24000
     buffered: int = 0
     group_start: int = 0
     attempts: int = 0
@@ -161,6 +163,12 @@ class TaskSpeechQueue:
             return False
         if guard.topic == "count":
             return handoff and bool(guard.count_sequence) and caption.replace("，", "、") == guard.count_sequence
+        if guard.topic == "reply" and guard.brand_inflight:
+            # 此时新前台可已接管对话。只放行复核协程在管线锁内临时签发的一次提交，不能泛化到旧回复。
+            return (guard.brand_requested and not guard.manual and not handoff and not guard.paused
+                    and not guard.suspended and not state.saved and guard.view_question
+                    and re.fullmatch(r"visual:[0-9]+:[0-9]+", identifier) is not None
+                    and getattr(guard, "brand_delivery", None) == (identifier, caption))
         from .phone_labels import valid_evidence
         return guard.topic == "search" and valid_evidence(caption)
 
@@ -183,6 +191,8 @@ class TaskSpeechQueue:
             if (guard.is_set() or not self.pipeline.current(self.pipeline.generation)
                     or not self._owns_reply(identifier, caption, guard, handoff=handoff)):
                 return False
+            if getattr(guard, "brand_delivery", None) is not None:
+                guard.brand_delivery = None
             if self._park(self.pending):
                 self.pending = None
             suspended = isinstance(guard, PhoneGuard) and guard.suspended
@@ -195,7 +205,8 @@ class TaskSpeechQueue:
                 self.callbacks.on_task_event("reply_audio_failed", {"code": "speech_busy"})
                 return False
             purpose = "greeting" if identifier.startswith("greet:") else "visual"
-            count_tail = ()
+            remaining_lines = ()
+            receipt = False
             if isinstance(guard, PhoneGuard):
                 guard.protect(seconds=12, visual=purpose == "visual")
                 if guard.topic == "count":
@@ -206,9 +217,15 @@ class TaskSpeechQueue:
                         return False
                     # 缺少本模板的预制语料时，也不让引擎一次生成二十个数字。
                     groups = tuple("。".join(words[i:i+5]) + "。" for i in range(0, len(words), 5))
-                    caption, count_tail = groups[0], groups[1:]
+                    caption, remaining_lines = groups[0], groups[1:]
+                elif re.fullmatch(r"visual:[0-9]+:(?:task|report)", identifier):
+                    # 仅处理本机工具的朗读副本。保留原会话、原打断标记和一次整句交付。
+                    from .phone_spoken import local_parts
+                    groups = local_parts(caption)
+                    caption, remaining_lines = groups[0], groups[1:]
+                    receipt = True
             job = SpeechJob(identifier, self.pipeline.generation, caption, self.clock() + 12,
-                            purpose=purpose, cancellation=guard, count_tail=count_tail)
+                            purpose=purpose, cancellation=guard, remaining_lines=remaining_lines, phone_receipt=receipt)
             # 转写确认插话时，后台缓存查找可能还未返回。旧任务不能挤占前台问题的待发位。
             if suspended:
                 if not self._park(job):
@@ -248,10 +265,16 @@ class TaskSpeechQueue:
             if self.active or not self.pending:
                 return None
             job = self.pending
-            if remaining < (5 if job.purpose in {"visual", "greeting"} else 15):
+            required = 5 if job.purpose in {"visual", "greeting"} else 15
+            if job.phone_receipt:
+                # 每个后续段要再占一次上行，轮换前不启动明显来不及合成的报告。
+                required = max(required, 2 + 4 * len(job.remaining_lines))
+            if remaining < required:
                 self.pending = None
                 job.cancellation.set()
                 self._notify("skipped", job, "session_ending")
+                return None
+            if job.phone_receipt and (job.cancellation.paused or job.cancellation.reviewing):
                 return None
             if not ready or not (self.pipeline.user_quiet() or
                                  (job.purpose == "visual" and preparing_visual(job.cancellation))):
@@ -260,6 +283,10 @@ class TaskSpeechQueue:
                 raise ValueError("任务播报标识不合法")
             self.pending, self.active = None, job
             job.deadline = now + 30
+            if job.phone_receipt:
+                # 仍逐段限制十二秒，整份只在轮换余量足够时可超过原本的二十六秒。
+                # 手机端轮换后最多再排空二十八秒，给最后一段合成留十秒。
+                job.sample_limit = min(36, max(26, 18 + remaining)) * 24000
             if isinstance(job.cancellation, PhoneGuard):
                 job.cancellation.protect(seconds=30, visual=job.purpose == "visual")
             self._notify("sent", job)
@@ -307,7 +334,7 @@ class TaskSpeechQueue:
                 self.counters["audio_samples"] += len(samples)
                 if job.purpose in {"visual", "greeting"}:
                     job.buffered += len(samples)
-                    if job.received > 12 * 24000 or job.buffered > 26 * 24000 or len(job.pcm) >= 128:
+                    if job.received > 12 * 24000 or job.buffered > job.sample_limit or len(job.pcm) >= 128:
                         job.cancellation.set()
                         self.active = None
                         self._notify("failed", job, "speech_audio_mismatch")
@@ -337,11 +364,14 @@ class TaskSpeechQueue:
             job.buffered -= job.received
             del job.pcm[job.group_start:]
             job.attempts += 1
-            separator = "，" if job.attempts == 1 else "、"
-            job.text = re.sub(r"[，。、]", separator, job.text[:-1]) + "。"
-            self.counters["count_retries"] += 1
+            if job.phone_receipt:
+                self.counters["receipt_retries"] += 1
+            else:
+                separator = "，" if job.attempts == 1 else "、"
+                job.text = re.sub(r"[，。、]", separator, job.text[:-1]) + "。"
+                self.counters["count_retries"] += 1
         else:
-            job.text, job.count_tail = job.count_tail[0], job.count_tail[1:]
+            job.text, job.remaining_lines = job.remaining_lines[0], job.remaining_lines[1:]
             job.group_start = len(job.pcm)
             job.attempts = 0
         job.identifier += ":r" if retry else ":n"
@@ -366,6 +396,17 @@ class TaskSpeechQueue:
                 self._notify("started", job)
                 return
             if self._complete(job, event):
+                if job.phone_receipt:
+                    # 字面回执可能完整而原声只生成了零头。仅拦截明显异常的时长，不拿估算代替复听。
+                    syllables = len(re.findall(r"[\u4e00-\u9fff]", job.text))
+                    if syllables >= 12 and job.received < 2400 * syllables:
+                        if not job.attempts:
+                            self._next_group(job, retry=True)
+                            return
+                        job.cancellation.set()
+                        self.active = None
+                        self._notify("failed", job, "speech_audio_mismatch")
+                        return
                 if accurate is not True:
                     if accurate is False and job.attempts < 2:
                         self._next_group(job, retry=True)
@@ -374,7 +415,7 @@ class TaskSpeechQueue:
                     self.active = None
                     self._notify("failed", job, "count_review_failed" if accurate is False else "count_review_missing")
                     return
-                if job.count_tail:
+                if job.remaining_lines:
                     self._next_group(job, retry=False)
                     return
                 self._notify("completed", job)

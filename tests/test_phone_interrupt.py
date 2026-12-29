@@ -136,9 +136,9 @@ def test_arithmetic_checks_exact_spoken_result(text, ok):
     assert matches_calculation(text, "3加5等于8。") is ok
 
 
-def local_phone():
+def local_phone(*, web=False):
     """构造和产品一致的本地话轮、任务语音队列和播放回调，跳过外部模型启动。"""
-    client = GatewayClient(phone_usb=True, transcription_enabled=True)
+    client = GatewayClient(phone_usb=True, transcription_enabled=True, consent_devices=True, consent_web_search=web)
     pipeline = TaskPipeline(client.callbacks)
     pipeline.perception_only = pipeline.phone_question_enabled = True
     pipeline.begin_session()
@@ -146,7 +146,8 @@ def local_phone():
     pipeline.frame_at = lambda _: b"current"
     client._pipeline, client._speech = pipeline, TaskSpeechQueue(pipeline, client.callbacks)
     client.resume_audio = {name: np.full(1200, -.5, np.float32) for name in RESUME_CUES}
-    return client, pipeline, LiveDevices(None, None, 0)
+    client._devices = LiveDevices(None, None, 0)
+    return client, pipeline, client._devices
 
 
 def decide(pipe, token, text):
@@ -363,8 +364,8 @@ def test_local_voice_search_can_be_interrupted_without_second_lookup(monkeypatch
     """一句型号问题启动的在途查图可以被算式打断。返回结果只在同意后播一次。"""
     from src.omni import phone_web
     from src.omni.phone_evidence import Evidence
-    client, pipe, devices = local_phone()
-    client._devices, client.consent_web_search, client._remaining_inputs = devices, True, 24
+    client, pipe, devices = local_phone(web=True)
+    client._remaining_inputs = 24
     pipe.frame_at = lambda _: b"only-one"
     started, release, requests = asyncio.Event(), asyncio.Event(), []
 
@@ -513,7 +514,9 @@ def test_cloud_voice_search_and_foreground_turn_do_not_share_billing_or_audio(mo
     from src.omni import phone_cloud
     from src.omni.phone_evidence import Evidence
     settings = BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "offline")
-    client = BailianClient(settings=settings, phone_usb=True, consent_image_search=True)
+    client = BailianClient(settings=settings, phone_usb=True, consent_image_search=True,
+                           consent_cloud=True, consent_devices=True)
+    client.voice = "qwen-omni-vc-offline-voice-fixture"
     devices = LiveDevices(None, None, 0, streaming=True, playback_prebuffer_seconds=0)
     client._devices, client.search_settings = devices, settings
     client.resume_audio["search"] = np.full(1200, -.5, np.float32)
@@ -532,7 +535,7 @@ def test_cloud_voice_search_and_foreground_turn_do_not_share_billing_or_audio(mo
 
     async def run():
         """非数学问题使用普通云端响应，检查断开和拒绝时字幕也不泄露。"""
-        session = _Conversation(client, None, devices)
+        session = client._phone_session = _Conversation(client, None, devices)
         photo = await cloud_start(session, "photo")
         photo.frame = b"at-onset"
         transcribe(session, "photo", "这是什么型号")

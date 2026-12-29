@@ -495,7 +495,8 @@ def test_gateway_uses_current_probe_only_and_never_loads_bailian(monkeypatch, st
     guard = PhoneGuard()
     guard.protect()
     gateway = GatewayClient(phone_usb=True, transcription_enabled=True, consent_web_search=True,
-                            brain_model="qwen4-max")
+                            consent_devices=True, brain_model="qwen4-max")
+    gateway._devices = SimpleNamespace(disconnected=False, error=None)
     gateway._pipeline = SimpleNamespace(phone_question_enabled=True, stats=lambda: {},
         finish_label=lambda request, answer: replies.append(answer), take_prepared_reply=lambda owner: None)
     gateway.callbacks.on_text_delta = forbidden
@@ -504,7 +505,7 @@ def test_gateway_uses_current_probe_only_and_never_loads_bailian(monkeypatch, st
     async def run():
         """模拟本机 WS 回包，与普通转写及输入接收互不等待。"""
         jpeg = frame()
-        pending = asyncio.create_task(gateway._identify((27, guard, ("model",), jpeg), None))
+        pending = asyncio.create_task(gateway._identify((27, guard, ("model",), jpeg), gateway._devices))
         async with asyncio.timeout(2):
             while gateway._product_probe is None and not pending.done():
                 await asyncio.sleep(.002)
@@ -536,6 +537,7 @@ def test_gateway_uses_current_probe_only_and_never_loads_bailian(monkeypatch, st
 def test_cloud_verification_still_uses_bailian_exclusively(monkeypatch, enabled):
     """模拟百炼实时开口到独立查图的完整授权与回执，证明授权关闭也不会改用免费入口。"""
     from src.omni import bailian_client
+    from src.omni.media import LiveDevices
     settings = BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "dummy-offline")
     cloud = bailian_client.BailianClient(settings=settings, consent_devices=True, phone_usb=True,
                                          consent_cloud=True, consent_image_search=enabled)
@@ -551,11 +553,17 @@ def test_cloud_verification_still_uses_bailian_exclusively(monkeypatch, enabled)
 
     async def session(*, rotating):
         """只执行实际云端证据检查，不创建网络连接、硬件或播放流。"""
-        reply = phone_cloud.CloudReply(cloud, None, None, "test", False)
-        reply.frame, reply.complete = frame(), True
-        assert reply.classify("具体是什么型号")
-        text, _, _ = await reply._verify(forbidden)
-        assert ("搜到的相似款" in text) == enabled
+        devices = cloud._devices = LiveDevices(None, None, 0, streaming=True)
+        connection = cloud._phone_session = bailian_client._Conversation(cloud, None, devices)
+        try:
+            reply = phone_cloud.CloudReply(cloud, devices, None, "test", False)
+            reply.frame, reply.complete = frame(), True
+            assert reply.classify("具体是什么型号")
+            text, _, _ = await reply._verify(forbidden)
+            assert ("搜到的相似款" in text) == enabled
+        finally:
+            connection._cancel_turns()
+            cloud._devices = None
 
     monkeypatch.setattr(bailian_client, "selected_voice", lambda _: "Tina")
     monkeypatch.setattr(phone_cloud, "read_labels", lambda _: reading(["WH-1000XM5"]))

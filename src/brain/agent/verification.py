@@ -4,7 +4,11 @@ import re
 import zipfile
 from xml.etree import ElementTree as ET
 
+from .boundary import AgentRefused
 from .materials import office_text
+from .office_output import csv_projection, read_csv_artifact
+from .phone_delivery import missing_files
+from .summary_checks import inspect_summary
 from .table_tools import office_tables, checked_rows
 
 
@@ -33,24 +37,62 @@ def validate_criteria(criteria):
     return criteria
 
 
+def _tables(name, data):
+    """只从待交付的实际字节回读，合计核对与结构检查使用相同的列和单元格。"""
+    if name.casefold().endswith('.csv'):
+        return {'数据': read_csv_artifact(data)}
+    return {sheet: checked_rows(rows) for sheet, rows in office_tables(data, '.xlsx').items()}
+
+
+def _summary_errors(summaries, answer):
+    """每张新表分别检查合计行，口头总数只能与唯一一张含义明确的工作表比较。"""
+    errors = [name + '：' + error for name, result in summaries if result
+              for error in result.cell_errors()]
+    if not errors and len(summaries) == 1 and summaries[0][1] and answer:
+        errors.extend(summaries[0][1].answer_errors(answer))
+    return errors
+
+
+def check_phone_totals(tools, answer):
+    """完成和部分交付在结束前都核对明细，允许模型在同一任务里修正原名草稿。"""
+    if not getattr(tools, 'phone', False):
+        return
+    summaries = []
+    for name, data in tools.artifacts.items():
+        if not name.casefold().endswith(('.csv', '.xlsx')):
+            continue
+        if tools.record.get('artifact_sources', {}).get(name):
+            # 原样导出的来源只核对完整性，不能要求模型替用户修改源表的口径。
+            summaries.append((name, None))
+            continue
+        try:
+            summaries.extend((name, inspect_summary(table, tools.task)) for table in _tables(name, data).values())
+        except (AgentRefused, ValueError, KeyError, OSError, ET.ParseError, zipfile.BadZipFile):
+            raise AgentRefused('表格无法回读，请修正草稿后再提交') from None
+    if errors := _summary_errors(summaries, answer):
+        raise AgentRefused('；'.join(errors))
+
+
 def validate_artifacts(tools):
     """真实打开每个产物并检查结构、字段、行数与数据来源，不宣称主观内容必然正确。"""
-    errors, checks = [], []
+    errors, checks, summaries = [], [], []
     criteria = tools.record.get('acceptance', {})
     for name in criteria.get('required_files', []):
         if name not in tools.artifacts:
             errors.append('缺少文件：' + name)
-    outputs = ' '.join(re.findall(r'(?:生成|制作|导出|输出|创建|写一份|做一份|给我一份)([^，。；;\n]{0,80})', tools.task))
-    if re.search(r'Word|word|docx', outputs) and not any(name.endswith('.docx') for name in tools.artifacts):
-        errors.append('用户要求Word，但尚未生成DOCX')
-    if re.search(r'Excel|xlsx|表格', outputs, re.I) and not any(name.endswith('.xlsx') for name in tools.artifacts):
-        errors.append('用户要求表格，但尚未生成XLSX')
+    phone = getattr(tools, 'phone', False)
+    if not phone or tools.record.get('source', {}).get('job') == 'assistant':
+        formats = None if phone else {'.csv', '.xlsx', '.docx'}
+        if missing := missing_files(tools.task, tools.artifacts, formats=formats):
+            errors.append(missing)
     for name, data in tools.artifacts.items():
         try:
-            if name.endswith('.xlsx'):
-                tables = office_tables(data, '.xlsx')
-                for title, rows in tables.items():
-                    table = checked_rows(rows)
+            if name.casefold().endswith(('.xlsx', '.csv')):
+                is_csv = name.casefold().endswith('.csv')
+                tables = _tables(name, data)
+                if not tables:
+                    raise AgentRefused('表格没有工作表')
+                for title, table in tables.items():
                     count = len(table['rows'])
                     if set(criteria.get('required_columns', [])) - set(table['headers']):
                         errors.append(name + '缺少要求的字段')
@@ -59,8 +101,12 @@ def validate_artifacts(tools):
                     if count < criteria.get('min_rows', 0):
                         errors.append(name + '行数不足')
                     source_id = tools.record.get('artifact_sources', {}).get(name)
+                    if phone:
+                        summaries.append((name, None if source_id else inspect_summary(table, tools.task)))
                     if source_id:
                         source = tools.materials.sources[source_id]['table']
+                        if is_csv:
+                            source = csv_projection(source)
                         if table != source:
                             errors.append(name + '与实际数据表内容不一致')
                     checks.append({'file': name, 'sheet': title, 'rows': count, 'columns': table['headers']})
@@ -74,8 +120,11 @@ def validate_artifacts(tools):
             else:
                 text = data.decode('utf-8', errors='strict')
                 checks.append({'file': name, 'characters': len(text), 'readable': True})
-        except (ValueError, KeyError, OSError, ET.ParseError, zipfile.BadZipFile) as error:
+        except (AgentRefused, ValueError, KeyError, OSError, ET.ParseError, zipfile.BadZipFile) as error:
             errors.append(name + '不可读取：' + str(error)[:160])
+    if summaries:
+        answer = (getattr(tools, 'finished', None) or {}).get('answer', '')
+        errors.extend(_summary_errors(summaries, answer))
     from .action_tools import verify_actions
     action_errors, action_checks = verify_actions(tools)
     errors.extend(action_errors)

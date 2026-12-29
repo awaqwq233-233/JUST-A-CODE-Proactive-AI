@@ -3,11 +3,11 @@
 import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from copy import copy
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
 import ipaddress
 import json
-import queue
 import re
 import socket
 import threading
@@ -19,10 +19,23 @@ from zoneinfo import ZoneInfo
 import httpx
 from .search_query import weather_query
 from .province_forecast import PROVINCES, forecast_rows
+from .search_period import prioritize
 
-DNS_SLOTS = threading.BoundedSemaphore(4)
+_PAGE_LIMIT = 4
+DNS_SLOTS = threading.BoundedSemaphore(_PAGE_LIMIT)
+_LATE_SLOTS = threading.BoundedSemaphore(_PAGE_LIMIT)
 BING_HOSTS = ("cn.bing.com", "www.bing.com")
-_THUMB = re.compile(r"https://(tse?[1-4]\.mm\.bing\.net)/th\?id=OIP\.([A-Za-z0-9_-]{16,64})&pid=15\.1")
+_THUMB_HOST = r"tse?[1-4]\.mm\.bing\.net"
+_THUMB = re.compile(r"https://(" + _THUMB_HOST + r")/th\?id=OIP\.([A-Za-z0-9_-]{16,64})&pid=15\.1")
+# 第三方网页的系统解析即使卡住，也不能占用固定入口或缩略图的名额。
+_INDEX_HOSTS = frozenset((*BING_HOSTS, "api.open-meteo.com", "api.met.no", "www.weather.com.cn"))
+_INDEX_SLOTS = threading.BoundedSemaphore(len(_INDEX_HOSTS))
+_IMAGE_SLOTS = threading.BoundedSemaphore(4)
+_DNS_LOCK = threading.Lock()
+_DNS_PENDING = {}
+_DNS_CACHE = {}
+_DNS_TIMEOUT = 4.0
+_DNS_TTL = 20.0
 
 
 class SearchError(RuntimeError):
@@ -76,45 +89,121 @@ def public_url(value):
         raise SearchError("来源网址不合法") from error
 
 
-async def resolve_public(host, port):
-    """后台 DNS 解析有界等待；所有地址均须公网，连接使用已核验 IP 防重绑定。"""
-    result = queue.Queue(1)
-    if not DNS_SLOTS.acquire(blocking=False):
-        raise SearchError("来源 DNS 解析繁忙，请稍后重试")
+@dataclass
+class _Resolution:
+    """同主机端口的等待者共享解析，不绑定单个请求的事件循环和取消状态。"""
+
+    started: float
+    page: bool
+    ready: threading.Event = field(default_factory=threading.Event)
+    addresses: tuple[str, ...] = ()
+    error: str = "来源 DNS 解析失败"
+    expires: float = 0.0
+
+
+def _dns_slots(host, port):
+    """只为严格匹配的 HTTPS 固定主机保留名额，其余网址走普通来源池。"""
+    if port == 443 and host in _INDEX_HOSTS:
+        return _INDEX_SLOTS
+    if port == 443 and re.fullmatch(_THUMB_HOST, host):
+        return _IMAGE_SLOTS
+    return DNS_SLOTS
+
+
+def _reserve_dns(slots):
+    """在 DNS 锁内申请名额。普通源仅在旧调用超时时替补，最多四个有效、八个在途。"""
+    if slots is not DNS_SLOTS:
+        return slots if slots.acquire(blocking=False) else None
+    pages = [p for p in _DNS_PENDING.values() if p.page]
+    now = time.monotonic()
+    live = sum(now - p.started < _DNS_TIMEOUT for p in pages)
+    if live >= _PAGE_LIMIT:
+        return None
+    if slots.acquire(blocking=False):
+        return slots
+    # 系统 getaddrinfo 超时后可能很久才返回，等待者取消不能提前归还名额。
+    if live < len(pages) and _LATE_SLOTS.acquire(blocking=False):
+        return _LATE_SLOTS
+    return None
+
+
+def _dns_lookup(host, port):
+    """合并在途任务，仅对有限个固定入口短时复用通过全部公网检查的不可变地址。"""
+    key = host, port
+    slots = _dns_slots(host, port)
+    page = slots is DNS_SLOTS
+    started = time.monotonic()
+    with _DNS_LOCK:
+        cached = _DNS_CACHE.get(key)
+        if cached and started < cached.expires:
+            return cached
+        if key in _DNS_PENDING:
+            return _DNS_PENDING[key]
+        slots = _reserve_dns(slots)
+        if slots is None:
+            return None
+        result = _DNS_PENDING[key] = _Resolution(started, page)
+
+    def finish():
+        """只有实际解析结束才能归还名额。超时结果和失败不进入缓存。"""
+        with _DNS_LOCK:
+            now = time.monotonic()
+            if result.addresses and not page and now - started < _DNS_TIMEOUT:
+                result.expires = now + _DNS_TTL
+                _DNS_CACHE[key] = result
+            del _DNS_PENDING[key]
+            slots.release()
+            result.ready.set()
 
     def resolve():
-        """只解析地址，不连接网络；卡住的系统 DNS 不阻塞任务线程退出。"""
+        """逐一核验所有 IPv4 答复，任一内网或异常地址使整个解析失败。"""
         try:
-            result.put(socket.getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_STREAM))
-        except OSError:
-            result.put(None)
+            records = socket.getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_STREAM)
+            addresses = tuple(dict.fromkeys(ipaddress.IPv4Address(row[4][0]) for row in records))
+            if any(not addr.is_global or addr.is_multicast for addr in addresses):
+                result.error = "拒绝读取指向本机或内网的来源"
+                return
+            result.addresses = tuple(map(str, addresses))
+        except (OSError, ValueError, TypeError, IndexError):
+            pass
         finally:
-            DNS_SLOTS.release()
+            finish()
 
-    threading.Thread(target=resolve, name="jac-search-dns", daemon=True).start()
-    deadline = time.monotonic() + 4
-    while result.empty():
+    try:
+        threading.Thread(target=resolve, name="jac-search-dns", daemon=True).start()
+    except (RuntimeError, OSError):
+        finish()
+    return result
+
+
+async def resolve_public(host, port):
+    """限时等待空位与解析；单个请求取消不撤销其他会话的 DNS 工作。"""
+    deadline = time.monotonic() + _DNS_TIMEOUT
+    result = _dns_lookup(host, port)
+    while result is None or not result.ready.is_set():
         if time.monotonic() >= deadline:
+            if result is None:
+                raise SearchError("来源 DNS 解析繁忙，请稍后重试")
             raise SearchError("来源 DNS 解析超时")
-        await asyncio.sleep(.05)
-    records = result.get_nowait()
-    if not records:
-        raise SearchError("来源 DNS 解析失败")
-    addresses = list(dict.fromkeys(row[4][0] for row in records))
-    if any(not ipaddress.ip_address(address).is_global for address in addresses):
-        raise SearchError("拒绝读取指向本机或内网的来源")
-    return addresses
+        await asyncio.sleep(.02)
+        if result is None and time.monotonic() < deadline:
+            result = _dns_lookup(host, port)
+    if not result.addresses:
+        raise SearchError(result.error)
+    return list(result.addresses)
 
 
 class PageText(HTMLParser):
     """提取可见静态文字和页面元数据；不加载脚本、图片、样式或嵌入链接。"""
 
-    def __init__(self):
+    def __init__(self, *, capture_fields=False):
         """创建有界文字缓冲，隐藏区与正文使用同一标签栈。"""
         super().__init__(convert_charrefs=True)
         self.stack, self.parts, self.title_parts, self.metadata = [], [], [], {}
         self.size = 0
         self.blocks, self.block_parts, self.block_depth = [], [], None
+        self.capture_fields = capture_fields
+        self._field, self._rows, self._references = None, [], set()
 
     def handle_starttag(self, tag, attrs):
         """跳过脚本和隐藏/导航内容，保留文章发布时间元数据。"""
@@ -125,6 +214,11 @@ class PageText(HTMLParser):
             if len(self.stack) >= 64:
                 raise SearchError("来源标签嵌套超过上限")
             self.stack.append((tag, hidden or any(v for _, v in self.stack)))
+            if self.capture_fields and tag in {"div", "p", "tr", "li", "dt", "dd"}:
+                # 嵌套容器只留内层实际字段，不能依靠字符长度猜测半个段落的边界。
+                # 保存父节点本身的引用，两个深度相同的商品卡片不能相互借用条件。
+                parent = self.stack[-2] if len(self.stack) > 1 else None
+                self._field = len(self.stack), len(self.parts), parent
             if self.block_depth is None and tag in {"li", "tr", "article", "p", "h1", "h2", "h3"}:
                 self.block_depth = len(self.stack)
                 self.block_parts = []
@@ -139,6 +233,11 @@ class PageText(HTMLParser):
         """容忍网页标签不完整，结束匹配区间并保留后续可见正文。"""
         for index in range(len(self.stack) - 1, -1, -1):
             if self.stack[index][0] == tag:
+                if self._field and index < self._field[0]:
+                    depth, first, parent = self._field
+                    if index + 1 == depth and first < len(self.parts) and len(self._rows) < 512:
+                        self._rows.append((first, len(self.parts), parent))
+                    self._field = None
                 if self.block_depth is not None and index < self.block_depth:
                     block = " ".join(self.block_parts)
                     if block:
@@ -154,12 +253,47 @@ class PageText(HTMLParser):
         text = re.sub(r"\s+", " ", data).strip()
         if text:
             text = text[:20000 - self.size]
+            if (self.capture_fields and self.stack and self.stack[-1][0] == "sup"
+                    and re.fullmatch(r"\*\d{1,2}", text)):
+                self._references.add(len(self.parts))
             self.parts.append(text)
             if self.block_depth is not None:
                 self.block_parts.append(text)
             self.size += len(text)
             if any(tag == "title" for tag, _ in self.stack):
                 self.title_parts.append(text)
+
+    def field_ranges(self, excerpt):
+        """只记录已读正文中完整规格字段和同层相邻条件的区间。原网页、脚注及单位都保留。"""
+        offsets = [0]
+        for part in self.parts:
+            offsets.append(offsets[-1] + len(part) + 1)
+            if offsets[-1] > len(excerpt):
+                break
+        ranges = []
+        for index, (first, last, parent) in enumerate(self._rows):
+            if last >= len(offsets) or offsets[last] - 1 > len(excerpt) or len(ranges) >= 32:
+                break
+            text = excerpt[offsets[first]:offsets[last] - 1]
+            if not 2 <= len(text) <= 72 or not re.search(r"\d", text):
+                continue
+            if index:
+                a, b, previous = self._rows[index - 1]
+                if b == first and previous is parent and re.search(
+                        r"(?:不|非|不足|不到|低于|高于|不超过|最多|至少|至多|约|仅)$", self.parts[b - 1]):
+                    first = a
+            if index + 1 < len(self._rows):
+                a, b, following = self._rows[index + 1]
+                if a == last and following is parent and re.match(
+                        r"开启|关闭|搭配|配合|条件|但|仅|不|除|否则|需|实际|如果|若|在.+下", self.parts[a]):
+                    if b >= len(offsets) or offsets[b] - 1 > len(excerpt):
+                        continue
+                    last = b
+            if offsets[last] - offsets[first] > 145:
+                continue
+            notes = [(offsets[n], offsets[n + 1] - 1) for n in range(first, last) if n in self._references]
+            ranges.append((offsets[first], offsets[last] - 1, notes))
+        return ranges
 
 
 def page_passages(page, excerpt):
@@ -294,17 +428,28 @@ class WebSearchClient:
                                                 "Accept-Encoding": "identity", "Host": host})
             return addresses[0], await stack.enter_async_context(client)
 
-        if not fixed or self._pictures is None:
-            async with AsyncExitStack() as stack:
-                yield await open_host(stack)
-            return
-        stack, clients, locks = self._pictures
-        key = parsed.scheme, parsed.hostname, parsed.port
-        async with locks.setdefault(key, asyncio.Lock()):
-            if key not in clients:
-                clients[key] = await open_host(stack)
-        check_search_cancelled(should_stop)
-        yield clients[key]
+        async with AsyncExitStack() as local:
+            if not fixed or self._pictures is None:
+                pair = await open_host(local)
+            else:
+                stack, clients, locks = self._pictures
+                key = parsed.scheme, parsed.hostname, parsed.port
+                async with locks.setdefault(key, asyncio.Lock()):
+                    if key not in clients:
+                        clients[key] = await open_host(stack)
+                check_search_cancelled(should_stop)
+                pair = clients[key]
+            try:
+                yield pair
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                # 切换网络后固定入口可能换址。下次请求重新核验，不更换本次固定连接的 IP。
+                if self.resolver is resolve_public and parsed.scheme == "https":
+                    with _DNS_LOCK:
+                        dns_key = (parsed.hostname, 443)
+                        cached = _DNS_CACHE.get(dns_key)
+                        if cached and cached.addresses[0] == pair[0]:
+                            del _DNS_CACHE[dns_key]
+                raise
 
     async def _get(self, url, seconds, limit=512 * 1024, rss=False, should_stop=None, *, fixed=False, jpeg=False):
         """逐跳校验并连接固定公网 IP，流式限制解压后大小和整次读取时限。"""
@@ -395,6 +540,8 @@ class WebSearchClient:
                     candidates = [item for item in candidates
                         if weather.location.rstrip("市") in item["title"] + item["snippet"]
                         and re.search(r"天气|预报|气温|降雨", item["title"] + item["snippet"])]
+                else:
+                    candidates = prioritize(query, candidates)
                 if not candidates:
                     raise SearchError("搜索未返回该城市的相关天气来源")
                 results = candidates[:5]
@@ -418,7 +565,7 @@ class WebSearchClient:
                     text = body.decode(encoding, errors="replace")
                 except LookupError:
                     text = body.decode("utf-8", errors="replace")
-                page = PageText()
+                page = PageText(capture_fields=True)
                 page.feed(text)
                 excerpt = " ".join(page.parts)[:3500]
                 if (len(excerpt) < 40 or re.search(r"百度安全验证|访问验证|安全验证|Just a moment|Access Denied|验证码|captcha", " ".join(page.title_parts), re.I)
@@ -427,6 +574,8 @@ class WebSearchClient:
                 item["page"] = dict(status="read", url=final_url, title=" ".join(page.title_parts)[:200],
                                     text=excerpt, passages=page_passages(page, excerpt), date_metadata=page.metadata,
                                     retrieved_at=datetime.now().astimezone().isoformat(timespec="seconds"))
+                if fields := page.field_ranges(excerpt):
+                    item["page"]["field_ranges"] = fields
             except SearchError as error:
                 item["page"] = dict(status="unavailable", reason=str(error))
         await asyncio.gather(*(read_page(item) for item in results[:3]))

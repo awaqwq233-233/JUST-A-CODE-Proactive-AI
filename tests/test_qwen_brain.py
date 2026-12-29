@@ -124,9 +124,20 @@ def test_schema_rejects_invalid_fields(arguments):
         validate_arguments(schema, arguments)
 
 
-def test_stop_between_tools_prevents_second_execution(monkeypatch):
+@pytest.fixture
+def brain(monkeypatch):
+    """工具循环单测逐例提供回复，禁止构造时访问模型清单或误发真实推理请求。"""
+    def unexpected_request(*args, **kwargs):
+        """缺少预设回复时直接失败，不接触运行中的服务。"""
+        pytest.fail("工具循环单测不能访问真实 LM Studio")
+
+    monkeypatch.setattr(LMStudioClient, "require_loaded_model", lambda client: client.model)
+    monkeypatch.setattr(LMStudioClient, "complete", unexpected_request)
+    return LocalBrain(backend="lm_studio")
+
+
+def test_stop_between_tools_prevents_second_execution(monkeypatch, brain):
     """第一项执行后停止时第二项绝不能执行，且不返回伪成功。"""
-    brain = LocalBrain(backend="mock")
     parsed, raw = parse_tool_calls({"tool_calls": [call(), call("battery", identifier="two")]})
     monkeypatch.setattr(brain, "think_with_tools", lambda *a, **k: ThinkResult(tool_calls=parsed, raw_tool_calls=raw))
     invoked = []
@@ -141,9 +152,8 @@ def test_stop_between_tools_prevents_second_execution(monkeypatch):
     assert len(invoked) == 1
 
 
-def test_unlisted_tool_rejected_before_any_execution(monkeypatch):
+def test_unlisted_tool_rejected_before_any_execution(monkeypatch, brain):
     """同批第二项越权时，第一项也不得先执行。"""
-    brain = LocalBrain(backend="mock")
     parsed, raw = parse_tool_calls({"tool_calls": [call(), call(name="run_command", identifier="two")]})
     monkeypatch.setattr(brain, "think_with_tools", lambda *a, **k: ThinkResult(tool_calls=parsed, raw_tool_calls=raw))
     invoked = []
@@ -153,9 +163,8 @@ def test_unlisted_tool_rejected_before_any_execution(monkeypatch):
     assert invoked == []
 
 
-def test_final_answer_is_not_generated_twice(monkeypatch):
+def test_final_answer_is_not_generated_twice(monkeypatch, brain):
     """已有最终回答时不能丢弃并再次调用模型。"""
-    brain = LocalBrain(backend="mock")
     requests = []
 
     def answer(*args, **kwargs):
@@ -168,9 +177,8 @@ def test_final_answer_is_not_generated_twice(monkeypatch):
     assert len(requests) == 1
 
 
-def test_iteration_limit_is_failure(monkeypatch):
+def test_iteration_limit_is_failure(monkeypatch, brain):
     """达到次数上限不能另行请求一个看似完成的总结。"""
-    brain = LocalBrain(backend="mock")
     parsed, raw = parse_tool_calls({"tool_calls": [call()]})
     monkeypatch.setattr(brain, "think_with_tools", lambda *a, **k: ThinkResult(tool_calls=parsed, raw_tool_calls=raw))
     with pytest.raises(BrainError, match="上限"):

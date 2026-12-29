@@ -267,7 +267,8 @@ def test_spoken_claim_respects_source_and_failure(monkeypatch, result, expected)
     counts = Counter()
     answer = asyncio.run(search.identify(("model",), frame(), CONFIG, counts.update,
                                          lambda: False, lambda: None,
-                                         reader=lambda _: labels.LabelReading("printed", hint=hint)))
+                                         reader=lambda _: labels._reading(json.dumps({
+                                             "views": [[hint], [hint]], "blocked": False}))))
     assert expected in answer.text and "标识上写着" not in answer.text
 
 
@@ -379,12 +380,13 @@ def test_brand_recovery_never_uses_search_or_changes_frames(monkeypatch, outcome
     client._speech = SimpleNamespace(offer_reply=lambda *args: jobs.append(args))
     client.callbacks.on_text_delta = words.append
 
-    def read(jpeg):
+    def read(jpeg, *, web_products=False):
         """模拟回调时画面已更换或播放已停止。"""
+        assert web_products is True
         assert jpeg == b"opening"
         if outcome == "stop":
             guard.set()
-        return SimpleNamespace(brand="" if outcome == "unknown" else "闪迪")
+        return SimpleNamespace(status="unclear", brand="" if outcome == "unknown" else "闪迪")
 
     monkeypatch.setattr(search, "lookup", lambda *_: pytest.fail("品牌问题不能联网"))
     monkeypatch.setattr(labels, "read_labels", read)

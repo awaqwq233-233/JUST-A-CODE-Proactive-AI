@@ -9,7 +9,22 @@ from .dialogue import BRAND_READINGS
 _BRANDS = {**BRAND_READINGS, "apple": "苹果", "panasonic": "松下", "dell": "戴尔",
            "nikon": "尼康", "bose": "Bose", "asus": "华硕", "dyson": "戴森", "dji": "大疆",
            "anker": "安克", "honor": "荣耀", "oppo": "OPPO", "vivo": "vivo", "redmi": "红米",
-           "microsoft": "微软", "nintendo": "任天堂", "fujifilm": "富士", "philips": "飞利浦"}
+           "microsoft": "微软", "nintendo": "任天堂", "fujifilm": "富士", "philips": "飞利浦",
+           "jbl": "JBL", "gopro": "GoPro", "logi": "罗技", "leica": "徕卡", "ricoh": "理光",
+           "olympus": "奥林巴斯", "insta360": "影石", "garmin": "佳明", "amazfit": "华米",
+           "sennheiser": "森海塞尔", "audio-technica": "铁三角", "beats": "Beats",
+           "marshall": "马歇尔", "shure": "舒尔", "rode": "罗德", "steelseries": "赛睿",
+           "corsair": "美商海盗船", "keychron": "Keychron", "cherry": "Cherry",
+           "bosch": "博世", "makita": "牧田", "dewalt": "得伟", "delonghi": "德龙",
+           "epson": "爱普生", "brother": "兄弟", "casio": "卡西欧", "tenda": "腾达",
+           "tp-link": "普联", "roborock": "石头科技", "ecovacs": "科沃斯", "midea": "美的",
+           "hp": "惠普", "acer": "宏碁", "rapoo": "雷柏", "hyperx": "HyperX", "pantum": "奔图",
+           "mijia": "米家", "dreame": "追觅", "tineco": "添可", "bissell": "必胜", "braun": "博朗",
+           "netgear": "网件", "d-link": "友讯", "hikvision": "海康威视", "ezviz": "萤石",
+           "dahua": "大华", "nest": "Nest", "benq": "明基", "aoc": "AOC", "viewsonic": "优派",
+           "xgimi": "极米", "nec": "NEC", "tcl": "TCL", "hisense": "海信", "lg": "LG",
+           "msi": "微星", "gigabyte": "技嘉", "nvidia": "英伟达", "amd": "AMD", "seagate": "希捷",
+           "western digital": "西部数据", "sigma": "适马", "tamron": "腾龙", "fitbit": "Fitbit"}
 _FAMILIES = ("Extreme", "Extreme Pro", "Ultra", "EVO Plus", "EVO Select", "DataTraveler", "Galaxy",
              "ThinkPad", "Surface", "iPhone", "iPad", "AirPods", "MacBook", "Apple Watch", "Mate",
              "FreeBuds", "MX Master", "MX Anywhere", "Mavic", "Osmo", "GoPro", "PlayStation", "Switch")
@@ -19,7 +34,24 @@ _TYPES = {"headphones": "耳机", "headset": "耳机", "earbuds": "耳机", "耳
           "microSD": "存储卡", "microSDXC": "存储卡", "memory card": "存储卡", "内存卡": "存储卡",
           "ssd": "硬盘", "耳机": "耳机", "智能音箱": "音箱", "镜头": "镜头", "平板": "平板",
           "无人机": "无人机", "路由器": "路由器", "手柄": "手柄", "笔记本电脑": "笔记本电脑",
-          "游戏控制器": "手柄", "gamepad": "手柄", "smartphone": "手机", "麦克风": "麦克风", "显示器": "显示器"}
+          "游戏控制器": "手柄", "gamepad": "手柄", "smartphone": "手机", "麦克风": "麦克风", "显示器": "显示器",
+          "headphone": "耳机", "earphones": "耳机", "耳塞": "耳机", "耳機": "耳机", "耳麥": "耳机",
+          "speaker": "音箱", "speakers": "音箱", "loudspeaker": "音箱", "音响": "音箱", "音響": "音箱",
+          "話筒": "麦克风", "话筒": "麦克风", "麥克風": "麦克风", "microphone": "麦克风",
+          "drone": "无人机", "quadcopter": "无人机", "無人機": "无人机", "航拍机": "无人机",
+          "单反": "相机", "微单": "相机", "单电": "相机", "相機": "相机", "DSLR": "相机",
+          "lens": "镜头", "攝像頭": "摄像头", "webcam": "摄像头", "security camera": "摄像头",
+          "滑鼠": "鼠标", "鼠標": "鼠标", "鍵盤": "键盘", "平板电脑": "平板", "tablet": "平板",
+          "laptop": "笔记本电脑", "笔记本": "笔记本电脑", "smartwatch": "手表", "watch": "手表",
+          "手环": "手环", "monitor": "显示器", "router": "路由器", "硬碟": "硬盘", "hard drive": "硬盘",
+          "printer": "打印机", "投影仪": "投影仪", "投影机": "投影仪", "projector": "投影仪",
+          "power bank": "充电宝", "移动电源": "充电宝", "显卡": "显卡", "graphics card": "显卡",
+          "television": "电视机", "电视": "电视机", "hair dryer": "吹风机", "电吹风": "吹风机",
+          "electric toothbrush": "电动牙刷", "剃须刀": "剃须刀", "shaver": "剃须刀",
+          "coffee maker": "咖啡机", "coffee machine": "咖啡机", "espresso machine": "咖啡机", "吸尘器": "吸尘器",
+          "vacuum cleaner": "吸尘器", "robot vacuum": "扫地机器人", "洗地机": "洗地机",
+          "air purifier": "空气净化器", "空气炸锅": "空气炸锅", "电钻": "电钻", "冲击钻": "电钻",
+          "power drill": "电钻", "电动螺丝刀": "电动螺丝刀", "计算器": "计算器", "calculator": "计算器"}
 _FEATURES = ("轨迹球", "垂直", "人体工学", "双滚轮", "侧滚轮", "分体式", "折叠屏", "翻盖", "三折叠",
              "双屏", "三摄", "竖排双摄", "骨传导", "夹耳", "头戴式", "耳挂式", "颈挂式", "开放式", "入耳式")
 # 只允许紧凑产品代号与有限的产品名写法。拒绝长串、单位、接口、存储卡等级和常见标识前缀。
@@ -144,13 +176,30 @@ def _line_parts(line):
     return (brand if code or family or kind else ""), code, family, kind
 
 
+def blocked_view(views):
+    """整张图先检查敏感行。多个品牌可以再按方位区分，敏感行不能通过裁掉再送出。"""
+    return any(_BLOCK.search(unicodedata.normalize("NFKC", line)) for lines in views for line in lines)
+
+
+def mark_conflict(views, brand):
+    """系列名未读全时仍可本机照读唯一商标。不同厂商、物种或代号同框时不可选取其中之一。"""
+    fields = [set() for _ in range(4)]
+    for lines in views:
+        for line in lines:
+            normalized = " ".join(unicodedata.normalize("NFKC", line).split())
+            for column, item in zip(fields, _line_parts(normalized)):
+                if item:
+                    column.add(item)
+    return (bool(fields[0] - {brand}) or any(len(column) > 1 for column in fields[1:]))
+
+
 def printed_product(views, agree):
     """在相同区域复读后丢弃原文。不同品牌、不同代号及疑似私密字段整轮跳过。"""
+    if blocked_view(views):
+        return None
     readings = []
     for lines in views:
         clean = [" ".join(unicodedata.normalize("NFKC", line).split()) for line in lines]
-        if any(_BLOCK.search(line) for line in clean):
-            return None
         columns = [set() for _ in range(4)]
         for line in clean:
             for values, item in zip(columns, _line_parts(line)):

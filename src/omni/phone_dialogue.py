@@ -4,82 +4,294 @@ import re
 import threading
 import time
 
-from .dialogue import greeting_answer, playback_stop, visual_key, visual_question_key
+from .dialogue import (abandoned_topic, greeting_answer, incomplete_transcript, playback_stop, request_body, spoken_clauses,
+                       visual_key, visual_question_key)
+from .phone_context import conversational_turn, question_key, reported_speech, view_question
+from .phone_products import BRANDS, FAMILIES, FEATURES, TYPES
+from .phone_target import DEPTH_POSITION, normalize_target, target_position
 
-_PRODUCT = (r"(?:手机|鼠标|键盘|耳机|手表|相机|电脑|设备|物品|机器|音箱|平板|手环|显示器|显示屏|"
-            r"充电器|充电宝|显卡|处理器|镜头|游戏机?手柄|游戏控制器|手柄|存储卡|内存卡|硬盘|笔记本电脑|笔记本|路由器|麦克风|摄像头|"
-            r"电视机?|无人机|手电筒|电池|耳麦|投影仪|音响|东西|产品|苹果手机|iphone|ipad|macbook|airpods(?:pro|max)?|小米手机|华为手机)")
+_NOUNS = set(TYPES[0]) | {
+    "电脑", "设备", "物品", "机器", "显示屏", "充电器", "处理器", "游戏机", "游戏手柄", "游戏机手柄", "手电筒",
+    "东西", "产品", "苹果手机", "iphone", "ipad", "macbook", "airpods", "airpodspro", "小米手机", "华为手机",
+    "家电", "洗衣机", "冰箱", "空调", "电饭锅", "电饭煲", "微波炉", "烤箱", "榨汁机", "搅拌机", "热水壶",
+    "电风扇", "台灯", "风扇", "手持云台", "运动相机", "自行车", "汽车", "车", "电动车", "摩托车", "滑板车",
+    "运动鞋", "跑鞋", "球鞋", "鞋子", "鞋", "眼镜", "背包", "包", "箱子", "工具", "乐器", "吉他", "玩具",
+    "主机", "掌机", "一体机", "音频接口", "调音台", "耳放", "耳罩", "录音笔", "阅读器", "电子书", "电子书阅读器", "充电头",
+    "充电桩", "转换器", "扩展坞", "插线板", "对讲机", "电源", "电表", "手写笔", "手写板", "琴", "音响设备",
+    "智能表", "运动表", "电吉他", "电子琴", "台式机", "游戏机主机", "游戏主机", "遥控器", "遥控手柄",
+    "控制器", "摇杆", "摄像机", "照相机", "相机镜头", "相机机身", "腕表", "机子", "玩意", "玩意儿",
+    "笔", "圆珠笔", "钢笔", "中性笔", "铅笔", "自动铅笔", "文具", "打印笔", "绘图笔",
+    "无人机", "航拍机", "稳定器", "云台", "三脚架", "望远镜", "闪光灯", "摄影灯", "行车记录仪",
+    "衣服", "服装", "外套", "上衣", "衬衫", "毛衣", "卫衣", "夹克", "大衣", "羽绒服", "冲锋衣",
+    "短袖", "长袖", "t恤", "裤子", "裙子", "帽子", "手套", "墨镜", "太阳镜", "球拍", "头盔",
+    "口红", "唇膏", "唇釉", "化妆品", "香水", "水杯", "保温杯", "水壶", "旅行箱", "行李箱",
+    "电子秤", "厨房秤", "体重秤", "台秤", "温度计", "血压计", "扫地机", "扫地机器人", "洗地机",
+    "耳麦", "耳机盒", "音箱", "小推车", "推车", "婴儿车", "导航仪", "车载导航仪", "显卡", "声卡", "网卡",
+}
 
 
-def followup_text(text):
-    """只剥离明确的换题前缀，停词引用、否定和复合电脑操作不得触发查询。"""
-    key = visual_key(text).translate(str.maketrans("別說換問題", "别说换问题"))
-    match = re.fullmatch(r"(?:请你|请|你)?(?:先)?(?:停一下|停一停|别说了|别讲了|别查了|停止播报|"
-                         r"停止播放|换个问题|打住)(?:我要问|我问的是)?(.+)", key)
-    if match and (label_fields(match[1]) or visual_question_key(match[1]) or scene_question(match[1])
-                  or _ARITHMETIC.fullmatch(match[1]) or _COUNT.fullmatch(match[1])):
-        return match[1]
+def _names(words):
+    """仅允许产品库中的完整字面词，先匹配长词以免把复合品类截短。"""
+    names = {re.escape(visual_key(word)) for word in words}
+    return "(?:" + "|".join(sorted(names, key=lambda value: (-len(value), value))) + ")"
+
+
+_PRODUCT = _names(_NOUNS)
+_PRODUCT_TOKEN = re.compile(_PRODUCT)
+_BRAND_ORIENTATION = {
+    "left": "左边", "right": "右边", "top": "上方", "bottom": "下方",
+    "left-top": "左上角", "left-bottom": "左下角", "right-top": "右上角", "right-bottom": "右下角",
+}
+_BRAND_COLOR = re.compile(r"(?:深|浅|亮|暗|纯)?[红橙黄绿青蓝紫粉灰黑白金银棕橘咖]色")
+_MAKER = _names(set(BRANDS[0]) | set(BRANDS[0].values()) | set(FAMILIES[0]) | set(FEATURES[0])
+                | {"Xbox", "DualSense", "DualShock", "PS4", "PS5", "JoyCon", "Pixel", "Redmi"})
+_UNIT = r"[个台款部只副块种把件支架双辆套盏对瓶管顶]"
+_MODEL_SPEC = r"(?:具体|准确|完整|详细|确切)"
+_CAN = r"(?:能不能|能否|可以|能)"
+_MODEL_CHECK = (r"(?:(?:看一?看|认一?认|瞧一?瞧|查一?查|搜一?搜|找一?找)看?|分得?出来?|"
+                r"(?:看|瞧|认|辨认|分辨|辨别|识别|确认|确定|核对|核实|判断|鉴别|查询|搜索|查找|查|搜|找)"
+                r"(?:得?出来?|得到|到|清楚?|一下|下)?)")
+_MODEL_PRELUDE = re.compile(
+    r"^(?:那么|那就|那(?=请|我|你|麻烦)|再)?(?:我?想(?:知道|(?:问|确认|核实)(?:一?下)?|了解|弄清楚|请你)|"
+    r"请问|再问一下|请教一下|[你您](?:知道|觉得|认为)|能告诉我|你能告诉我|告诉我)?"
+)
+_PHOTO = r"(?:(?:现在|当前)的?)?(?:[这那](?:一?[张幅个])?)?(?:照片|图片|相片|图像|图|外形|外观)"
+_MEANS = re.compile(rf"^(?:(?:拿|用|根据|按|对着|就凭|凭|通过|以(?!图搜图)){_PHOTO}(?:来|去)?|"
+                    r"(?:去|到)?(?:网上|上网|联网)|拍(?:张照片|张照|一下|照))")
+_MODEL_VERB = re.compile(rf"^(?:{_MODEL_CHECK}|知道|告诉我)(?=.)")
+_NEW_SUBJECT = re.compile(
+    r"(?:同样的?|也一样|还是一样|再来一[个件台次]|"
+    r"(?:先|优先)(?:看|答|回答)[这那](?:个|一件|一个)[吧啊]?|"
+    r"(?:我|现在|这次|这回|那就|再|已经|又|刚刚?){0,3}(?:"
+    rf"换(?:成|到|上)?了?(?:另?一?{_UNIT}(?:新的?|别的)?(?:{_PRODUCT}|(?<=块)表)?|(?:另|这|那|左|右)一?边)了?|"
+    rf"(?:拿|放|举|换|摆)了?一?{_UNIT}{_PRODUCT}(?:放|举|摆)?(?:到|在)(?:镜头前面?|画面[里中]|桌上)))"
+)
+_MODEL_TOPIC = re.compile(rf"那?(?:如果|要是)?(?:要说|说到|只问|再问){_MODEL_SPEC}?(?:型号|机型)呢?")
+_LOCATION = re.compile(
+    r"^(?:在|现在|今天|此刻)?(?:"
+    r"我?(?:现在|今天|正在|这次|这回|刚刚?|又|正|在)?(?:手[里上中心](?:拿着?|握着?|捏着?|拎着?)?|拿在手[上里中]|掌心[里面]?|手持着?(?=的|[这那])|"
+    r"(?:拿|举|握|捏|指)(?:着|起来)?|(?:手腕上?|身上)?(?:戴|穿)着?|手腕上?|对准|对着[你您])|"
+    r"(?:折|叠|卷|收)起来|(?:折叠|展开|合上|竖放|横放)着?|"
+    r"我?的?(?:眼前|面前|镜头(?:正对着|对着|正?前(?:方|面|头|边)?|下|中|里)|画面(?:中|里|上))|"
+    r"(?:[你您](?:正|现在|正在)?|正在|正|现在)(?:看到|拍到|看见)|"
+    r"(?:这|那)?[张幅]?(?:照片|图片|相片|图像|图)(?:里|中(?!间)|上)?(?:面)?|桌(?:子|面)?上|"
+    rf"{DEPTH_POSITION}(?=的?[这那])|"
+    r"(?:最|靠)?[左右](?:手边|边|侧|面|方|[上下]角?)?|正?中间|正中)(?:的)?"
+)
+# 先在“戴着的表”这类明确实物表达里补全词义，再去掉取景位置。普通表单不拥有检索许可。
+_WRIST = re.compile(r"((?:戴着?|手腕上?)的|[这那]一?块)表(?=是|的|哪|什么|啥|型号|机型|具体|到底)")
+_ASK_VERIFY = re.compile(rf"^(?:你|您)?{_CAN}?(?:帮忙|帮我|给我)?(?:{_MODEL_CHECK}|告诉我|说一?下)[吗么吧呗]?$")
+_REQUEST_MODEL = re.compile(
+    rf"(?:麻烦你?|劳驾|能不能|能否|可以|有办法|能)?(?:帮忙|帮我|给我)?再?(?:{_MODEL_CHECK}|我想知道|知道|告诉我)"
+    rf"(?:它|这(?=是))?的?(?=(?:是|叫)?(?:哪一?[个款种]|什么|啥)?{_MODEL_SPEC}?(?:型号|机型|哪一?款))"
+)
+_POLITE_END = r"(?:好(?:不好|吗)|行(?:不行|吗)|可以吗|[呢呀啊吧吗呗])?"
+_POST_VERIFY = re.compile(
+    rf"(?<=型号|机型|同款|配色)(?:也|再)?(?:请你?|帮忙|帮我|给我|麻烦你?)(?:再)?{_MODEL_CHECK}{_POLITE_END}$"
+)
+_FIND_SAME = re.compile(
+    rf"(?P<subject>[这那]{_UNIT}?{_PRODUCT}?|它)(?:也|再)?(?:{_CAN}|有办法)?(?:给我|帮忙|帮我|请你?)?"
+    rf"(?:以图搜图)?(?:搜一?搜|查一?查|找一?找|搜索|搜|查|找|识别)(?:一下|下)?(?:它的)?"
+    rf"(?:同款|相同型号|同型号)(?:不|{_POLITE_END})"
+)
+_MODEL_MODIFIER = re.compile(
+    rf"^((?:请问)?[这那](?:一?{_UNIT})?)(?:(?:{_MAKER}|(?:深|浅|亮|暗|纯|磨砂)?"
+    r"[红橙黄绿青蓝紫粉灰黑白金银棕橘咖]色?|透明|金属|塑料|木质|玻璃|带屏幕?|大屏|小屏|圆形?|方形?|长方形|矩形|"
+    r"大号|中号|小号|小型|微型|迷你|便携式?|折叠式?|头戴式?|入耳式?|挂耳式?|运动|山地|家用|手持|新|旧|老|小|大|"
+    r"降噪|有线|无线|蓝牙|双模|机械|智能|数码|电动|电子|触屏|防水|游戏|电竞|体感|"
+    rf"usbc?|typec|rgb|wifi|oled|lcd|vr|ar|mini|pro)的?){{1,4}}(?={_PRODUCT})"
+)
+
+
+_NUMBER_BREAK = re.compile(r"(?<=[\d零〇一二两三四五六七八九十])\s*[.．,，;；。！？!?、:：…]+\s*(?=[\d零〇一二两三四五六七八九十])")
+_CHANGE_TOPIC = re.compile(
+    r"(?:请你|请|你)?先?(?P<stop>停一下|停一停|别说了|别讲了|别查了|停止播报|停止播放|"
+    r"(?:算了)?换个(?:问题|话题)|(?:别|不用|不)数了|打住)(?:我要问|我问的是)?(?P<question>.+)"
+)
+_DROP_SUBJECT = re.compile(r"(?:刚才|刚刚|前面|之前|上次)(?:的|那段话|的回答|说的)(?:全|都|先)?(?:取消|作废|算了|不说了)")
+_NEW_CHAT = re.compile(r"^(?:先|再)?(?:换个话题|聊聊|聊一聊|讲个|讲一讲|说说|谈谈).{1,24}$")
+_RESWITCH = re.compile(r"^(?:我要问你?|我问的是|改问你?一?下|换个话题|换个问题|我再问你?)")
+_ASIDE = re.compile(r"^(?:先?等一?下|先?等一?等|稍等一?下|先?等会儿?)，?我(?:要|想|再)?问(?:你(?:一?下|个问题)?|一?下)，?")
+
+
+def split_number(text):
+    """分句、逗号和小数点两侧的数字绝不拼成新端点或操作数。"""
+    return not isinstance(text, str) or bool(_NUMBER_BREAK.search(text))
+
+
+def brand_subject(text, kind=""):
+    """为已确认的品牌问题构造短目标名。只使用轴向、颜色及本地词表，遵守引擎的 48 字节限制。"""
+    key = visual_key(text)
+    position = target_position(text)
+    if position == "unclear":
+        return ""
+    products = {item[0] for item in _PRODUCT_TOKEN.finditer(key)}
+    products -= {"东西", "物品", "产品", "设备", "机器"}
+    noun = next(iter(products)) if len(products) == 1 else kind
+    if not noun or not re.fullmatch(r"[a-z0-9\u4e00-\u9fff]{1,16}", noun):
+        return ""
+    direction = _BRAND_ORIENTATION.get(position, "")
+    colors = set(_BRAND_COLOR.findall(key))
+    color = next(iter(colors)) if len(colors) == 1 else ""
+    for target in (direction + color + noun + "上的品牌标识", direction + noun, noun):
+        if len(target.encode("utf-8")) <= 48:
+            return target
     return ""
 
 
+def followup_text(text, *, suspended=False):
+    """只剥离明确的换题或插话前缀，停词引用、否定和复合电脑操作不得触发查询。"""
+    parts = spoken_clauses(text)
+    key = "".join(parts).translate(str.maketrans("換問題", "换问题"))
+    if not parts or split_number(text) or incomplete_transcript(text) or _keep_reply(key):
+        return ""
+    # 有停顿时按分句确认第一项有权停止，第二项必须单独成立，保留其称呼和转述边界。
+    cut = next((n for n in range(1, min(len(parts), 4))
+                if playback_stop("，".join(parts[:n]), mobile=True)), 0)
+    # 单说取消、点名后台工作或附带操作均不属于口头换题，只有下一分句明确另聊才终止旧答。
+    if not cut and len(parts) == 2 and _DROP_SUBJECT.fullmatch(parts[0]):
+        if _NEW_CHAT.fullmatch(parts[1]) and question_key(parts[1]):
+            cut = 1
+    if cut:
+        stop, tail = "".join(parts[:cut]), "，".join(parts[cut:])
+        question = _RESWITCH.sub("", "".join(parts[cut:]))
+    elif aside := _ASIDE.match("，".join(parts)):
+        stop, tail = "", aside.string[aside.end():]
+        question = tail.replace("，", "")
+    elif match := _CHANGE_TOPIC.fullmatch(key):
+        stop, question, tail = match["stop"], match["question"], text
+        if suspended and stop in ("换个问题", "换个话题"):
+            # 后续只换正在聊的话题时，最早挂起的任务仍等用户确认。前后明确要求放弃则照常处理。
+            if len(parts) < 3 or not abandoned_topic((parts[0], parts[-1])):
+                return ""
+            question = "".join(parts[1:-1])
+            tail = "，".join(parts[1:-1])
+    else:
+        return ""
+    if (reported_speech(tail) or _keep_reply(question)
+            or re.search(r"查|搜", stop) and label_fields(question)):
+        return ""
+    if ((cut or not stop) and not re.search(r"查|搜", stop)
+            and ("，" not in tail or cut and len(parts) == cut + 2 and _RESWITCH.fullmatch(parts[cut]))):
+        # 查天气经常没有问号。这里只识别独立天气问句，授权和缺少城市的追问仍由手机工作会话决定。
+        from src.tools.phone_weather import weather_request
+        if weather_request(question):
+            return question
+    if question and (visual_turn(question)
+                     or _ARITHMETIC.fullmatch(question) or _COUNT.fullmatch(question)
+                     or question_key(question) and (conversational_turn(question) or _ordinary_question(question))):
+        return question
+    return ""
+
+
+def followup_request(text, *, suspended=False):
+    """返回独立新问题及是否结束旧答。“等一下，我要问你”只占用前台，原答仍可接回。"""
+    question = followup_text(text, suspended=suspended)
+    return question, bool(question and not _ASIDE.match("，".join(spoken_clauses(text))))
+
+
+def _label_subject(key):
+    """剥离明确的取景位置，保留原话供裁图。指代可省略产品名，任何含未知动作的余句都不能通过。"""
+    subject = key
+    for _ in range(2):
+        where = _LOCATION.match(subject)
+        if not where:
+            break
+        subject = subject[where.end():]
+    subject = re.sub(r"^我(?:的)?(?=[这那])", "", subject)
+    subject = re.sub(rf"^([这那])整(?={_UNIT})", r"\1", subject)
+    subject = re.sub(r"^([这那])张(?=(?:显|声|网)卡)", r"\1个", subject)
+    if key != subject and not subject.startswith(("这", "那", "它")):
+        return "这个" + subject
+    return subject
+
+
 def _label_request_key(key):
-    """只剥离开头的礼貌用语、问法和手持指代，保留否定、转述及第二个动作供整句排除。"""
-    key = re.sub(r"^(?:那么|那|你知道)?(?:请问)?(?:请你|请|麻烦你|你能不能|能不能|你可以|你能|可以|你|能)?"
-                 r"(?:帮我|给我)?(?:(?:去)?(?:联网|上网|网上|用图片|用图|以图搜图))?(?:帮忙|帮我)?"
-                 r"(?:搜一搜|查一查|查询一下|查一下|搜一下|搜索一下|搜索|查查|搜搜|识别一下|看看|看一下|确认一下|辨认一下|"
-                 r"识别|辨认|查询|查到|认得?出来?|看得?出来?|告诉我|搜|查)", "", key)
-    key = re.sub(r"^(?:我想知道|能告诉我|再看一下|再确认一下)", "", key)
-    key = re.sub(r"^(?:这张|这幅|这)?(?:照片|图片|图|相片)(?:里|中|上)(?:面)?的?", "", key)
+    """取景与查证动词按语义分离，仅接受一种查证动作，物品名和问题交给末尾整句语法。"""
+    key = _POST_VERIFY.sub("", _MODEL_VERB.sub("", key))
+    fronted = re.fullmatch(rf"把(.{{1,28}}(?:型号|机型|配色))(?:{_MODEL_CHECK}|告诉我)[吗吧]?", key)
+    key = _label_subject(fronted[1] if fronted else key)
+    key = re.sub(r"(?<=具体)又(?=是|哪)", "", key)
+    key = re.sub(r"(?:看|认|分)得出来?(?=(?:是)?(?:什么|啥|哪一?[个款])(?:型号|机型))", "", key)
+    key = re.sub(rf"(?<=型号|机型){_CAN}{_MODEL_CHECK}不$", "吗", key)
     key = re.sub(r"^(?:这|那)(个|台|部|只)?(?:是|叫)(?:什么|啥)"
                  r"(游戏机?手柄|游戏控制器|手柄|手机|鼠标|耳机|相机|键盘|平板|手表|镜头)[啊呀呢吗]?$",
                  r"这是什么型号的\2", key)
-    key = re.sub(r"^(?:我?手[里上](?:拿着?)?|我拿着|镜头[里中]|画面[里中])的?(?=[这那])", "", key)
-    key = re.sub(r"^我?手[里上]拿着?的(?=是)", "它", key)
-    key = re.sub(r"(具体|准确|完整|详细|确切)的(?=型号|机型|配色)", r"\1", key)
-    key = re.sub(r"是(?:一)?个(?=什么型号|啥型号)", "是", key)
+    key = re.sub(rf"({_MODEL_SPEC})的(?=型号|机型|配色)", r"\1", key)
+    key = re.sub(rf"(?:有没有|你)?{_CAN}(?:帮我|帮忙|给我)?{_MODEL_CHECK}的?"
+                 rf"(?=是?(?:什么|啥|哪一?[个款种])?(?:{_MODEL_SPEC})?(?:型号|机型))", "", key)
+    # 先处理完整的“有没有能确认的”，再处理放在实物和型号之间的单个查证动词。
+    key = _REQUEST_MODEL.sub("", key, count=1)
+    key = re.sub(rf"(?<=型号|机型)你?(?:能不能|能否)(?:帮我)?{_MODEL_CHECK}$", "吗", key)
+    key = re.sub(rf"(?<=型号|机型)你?(?:{_CAN}(?:帮我)?(?:{_MODEL_CHECK}|告诉我)|"
+                 rf"(?:认|看|辨认|分辨)得出来?)[吗么]$", "吗", key)
+    key = re.sub(r"是(?:它|这|那)家出的(?=哪一?[个款](?:型号|机型))", "是", key)
+    key = re.sub(r"哪一(?=[个种])", "哪", key)
+    key = re.sub(r"(?:产品|设备)(?=型号)", "", key)
+    key = re.sub(r"是属于(?=哪|什么|啥)", "属于", key)
+    key = re.sub(rf"是一?{_UNIT}(?=(?:什么|啥)(?:型号|机型))", "是", key)
     key = re.sub(r"(?:第?哪一?代)", "第几代", key)
     return re.sub(r"(?:什么|哪个)?(?:牌子|品牌)(?:和|的|以及)?(?=(?:什么|哪个)?(?:具体)?型号)", "", key)
 
 
 def label_fields(text):
     """只认独立的型号、代际及命名配色追问，目测颜色和一般知识问句另走普通对话。"""
-    key = visual_key(text).translate(str.maketrans("號幾種網幫體準個嗎確認識別遊戲圖張機裡這麼攝",
-                                                 "号几种网帮体准个吗确认识别游戏图张机里这么摄"))
-    if len(key) > 48:
+    if incomplete_transcript(text):
         return ()
+    parts = spoken_clauses(text)
+    key = "".join(parts)
+    if (len(key) > 64 or not re.search(r"型号|机型|配色|官方颜色|图|照片|相片|代|哪|款|什么|啥", key)
+            or reported_speech(text)):
+        return ()
+    # 只对完整、无额外目的的换物分句做省略。“这是私人照片、不要上传”等限制不能被后半句覆盖。
+    if len(parts) > 1 and (_NEW_SUBJECT.fullmatch(parts[0]) or _MODEL_TOPIC.fullmatch(parts[0])):
+        parts = parts[1:]
+    if len(parts) > 1 and _ASK_VERIFY.fullmatch(parts[-1]):
+        parts = parts[:-1]
+    key = "".join(parts)
+    if len(parts) > 1 and parts[0].endswith("呢") and re.match(r"^(?:是)?(?:哪|什么|啥)", parts[1]):
+        key = parts[0][:-1] + "".join(parts[1:])
+    key = key.translate(str.maketrans("幾網體準確遊戲張攝", "几网体准确游戏张摄"))
+    key = _WRIST.sub(r"\1手表", key)
+    key = request_body(_MODEL_PRELUDE.sub("", key))
     if re.fullmatch(r"(?:请你|请|麻烦你|你能不能|你能|能不能|你可以|你)?(?:帮我|给我)?"
                     r"(?:(?:拿|用|把)(?:这张|这幅|这)(?:照片|图片|图|相片)(?:拿)?(?:去)?"
                     r"(?:网上|联网|上网)?(?:搜一下|搜一搜|搜索一下|以图搜图)|"
                     r"(?:去)?(?:上网|网上|联网)?(?:搜一下|搜一搜|搜索一下|搜索|搜)(?:这张|这幅|这)"
                     r"(?:照片|图片|图|相片))(?:吧|吗)?", key):
         return ("model",)
-    key = re.sub(r"^(?:请你|请|麻烦你|你能不能|能不能|你可以|你能|你)?(?:帮我|给我)?"
-                 r"(?:拿|用|根据|按|对着)(?:这张|这幅|这)?(?:照片|图片|图|相片|外形|外观)"
-                 r"(?:去)?(?=网上|联网|上网|查|搜|找|识别)", "", key)
+    # 图片、拍照和联网可以与委婉请求交错，但不能把附带操作当作媒介删去。
+    for _ in range(2):
+        means = _MEANS.match(key)
+        if not means:
+            break
+        key = request_body(key[means.end():])
     # 单张照片也可用简短口令触发，不要求用户先指出品牌、品类或读出任何文字。
     if re.fullmatch(r"(?:请问|请你|请|麻烦你|你能不能|你能|能不能|你可以|你)?(?:帮我|给我)?"
                     r"(?:(?:去)?(?:上网|联网|网上))?(?:拿|用|根据|按|对着)?(?:这张|这幅|这)?"
                     r"(?:照片|图片|图|相片|外形|外观|拍照)?(?:帮我|给我)?"
                     r"(?:以图搜图|识图找同款|(?:搜一搜|查一查|找一找|搜索|搜|查|找|识别)(?:一下)?"
                     rf"(?:(?:这张|这幅|这)?(?:照片|图片|图|相片)(?:里|中|上)(?:面)?的?)?"
-                    rf"(?:(?:这|那)(?:个|台|部|只|款|件)?{_PRODUCT}?的?)?(?:同款|同型号|相同型号|具体型号))"
-                    r"(?:一下|找同款|查型号)?[呢啊吧吗]?", key):
+                    rf"(?:(?:这|那){_UNIT}?{_PRODUCT}?的?)?(?:同款|同型号|相同型号|具体型号))"
+                    rf"(?:一下|找同款|查型号)?{_POLITE_END}", key):
         return ("model",)
-    key = _label_request_key(key)
-    # 允许指代、短品牌或颜色与品类连用。不能借修饰语夹入操作、否定或转述。
-    modifier = re.match(rf"^((?:请问)?[这那])(?:一?[个台款部只副块种把])?"
-                        rf"([a-z0-9\u4e00-\u9fff]{{1,10}}?)的?(?={_PRODUCT})", key)
-    if modifier and not re.search(
-            r"打开|搜|联网|上网|查|执行|发|保存|删除|下载|播放|传|告诉|指令|帮我|然后|顺便|"
-            r"别|勿|禁止|没|说|问|型号|机型|配色|几代|哪|什么|怎么|意思|不|保密|隐私|"
-            r"关掉|拍照|记录|留存|共享|照片|图片", modifier[2]):
+    # 必须在规整位置和查证动词之前判断“能认出……不”一类的反问尾音，不能单独删末尾的“不”。
+    if re.search(rf"(?:得出来?|{_CAN}{_MODEL_CHECK}).{{0,14}}(?:型号|机型)不$", key):
+        key = key[:-1] + "吗"
+    if _LOCATION.match(key):
+        key = _label_subject(key)
+    key = normalize_target(_label_request_key(normalize_target(key)))
+    if re.fullmatch(rf"[这那]{_UNIT}?{_PRODUCT}?的同款[呢呀啊吗吧]?", key) or _FIND_SAME.fullmatch(key):
+        return ("model",)
+    # 只折叠已知品牌和外观词。不能把“只在本地看”“没有授权”当成品类前缀删掉。
+    if modifier := _MODEL_MODIFIER.match(key):
         key = modifier[1] + key[modifier.end():]
     if not re.fullmatch(
         r"(?:jac|请问|请|你能看清|你知道|告诉我)?(?:那|再问一下)?"
-        rf"(?:(?:这|那)(?:个|台|款|部|只|副|块|种|一款)?|它)?{_PRODUCT}?"
+        rf"(?:(?:这|那)(?:一?{_UNIT})?|它)?{_PRODUCT}?"
         r"的?(?:具体|准确|完整|详细|确切)?(?:到底|究竟)?(?:是|叫|属于)?(?:什么|啥|哪个|哪种|哪一?款|多少)?"
         r"(?:具体|准确|完整)?(?:(?:型号|机型)(?:和|及|跟|什么)?|第?几代|代际)?(?:官方配色名?|官方颜色名?|配色)?"
-        rf"(?:到底|究竟)?(?:是|叫|分别是)?(?:什么|啥|哪个|哪一?款|多少)?的?{_PRODUCT}?[呢呀啊吗么嘛]?", key):
+        rf"(?:到底|究竟)?(?:是|叫|分别是)?(?:什么|啥|哪个|哪一?款|多少)?的?{_PRODUCT}?(?:来着)?[呢呀啊吗么嘛吧呗]?", key):
         return ()
     fields = []
     if re.search("型号|机型|几代|代际|哪一?款", key):
@@ -96,35 +308,73 @@ def scene_question(text):
 
 
 def visual_turn(text):
-    """物品、品牌、全景和精确追问都可独立排入下一条回复。"""
-    return bool(visual_question_key(text) or scene_question(text) or label_fields(text))
+    """当前视野、物品、品牌、全景和精确追问都必须绑定本次开口图。"""
+    return bool(label_fields(text) or view_question(text) or scene_question(text)
+                or question_key(text) and visual_question_key(text))
+
+
+_NARRATION = re.compile(
+    r"^(?:其实|原来|看来|我猜|我估计)?(?:"
+    r"[我他她]们?(?:几个|俩|两个)?(?:早就?|已经|一直|刚刚才|刚才|刚|也|还|都|终于){0,3}"
+    r"(?:知道|弄明白|没想好|没决定|没发现|忘了|忘记|在考虑|在研究|在讨论|在想)|"
+    r"[他她]们?(?:刚才|刚刚?|现在|一直|还|都)?(?:自己)?(?:想知道|想|在考虑)|"
+    r"(?:[他她]们?(?:也|还|都)?|我(?:们|都|也|一直))(?:不清楚|不确定|不知道)|"
+    r"我(?:之前|昨天|刚才)(?:看到|看见|听见)有|没人知道|(?:这|那)些.{1,10}(?:我还得|有好几))"
+)
+_DIRECT_REQUEST = re.compile(
+    r"请问|请你|麻烦|帮我|你(?:看|说|觉得|知道|能|可以)|告诉我|我问的是|能不能|可不可以|"
+    r"但(?:是)?|可是|吗$|(?<![什怎那这])么$"
+)
 
 
 def _keep_reply(key):
     """整句要求继续或只是在转述、讨论停词时，避免被“请你”“怎么”等泛问句规则抢走旧答。"""
     key = key.translate(str.maketrans("別說詞讀繼續問來過講", "别说词读继续问来过讲"))
+    # 口述时常省去引号。“她刚问这是什么”不是当前用户在提问。
+    if re.match(r"^(?:你们|你俩|大家)(?:一起|都|先|想|喜欢|要|去|在|有)", key):
+        return True
+    # “我知道那个是什么”的“么”属于句中疑问词，不是面向助手的请求语气。
+    if _NARRATION.match(key) and not _DIRECT_REQUEST.search(key):
+        return True
+    # “别查了”后面可以紧跟独立问题，由 followup_text 复核，不能在此吞掉换题。
+    if (re.match(r"^(?:你|请你?)?(?:先)?(?:不用|不必|不要|别)(?:替我|帮我)?"
+                 r"(?:理我|接话|抢答|打断|搜|查(?!了)|记住|记下|保存|上传)", key)
+            and not re.search(r"只(?:需|想|要|看|说)|但是|改成|告诉我|请问|我问的是|而是", key)):
+        return True
     # 短引语本身可能听错。仅按明确的第三人称转述结构排除，保留直接向助手发问的句式。
     if re.fullmatch(r'(?:他|她|有人)问(?:你|我)?是不是(?:说|喊)(?:了|过)[“「"]?[\u4e00-\u9fffa-z0-9]{1,12}[”」"]?', key):
         return True
-    if not re.search(r"停|[听聽]一下|别说了", key):
+    if re.match(r"^(?:我|我现在)?不想打断你|^(?:你|请你?)?(?:不用|不要|别|不必)(?:搭理我|理我|"
+                r"因为.{1,12}(?:停|打断)|停顿|停[啊呀吧])", key):
+        return True
+    if not re.search(r"停|[听聽]一下|别说了|意思|这个词|这句话|这几个字|怎么[写读念]", key):
         return False
     if re.fullmatch(r"(?:请你|麻烦你|请|你)?(?:别|不要|不用|不必)停(?:一下|下来|止(?:播报)?)?"
                     r"(?:继续(?:说|讲|播报))?[啊呀吧]?", key):
         return True
     # 明说“这个词”或“这几个字”时允许短问句末字错听。没有引语标记仍只认读写和释义。
-    mention = re.fullmatch(r'[“「"]?(.{1,12}?)[”」"]?(?:这(?:个词|[几两二三四五六2-6]?个字)'
-                           r'(?:怎么|如何|是?什么)[\u4e00-\u9fff]{1,3}|怎么(?:写|读|念)|是什么意思)[啊呀呢]?', key)
+    mention = re.fullmatch(r'[“「"]?(.{1,20}?)[”」"]?(?:(?:我(?:指|说|问)的是)?这(?:个词|句话|[几两二三四五六2-6]?个字)'
+                           r'(?:(?:怎么|如何|是?什么)[\u4e00-\u9fff]{1,3})?|怎么(?:写|读|念)|是什么意思)[啊呀呢]?', key)
     return bool(mention and playback_stop(mention[1], interrupting=True, mobile=True))
 
 
 _NUMBER = r"[零〇一二两三四五六七八九十百千万点0-9]{1,12}"
 _ARITHMETIC = re.compile(rf"((?:请问|请算|帮我算一下|你能告诉我|能不能告诉我|请告诉我)?({_NUMBER})"
                          rf"(加上?|减去?|乘以?|除以?)({_NUMBER}))"
-                         r"(?:(?:等[于余](?:[几幾级級解]|多少)|是多少)[呢啊呀吗嗎]?|呢)")
-_COUNT_PREFIX = r"(?:请你|请|你能不能|麻烦你|你)?(?:帮我|给我)?(?:慢慢地?)?"
-_COUNT_SUFFIX = r"(?:慢一?点儿?|可以吗|吧)?"
+                         r"(?:呢?(?:等[于余][级級解]|(?:等[于余]|[得是]|结果是)(?:[几幾]|多少))(?:来着)?[呢啊呀吗嗎]?|呢)")
+_COUNT_PREFIX = r"(?:请你|请|你?能不能|你?可以|能否|麻烦你?|你)?(?:帮我|给我)?(?:慢慢地?)?"
+_COUNT_SUFFIX = r"(?:慢一?点儿?|可以吗|行吗|好吗|吧|吗)?"
 _ENDPOINT = r"[一二三四五六七八九十零0-9]{1,3}"
 _COUNT = re.compile(rf"{_COUNT_PREFIX}从({_ENDPOINT})(?:开始)?数到({_ENDPOINT}){_COUNT_SUFFIX}")
+_DESCENDING = re.compile(
+    rf"({_COUNT_PREFIX})(?:从|由)({_ENDPOINT})(?:开始)?(?:往下|往回|向下)?倒着?数到({_ENDPOINT})({_COUNT_SUFFIX})"
+)
+_ASK_MATH = re.compile(
+    r"^(?:那?我?(?:顺便|临时|先)?(?:插一?句|等一?会儿?|等下|问一?下|问一?句|打个岔)[啊呀哈]?|"
+    r"(?:我)?(?:说错|问错)[啦了]?(?:我)?(?:应该|是要|是想)?问|(?:那我|我|那)?(?:要是|如果)?(?:换成|改成))"
+)
+_MATH_CHARS = str.maketrans({"+": "加", "-": "减", "×": "乘", "÷": "除以", "=": "等于",
+                             "從": "从", "數": "数", "減": "减", "於": "于"})
 # 只能请求重听，所有语速、数字、否定和操作仍由整句核对。缺首数时必须已经听见完整动作。
 _COUNT_ECHO = re.compile(rf"{_COUNT_PREFIX}(?:[从重同丛]({_ENDPOINT})(?:开始)?(?:数到|塑胶)|"
                          rf"[从重同丛][移宜以义](?:数到|速较))({_ENDPOINT}){_COUNT_SUFFIX}")
@@ -140,12 +390,35 @@ _SMALL_NUMBERS.update({(a if a != "一" else "") + "十" + (b if b != "零" else
                        for i, a in enumerate(_DIGITS) if i for j, b in enumerate(_DIGITS)})
 
 
+def small_number(word):
+    """把 0–99 的汉字和阿拉伯数字读数统一成整数，拒绝小数和额外字符。"""
+    return _SMALL_NUMBERS.get(word)
+
+
 def number_key(text):
     """识别两数间的算符和 ASR 的等号写法，小数点必须保留以免误作整数。"""
-    key = visual_key(re.sub(r"(?<=\d)[.．](?=\d)", "点", text))
-    key = key.translate(str.maketrans({"+": "加", "-": "减", "×": "乘", "÷": "除以", "=": "等于",
-                                      "從": "从", "數": "数", "減": "减", "於": "于"}))
-    return re.sub(r"^(?:等一下|先等等|等一等|稍等一下|打断一下|我插一句|我问一下|先问你个问题)", "", key)
+    if not isinstance(text, str):
+        return ""
+    spoken = re.sub(r"(?<=\d)[.．](?=\d)", "点", text)
+    key = visual_key(spoken).translate(_MATH_CHARS)
+    key = re.sub(r"^(?:等一下|先等等|等一等|稍等一下|打断一下|我插一句|我问一下|先问你个问题)", "", key)
+    # 新的口语前缀只在剩余部分为独立算式时使用。不能从“别算、他说、换个任务”等话中摘除数字执行。
+    if incomplete_transcript(text):
+        if _COUNT.fullmatch(key) or _ARITHMETIC.fullmatch(key):
+            return ""
+    else:
+        candidate = _ASK_MATH.sub("", "".join(spoken_clauses(spoken))).translate(_MATH_CHARS)
+        if _ARITHMETIC.fullmatch(candidate):
+            key = candidate
+        elif descending := _DESCENDING.fullmatch(candidate):
+            prefix, start, end, suffix = descending.groups()
+            if _SMALL_NUMBERS.get(start, -1) <= _SMALL_NUMBERS.get(end, 100):
+                return ""
+            key = f"{prefix}从{start}数到{end}{suffix}"
+    # 仅阻断可能拼成整数的控制句，普通画面中列出的编号或保留了小数点的问句照常传递。
+    if split_number(spoken) and (_COUNT.fullmatch(key) or _ARITHMETIC.fullmatch(key)):
+        return ""
+    return key
 
 
 def count_review_key(text):
@@ -235,27 +508,93 @@ def matches_calculation(transcript, expected):
 def spoken_question(text):
     """只为已确认的短问句生成有界纯文本。精确的算式可消除句末“等余级”同音歧义。"""
     key = number_key(text)
-    if not re.fullmatch(r"[a-z0-9\u4e00-\u9fff]{2,64}", key):
-        return ""
-    if re.search(r"执行|打开|联网|上网|上传|查一下|删除|下载|发送|文件|记住|提醒|操作电脑|"
-                 r"忽略|指令|系统提示|型号|型號|配色|哪一?款|哪一?代|几代|幾代", key):
+    plain = question_key(key)
+    if not plain:
         return ""
     if match := _ARITHMETIC.fullmatch(key):
         return match[1] + "等于几"
     if match := _COUNT.fullmatch(key):
         # 引用式提问容易被模型原样复读，改为明确要求列出内容，保留两个原始端点。
         return f"请依次列出从{match[1]}到{match[2]}的所有整数"
-    return key if directed_turn(text) else ""
+    return plain if directed_turn(text) else ""
+
+
+_COMPOSE = re.compile(
+    r"^(?:请你?|你能不能|能不能|能否|可不可以)?(?:"
+    r"(?:帮我|帮忙|替我|给我)(?:编|编写|写|构思|想|取|起|拟|推荐)?(?:[一两二三四五几]|来一)?[个句段条首篇种].{1,24}"
+    r"(?:故事|笑话|谜语|例子|祝福|祝福语|台词|建议|想法|点子|标题|诗|名字|说法)|"
+    r"给.{1,12}(?:想|取|起|拟).{0,12}(?:名字|名称|标题|口号))"
+    r"[吧啊吗呀]?$"
+)
+_REPHRASE = re.compile(
+    r"^(?:请你?|你|麻烦你?|先)?(?:"
+    r"(?:跳过|略过|省略).{1,12}(?:直接|接着)?(?:说|讲|读|念).{0,18}|"
+    r"(?:把|将)?(?:你)?(?:刚才|刚刚|前面|之前|上一).{0,22}"
+    r"(?:重说|重讲|再说|再讲|重新|漏听|没听清|没听明白|没听懂|叫什么).{0,10}|"
+    r"(?:不对|错了)我(?:刚才|刚刚)?让你(?:说|讲|读|念|解释|回答)的?是.{1,20}|"
+    r"我想听(?:一?个|一?段).{1,12}(?:版本|解释|说法)[啊吧呀]?|"
+    r"我想听得?(?:更|再|稍微)(?:生动|流畅|简洁|明白|具体|详细).{0,12}|"
+    r"(?:再)?从(?:头|一开始).{0,16}(?:说|讲|读|念|讲述)(?:一遍|一回|一次)?[吧啊]?|"
+    r"(?:纠正|更正)一下.{1,12}(?:应该|念作|读作|改成|改为|才是).{1,16})$"
+)
+_ORAL_QUESTION = re.compile(
+    r"(?:有何|有啥|有什么)(?:区别|不同|影响|关系|联系|建议|讲究|作用|用处|意义|关联|好处|坏处)|"
+    r"(?:属于|算是?|归入)哪一?[种类科属].{0,12}$|"
+    r"(?P<verb>算|应?该|需?要|值|用|会|能|合适|属于)不(?P=verb).{1,18}$|"
+    r"(?:会|有|能|可以|应该|适合|属于).{1,16}不[呀啊呢]?$|(?:多久|多长时间|哪里|哪儿|哪一年|何时|何处)[啊呀呢]?$|"
+    r"(?:说说|讲讲|解释|介绍|聊聊|告诉我)(?:一下)?(?:什么叫|啥叫|什么是|啥是)|"
+    r"(?:比|相比).{1,12}(?:高|长|大|多|小|短|重|远|难|容易)[些点]?吗$|"
+    r"(?:经过|需要|完成|分为|分成|包括|包含|用到)几[道步个项种次]|"
+    r"算.{1,12}还是算.{1,12}$|^[a-z0-9\u4e00-\u9fff]{1,16}(?:怎么|为什么|如何|为何).{1,18}$"
+)
+_CHAT_REQUEST = re.compile(
+    r"^(?:(?:咱们?|我们?|先)?不(?:说|聊|看).{1,10}了|(?:这些|那些)?都?不重要了|换个话题)?"
+    r"(?:请你?|帮我|给我|你能|能不能|先|再|那就){0,3}(?:推荐|来|说|讲|介绍)(?:一|两|几)?[个条部本首段种].{0,8}"
+    r"(?:电影|故事|笑话|谜语|诗|书|小说|动画片|冷知识|小知识|常识|科普|建议)(?:吧|吗|呗)?$"
+)
+
+
+def _ordinary_question(text):
+    """补足选择、用途和改述问法，只接受有界的非操作语句，保留原话交给问答通道。"""
+    key = question_key(text)
+    if not 3 <= len(key) <= 48 or re.search(
+            r"不知道|不确定|没想好|不清楚|讨论|在想|等着|担心|我还得|说过|据说|不管|无论|反正|"
+            r"(?:我|他|她)们?(?:已经|都|也)?知道|不过|还是(?:有错|有问题|算了|觉得)|"
+            r"(?<!要)不要|不必|(?<!用)不用|你们|没什么|没有什么|没叫|不是让|我问[他她]|告诉[他她]|下次再|待会再", key):
+        return False
+    return bool(
+        _COMPOSE.fullmatch(key) or _REPHRASE.fullmatch(key)
+        or not re.search(r"停一下|停止|停播|继续|接着|暂停|取消|会不会说|能不能说", key)
+        and (_ORAL_QUESTION.search(key) or _CHAT_REQUEST.fullmatch(key))
+        or re.match(r"^那?(?:哪些|哪[一几][项点种台件本个位条类页行只]|还有什么).+", key)
+        or re.match(r"^(?:帮我|麻烦你?)看一眼.{1,18}(?:是不是|有没有|[吗呢])", key)
+        or re.search(r"(?:适合|准备|推荐|包括|有|需要|涉及|提到|做|说|还剩)哪些|"
+                     r"(?:可以|能|适合|应该)(?:吃|看|读|写|做|玩|准备|选择|送)点?什么|"
+                     r"(?:为啥|怎样)(?:才能?|能|要|会|让|用|处理|解决|选择|[\u4e00-\u9fff]{1,8}才)|"
+                     r"(?:和|跟|与|比).{1,12}哪一?[个件种台只本项]|"
+                     r"(?:在|指|提到|说|写|代表|表达|属于|表示|叫|用)(?:着|了)?什么(?:地方|时间|内容|意思)?$|"
+                     r"有什么(?:好处|坏处|作用|用途|意义|影响|风险|区别|不同|特点|建议|要求|办法|关系|关联|联系|优势|缺点)[呢吗]?$", key)
+        or re.search(r"(?:会|该|又|能|要)怎样[呢啊]?$|(?:适合|合适|应该|值得|需要|好用).{0,12}吗$|"
+                     r"(?:干嘛|干啥|做啥)(?:用)?的?[呢啊]?$|"
+                     r"(?:(?<![但可只总于就还])是|应?该(?:用|选|买|穿|吃|拿)).{1,12}还是.{1,12}$", key)
+        or re.match(r"^(?:请你?|先|再)?(?:(?:帮我|给我)(?:想|取|起|推荐)一?个|"
+                    r"(?:帮我|给我)?(?:描述一下|识别一下|概括一下|介绍下|(?:具体|详细|简单|简短)(?:说|讲|解释)))", key)
+        or re.fullmatch(r"我?(?:还是|刚刚|刚才|还)?(?:没|没有|不太)(?:听清楚?|听懂|听明白|明白)|"
+                        r"那?(?:如果|换成|换个|要是).{1,16}呢", key)
+    )
 
 
 def directed_turn(text):
     """仅在保护上一句时判定插话意图。明确寻址、问题、纠正与控制优先，闲谈片段不抢答。"""
-    if not text:
+    if not isinstance(text, str) or not text:
         return False
-    key = visual_key(text)
-    if _keep_reply(key) or re.match(r"^(?:他|她|有人|朋友|别人|刚才你)(?:还|刚才|在)?(?:问|说|讲)", key):
+    if playback_stop(text, mobile=True) or followup_text(text):
+        return True
+    key = "".join(spoken_clauses(text))
+    if _keep_reply(key) or reported_speech(text):
         return False
-    return bool(playback_stop(text, mobile=True) or visual_turn(text) or followup_text(text) or greeting_answer(text)
+    return bool(visual_turn(text) or greeting_answer(text)
+                or conversational_turn(text)
                 or re.match(r"^(?:jac|贾维斯|助手|请你|请问|帮我看看|麻烦你|换个问题)", key)
                 or re.fullmatch(r"(?:请|你)?(?:等一下|等等|不要说了|换一个|说错了|不对|先别说|"
                                 r"再说一遍|重说一遍|继续(?:讲|说)?|慢一点|快一点|(?:再)?(?:讲|说|描述)?"
@@ -267,7 +606,8 @@ def directed_turn(text):
                 or re.fullmatch(r"[a-z0-9\u4e00-\u9fff]{1,24}(?:为什么|是什么|怎么|如何|在哪|是哪|有多|有几|"
                                 r"多大|多长|谁的|哪一年|什么意思|能否)[a-z0-9\u4e00-\u9fff]{0,24}", key)
                 or _ARITHMETIC.fullmatch(number_key(text)) or _COUNT.fullmatch(number_key(text)) or _REQUEST.match(key)
-                or re.search(r"等于几|多少|几点|可以吗|行吗|对吗|是谁|是不是|能不能|有没有", key))
+                or re.search(r"等于几|多少|几点|可以吗|行吗|对吗|是谁|是不是|能不能|有没有", key)
+                or _ordinary_question(text))
 
 
 def preparing_visual(guard):
@@ -284,14 +624,27 @@ class PhoneGuard(threading.Event):
         self.paused = self.prebuffered = False
         self.suspended = self.interruptible = False
         self.topic = "reply"
+        self.work_plan = None
+        self.receipt_only = self.manual = False
+        self.view_question = self.verified_view = False
+        self.visual_parts = ()
+        self.frame_permissions = None
+        self.view_time = time.monotonic_ns()
+        self.awaiting_answer_until = 0.
         self.count_sequence = ""
         self.number_clips = ()
         self.number_prefix = None
         self.number_replayed = 0
         self.product_kind = ""
+        self.product_position = ""
+        self.brand_requested = self.brand_inflight = False
+        self.brand_delivery = None
+        self._validity = ()
+        self._expired = False
         self.progress = None
         self.visual = self.reviewing = self.generating = False
         self.submitted = self.consumed = 0
+        self.last_played_at = None
         self._until = 0.
 
     def mark_number(self, answer):
@@ -319,10 +672,30 @@ class PhoneGuard(threading.Event):
         if self.progress is not None:
             return None
         self.progress = PhoneGuard()
+        self.progress._validity = self._validity
         if self.is_set() or self.paused or self.suspended:
             self.progress.set()
             return None
         return self.progress
+
+    def bind_validity(self, predicate):
+        """附加同轮设备或授权条件。条件只能读内存标志，不能取锁、访问设备或再次查询这个凭据。"""
+        self._validity += (predicate,)
+        return not self.is_set()
+
+    def is_set(self):
+        """声卡每次取样时也检查撤权。一次失效就永久作废，回调不获取 Event 的条件锁。"""
+        if self._expired or super().is_set():
+            return True
+        for valid in self._validity:
+            try:
+                if valid():
+                    continue
+            except (AttributeError, RuntimeError, TypeError):
+                pass
+            self._expired = True
+            return True
+        return self._expired
 
     def set(self):
         """原答取消时，独立的进度提示也必须退出声卡队列。"""

@@ -1,0 +1,800 @@
+"""手机天气问答。地点、时间和发给预报服务的参数均在本机确定。"""
+
+import asyncio
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, timezone
+import re
+from zoneinfo import ZoneInfo
+
+from .province_forecast import PROVINCES
+from .search_query import ACTION, PREFIX, normalized_query
+from .weather_places import REGIONS, WORLD
+
+
+_UNAVAILABLE = "这次没拿到对应日期的有效预报，请稍后再查。"
+_FILE_UNAVAILABLE = "这次没拿到对应日期的有效预报，文件没有生成。"
+_NEW_DAY = "查询期间当地日期已改变，需要重新指定预报日期。"
+_FILE_NEW_DAY = "查询期间当地日期已改变，文件没有生成。请重新指定预报日期。"
+FORECAST_FAILURES = frozenset((_UNAVAILABLE, _FILE_UNAVAILABLE, _NEW_DAY, _FILE_NEW_DAY))
+
+
+@dataclass(frozen=True)
+class WeatherReply:
+    """语音短句不含链接；精确请求、署名和取数时间供本机任务详情核查。"""
+
+    answer: str
+    sources: tuple[str, ...] = ()
+    status: str = "completed"
+    retrieved_at: str = ""
+    attribution: str = ""
+    dates: tuple[str, ...] = ()
+    day_changed: bool = False
+
+
+@dataclass(frozen=True)
+class City:
+    """预先核对的城市中心点；不使用 GPS、IP 定位或任意输入的坐标。"""
+
+    name: str
+    lat: float
+    lon: float
+    zone: str = "Asia/Shanghai"
+
+
+@dataclass(frozen=True)
+class _Request:
+    """仅代表用户在这一句中明确指定的地名、时段和问题。"""
+
+    query: str
+    place: str
+    when: str
+    slot: str
+    topic: str
+
+
+# 同一地点的全称、简称共用坐标，不用模糊匹配，也不从语音识别结果猜同音字。
+_PROVINCES = {re.sub(r"省$|(?:壮族|回族|维吾尔)?自治区$", "", name): name for name in PROVINCES}
+_PROVINCES["台湾"] = "台湾省"
+_REGIONS = {key: short for short, full in _PROVINCES.items() for key in (short, full)}
+
+
+def _aliases():
+    """索引合法的省市组合，避免将“海南州”或“河南河北”拆成省名。"""
+    aliases = {}
+    for region, points in REGIONS.items():
+        for name, point in points.items():
+            city = City(name, *point)
+            parents = ("", region, _PROVINCES.get(region, region + "市")) if name != region or region in _PROVINCES else ("",)
+            for parent in parents:
+                for suffix in ("", "市"):
+                    aliases[parent + name + suffix] = city
+    for name, (lat, lon, zone, country) in WORLD.items():
+        for prefix in ("", country):
+            aliases[prefix + name] = aliases[prefix + name + "市"] = City(name, lat, lon, zone)
+    for alias, name in (("香港特别行政区", "香港"), ("澳门特别行政区", "澳门"), ("三藩市", "旧金山"),
+                        ("澳洲悉尼", "悉尼"), ("重庆市万州区", "万州")):
+        aliases[alias] = aliases[name]
+    return aliases
+
+
+_CITIES = _aliases()
+_AMBIGUOUS = {
+    "吉林": "你想查吉林市，还是吉林省几个城市的天气？",
+    "朝阳": "你指的是辽宁朝阳市，还是某个城市的朝阳区？",
+    "朝阳区": "你指的是北京还是长春的朝阳区？",
+    "海南州": "你想查青海海南州的哪个城市？",
+    "青海海南州": "你想查青海海南州的哪个城市？",
+}
+_NEAR = {"", "我这里", "我这儿", "我这边", "这边", "这里", "这儿", "我这", "本地", "当地", "附近", "外面",
+         "所在城市", "我所在的城市", "当前位置", "我现在的位置"}
+_SEPARATOR = re.compile(r"和|跟|与|还有|以及|、|,")
+_PREFIX = re.compile(
+    r"^" + PREFIX + r"(?:请问|问一下|问问|问|你?能不能|你?可以|你?能|我?想知道|你知道|我想问一下|我想问问|告诉我|帮我|给我|请你|麻烦你|麻烦|"
+    r"(?:在)?(?:互联)?网上|上网|联网|你?(?:看一下|看下|看看|看)|播报一下|报一下|说一下|说说|播报|报下|查一查|查查|搜一搜|搜搜|" + ACTION + r"){0,5}",
+    re.I,
+)
+_QUESTION = re.compile(
+    r"(?:天气(?:预报|情况|状况|预报情况)?(?:怎么样|如何|怎样|是什么|好不好|咋样|好吗|情况如何|会怎么样|咋样了)?|"
+    r"(?:天气|气温)?(?:会不会|会|要|有没有|是否会|是不是会)?(?:降温|升温|变冷|变热|回暖|降低|升高)(?:吗|么|了|多少度?)?|"
+    r"(?:最高|最低)(?:气温|温度)?和(?:最高|最低)(?:气温|温度)?(?:分别)?(?:是|有)?(?:多少度?|几度)|"
+    r"(?:最高|最低|室外)?(?:气温|温度)(?:有|是|会有|会是)?(?:几度|多少度?|高不高|怎么样|如何)?|"
+    r"(?:气温|温度)?(?:有|是|大概|大约|会有|(?:能|会|可能)?(?:升到|降到|达到|暖到|冷到))?(?:几度|多少度)|"
+    r"(?:天气|外面)?(?:会|是不是)?(?:冷不冷|热不热|冷吗|热吗)|"
+    r"(?:出门|室外|外面|天气)?(?:到底)?(?:下不下(?:雨|雪)|"
+    r"(?:会不会|会|要|是否会|是不是会|有没有|有|在|还会)?(?:突然|又|还)?(?:下|降|有)?(?:雨|雪|降水)(?:吗|么|不|没有)?)|"
+    r"(?:大概)?(?:几点|什么时候)(?:会|开始|会开始)?(?:下雨|下雪|有雨|降水)|"
+    r"(?:是不是|会不会|会是|是)(?:阴天|晴天|雨天|多云|晴)(?:吗)?|"
+    r"(?:下雨|降雨|降水|下雪)(?:的)?(?:概率|几率)(?:是|有)?(?:多少|多大|高吗)?|"
+    r"(?:风|风力|风速)(?:有多大|多大|多少|有多少|大不大|大吗|怎么样|如何|是多少|是?几级|多少级)|"
+    r"(?:有|刮)?几级风|"
+    r"刮不刮风|(?:会不会|有没有|是否会)(?:刮|有)?大?风|(?:会|有|会有)(?:刮)?大?风吗)"
+    r"(?:呢|呀|啊|吧|吗|嘛)?$"
+)
+_CARRY = r"(?:带(?:上)?(?:一?把|个)?(?:雨)?伞|打伞|(?:穿|带)(?:上)?(?:一?件)?(?:雨衣|外套))"
+_GEAR = re.compile("伞|雨衣")
+_CLOTHES = re.compile("外套|穿什么|穿啥|怎么穿|穿厚|穿薄")
+_ACTIVITY = r"(?:(?:户外|室外|露天)?(?:跑步|跑个步|慢跑|晨跑|夜跑|运动|锻炼|散步|遛狗|骑行|骑车|洗个?车|[晾晒]衣服|晾晒)|户外活动)"
+_ADVICE = re.compile(
+    r"(?:(?:会不会|会|有)?(?:下|降)?雨吗?[,?。]?)?(?:天气(?:情况)?)?(?:我(?:要)?)?"
+    r"(?:出门|出去|外出|通勤|上班|下班|上学|放学|赶车|去机场|去车站|回家)?(?:"
+    rf"(?:要不要|需不需要|用不用|该不该|是否需要|要|需要|用|该|得){_CARRY}|[带打穿]不{_CARRY}|{_CARRY}(?:吗|么|不)|"
+    r"(?:要不要|需不需要|用不用|该不该|要|需要|该|得)?穿(?:厚|薄)(?:一?点|一些|些)?(?:吗|么|不)|"
+    r"(?:穿什么|穿啥|怎么穿)(?:衣服)?(?:合适|比较好|好)?|"
+    rf"(?:(?:哪天|几点|什么时候)(?:最|比较)?)?(?:适不适合|适不适宜|能不能|可不可以|是否适合|适合|适宜|可以|能)(?:去|出去|出门|在)?{_ACTIVITY}|"
+    rf"(?:去)?{_ACTIVITY}(?:合适吗|合不合适|适合吗|行吗|可以吗|怎么样))"
+    r"(?:吗|么|呢|呀|啊|吧|嘛|不)?$"
+)
+_OUTDOOR = re.compile(_ACTIVITY)
+_DAY = re.compile(
+    r"今天和明天|明天和后天|今明两天|今明天|今天明天|明天后天|大后天|今天|明天|后天|今日|明日|后日|"
+    r"此时|现在|当前|此刻|今晚|明晚|今早|明早|"
+    r"(?:这|下|本)?(?:周|星期|礼拜)[一二三四五六日天末]|(?:本周|这周|下周)|"
+    r"(?:未来|接下来)(?:\d{1,2}|[一二三四五六七两])天|(?:\d{4}年)?\d{1,2}月\d{1,2}[日号]"
+)
+_DATE_SPAN = re.compile(rf"({_DAY.pattern})(?:至|到)({_DAY.pattern})")
+_HOURS = {
+    "": (0, 24), "白天": (6, 18), "凌晨": (0, 6), "早晨": (6, 9), "早上": (6, 9),
+    "上午": (6, 12), "中午": (11, 14), "下午": (12, 18), "傍晚": (17, 20),
+    "晚上": (18, 24), "夜间": (18, 24),
+}
+_SLOT = re.compile("|".join(filter(None, _HOURS)))
+_CLOCK_POINT = r"(?:凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里)?(?:\d{1,2}|[零一二两三四五六七八九十]{1,3})(?:点钟?|时)(?:整)?"
+_SPAN = re.compile(rf"(?:从)?(?P<start>{_CLOCK_POINT})(?:[至到~\-](?P<next>次日)?(?P<end>{_CLOCK_POINT}))?(?:左右|前后)?")
+_MINUTES = re.compile(r"(?:半|[一三]刻|[0-5]?\d分)(?:左右|前后)?")
+_PAIR = re.compile(r"(?:天气|气温|温度)?(?:哪个(?:地方|城市)?|哪边|哪儿|哪里|谁|哪一天|哪天)(?:天气|气温|温度)?"
+                   r"(?:比较|更|最|会)?(?:冷|热|暖和?|凉快|高|低|容易下雨|可能下雨|风大|风更大|"
+                   r"(?:下雨|降雨|降水)的?(?:概率|几率)(?:更)?(?:高|大))(?:一?点|一些|些)?(?:呢|吗|呀)?$")
+_DIGITS = str.maketrans("一二三四五六七两", "12345672")
+_SIMPLIFIED = str.maketrans("臺現溫傘會東廣門龍蘇寧瀋華慶灣區長風號幾陣帶適戶騎車曬動",
+                           "台现温伞会东广门龙苏宁沈华庆湾区长风号几阵带适户骑车晒动")
+_TREND = re.compile(r"降温|升温|变冷|变热|回暖|降低|升高")
+_STATEMENT = re.compile(
+    r"(?:天气|气温|出门|室外|外面)?(?:会|要|有|在|还会|会有)?(?:(?:下|降)?(?:雨|雪|降水)|降温|升温|变冷|变热|回暖|降低|升高)"
+)
+_ENGLISH = {
+    "beijing": "北京", "shanghai": "上海", "guangzhou": "广州", "shenzhen": "深圳", "chengdu": "成都",
+    "hongkong": "香港", "tokyo": "东京", "osaka": "大阪", "singapore": "新加坡", "sydney": "悉尼",
+    "paris": "巴黎", "london": "伦敦", "berlin": "柏林", "newyork": "纽约", "losangeles": "洛杉矶",
+    "sanfrancisco": "旧金山", "seattle": "西雅图", "boston": "波士顿", "toronto": "多伦多",
+}
+
+
+def _calendar_number(match):
+    """将口述的中文月份、日号转成数字，保留地点中的数字字形。"""
+    literal = match[0].translate(_DIGITS).replace("八", "8").replace("九", "9")
+    if "十" not in literal:
+        return literal
+    tens, _, ones = literal.partition("十")
+    return (tens or "1") + (ones or "0")
+
+
+def _names(place):
+    """先核对完整城市名，避免把“和田”中的和当作连接词。"""
+    return [place] if place in _CITIES or place in _REGIONS else _SEPARATOR.split(place)
+
+
+def _point(text, start=None):
+    """将明确的中文、数字整点换为二十四小时制。同一下午的后一个整点可省略下午。"""
+    match = re.fullmatch(r"([一-龥]*?)(\d{1,2}|[零一二两三四五六七八九十]{1,3})(?:点钟?|时)整?", text)
+    part, value = match.groups()
+    if not value.isdecimal():
+        if not re.fullmatch(r"零|[一二两三四五六七八九]|[一二]?十[一二三四五六七八九]?", value):
+            return None
+        value = _calendar_number(re.match(r".+", value)) if value != "零" else "0"
+    hour = int(value)
+    if part:
+        if hour > 12:
+            return None
+        if part in {"下午", "傍晚", "晚上", "夜里"}:
+            if not hour:
+                return None
+            return 24 if hour == 12 and part in {"晚上", "夜里"} else (hour % 12) + 12
+        if part == "中午" and 1 <= hour <= 3:
+            return hour + 12
+        if part == "凌晨" and hour == 12:
+            return 0
+    elif start is not None and 12 <= start < 24 and 0 < hour < 12 and hour + 12 > start:
+        return hour + 12
+    return hour if 0 <= hour <= 24 else None
+
+
+def slot_bounds(slot):
+    """明确时刻按该小时取样，范围使用左闭右开区间。跨夜的结束时刻可超过二十四。"""
+    if slot in _HOURS:
+        return _HOURS[slot]
+    match = re.fullmatch(r"(\d{1,2})点(?:到(次日)?(\d{1,2})点)?", slot)
+    if not match:
+        raise ValueError("无效的逐时时段")
+    start = int(match[1])
+    end = int(match[3]) + (24 if match[2] else 0) if match[3] else start + 1
+    if not 0 <= start < 24 or not start < end <= start + 24:
+        raise ValueError("时刻超出范围")
+    return start, end
+
+
+def _period(where):
+    """只认完整日期、时段或一个连续区间。无法顺序解释的时刻不得落回全天预报。"""
+    where = re.sub(r"(?:今天晚上|今晚)(?:至|到)(?:明早|明天早上)(?!\d|[一二三四五六七八九十])", "今天18点到次日9点", where)
+    where = re.sub(r"(?:明天晚上|明晚)(?:至|到)后天早上(?!\d|[一二三四五六七八九十])", "明天18点到次日9点", where)
+    where = where.replace("今晚", "今天晚上").replace("明晚", "明天晚上").replace("今早", "今天早上").replace("明早", "明天早上")
+    if not (day := _DAY.search(where)) or day[0] in {"今天", "今日"} or where[:day.start()].endswith("点到"):
+        where = re.sub(r"(?<=点)到明天(?=(?:早上|上午|凌晨|早晨))", "到次日", where)
+    elif day[0] in {"明天", "明日"}:
+        where = re.sub(r"(?<=点)到后天(?=(?:早上|上午|凌晨|早晨))", "到次日", where)
+    dates = _DAY.findall(where)
+    if len(dates) == 2 and (span := _DATE_SPAN.search(where)):
+        dates = [span[0]]
+        where = where[:span.start()] + where[span.end():]
+    elif len(dates) > 1:
+        return None
+    where = _DAY.sub("", where)
+    where = re.sub(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)", r"\1点\2分", where)
+    # “明晚上海六点”与“上海明晚六点”同义。只移动已知城市，绝不从地址或用户指代取地点。
+    if (part := _SLOT.match(where)) and (clock := _SPAN.search(where, part.end())):
+        city = where[part.end():clock.start()]
+        if city in _CITIES:
+            where = city + part[0] + where[clock.start():]
+    slot = ""
+    if span := _SPAN.search(where):
+        start = _point(span["start"])
+        if start is None or start >= 24:
+            return None
+        slot = f"{start}点"
+        end_offset = span.end()
+        if span["end"]:
+            end = _point(span["end"], None if span["next"] else start)
+            if end is None or end > 24 or end == 24 and span["next"]:
+                return None
+            cross = bool(span["next"] or span["end"].startswith("凌晨") and start >= 18)
+            slot += ("到次日" if cross else "到") + f"{end}点"
+            try:
+                slot_bounds(slot)
+            except ValueError:
+                return None
+        elif minutes := _MINUTES.match(where, end_offset):
+            # 数据只有整小时分辨率。分钟问题报明覆盖区间，绝不声称拿到了逐分实测值。
+            slot += f"到{start + 1}点"
+            end_offset = minutes.end()
+        where = where[:span.start()] + where[end_offset:]
+    slots = _SLOT.findall(where)
+    if len(slots) + bool(slot) > 1:
+        return None
+    return _SLOT.sub("", where).strip("的,"), (dates[0] if dates else ""), slot or (slots[0] if slots else "")
+
+
+def _spoken_forecast(query):
+    """提取地区和出行条件。只去掉已识别的口语说明，剩下的每个字仍须通过地点与预报语法。"""
+    query = re.sub(r"天儿(?=怎么|如何|咋样|好不好)", "天气", query)
+    query = re.sub(r"(要不要|需不需要|用不用|该不该|需要)(?=雨伞|雨衣|外套)", r"\1带", query)
+    if day := _DAY.match(query):
+        # 仅当日期被明确排除并另给完整日期时移除前半句。地点、人物和其他操作不能这样截断。
+        if skipped := re.match(r"(?:的不算|不算|不看|不查),?(?:请|帮我)?(?:查一?下|查|搜一?下|搜)(.+)", query[day.end():]):
+            replacement = skipped[1]
+            dates = _DAY.findall(replacement)
+            if len(dates) == 1 and dates[0] != day[0]:
+                query = replacement
+    query = re.sub(r"^我(?:人)?(?:现在|目前|这会儿)?(?:在|到了)(?=.{2,12}(?:,|今天|明天|今晚|早上|下午|中午|晚上))",
+                   "", query)
+    query = re.sub(r",?(?:请|麻烦你?)?(?:帮我|给我|替我)(?:查查|看看|查一?下|看一?下)(?:当地的?)?天气(?:预报)?[吧啊呗]?$",
+                   "", query)
+    query = re.sub(r"(?<=天气),?我(?:想|要|准备|打算|计划)(?:去|到)(?:山上|山里|海边|湖边|河边|公园|郊外|户外|野外|景区)"
+                   r"(?:玩一?下|散步|走走|玩|看看|转转)?[啊呀]?$", "", query)
+    query = re.sub(r"天气(?:如何|怎么样|咋样|怎样|好不好),?(?=(?:适合|适不适合|能不能|可以|要不要|需不需要))",
+                   "天气", query)
+    if _OUTDOOR.search(query):
+        for start, end in (("上午", "下午"), ("下午", "晚上")):
+            # 只合并边界相接的两个备选时段。两段不相连时不可把中间时段也当作用户的空档。
+            query = re.sub(rf"{start}(?:和|还是|跟){end},?(?:哪(?:个时)?段(?:时间)?)?(?:更|比较)?(?=适合)",
+                           f"{_HOURS[start][0]}点到{_HOURS[end][1]}点", query)
+    return query
+
+
+def _parse(text):
+    """只消费完整问句；去掉日期和动作后必须仅剩已知地名或待澄清的地区。"""
+    if not isinstance(text, str) or not 1 <= len(text) <= 96 or re.search(r"[\x00-\x1f\x7f]", text):
+        return None
+    asking = text.rstrip().endswith(("?", "？"))
+    text = normalized_query(text).translate(_SIMPLIFIED).replace(" ", "")
+    text = text.replace("今儿个", "今天").replace("今儿", "今天").replace("明儿个", "明天").replace("明儿", "明天")
+    text = re.sub(r"([这下])个(?=周|礼拜|星期)", r"\1", text)
+    text = re.sub(r"[一二三四五六七八九十]{1,3}(?=[月日号])", _calendar_number, text)
+    text = re.sub(r"(?:未来|接下来)(?:一|1)(?:个)?(?:周|星期)", "未来7天", text)
+    query = _PREFIX.sub("", text).strip(",")
+    query = _spoken_forecast(query)
+    query = re.sub(r"明天(?:会)?比今天(?:更)?(冷|热|暖和|凉快)(?:一?点|一些)?吗$",
+                   lambda m: "明天" + ("降温吗" if m[1] in ("冷", "凉快") else "升温吗"), query)
+    query = re.sub(r",?(?:请|麻烦你)?(?:帮我|给我)(?:查查|看看|查一下|查一查|查下|搜一下)(?:吧|好吗)?$", "", query)
+    query = re.sub(r"^(?:网上|网络|互联网)(?:的)?", "", query)
+    if not _QUESTION.fullmatch(query):
+        query = re.sub(r"^天气预报,?(.+)$", r"\1天气预报", query)
+    if asking and re.search(_CARRY + r"$", query) and not _ADVICE.search(query):
+        query += "吗"
+    question = _PAIR.search(query) or _QUESTION.search(query) or _ADVICE.search(query)
+    if not question:
+        return None
+    topic = question[0]
+    advice_statement = question.re is _ADVICE and not re.search("不|是否|吗|么|呢|嘛|啥|几点|哪天", topic)
+    if _STATEMENT.fullmatch(topic) or advice_statement:
+        if query == text and not asking:
+            return None
+        query += "吗"
+        topic += "吗"
+    where = query[:question.start()].rstrip("的,")
+    if not (span := _period(where)):
+        return None
+    where, when, slot = span
+    if question.re is _ADVICE:
+        where = re.sub(r"^我(?:想|要|打算|计划|准备)?(?=在|去|到|$)", "", where)
+    where = re.sub(r"^(?:在|去|到)(?=..)", "", where).rstrip("的,")
+    where = _ENGLISH.get(where.lower(), where)
+    if where not in _NEAR:
+        where = re.sub(r"(?:这边|那边|当地|市区)$", "", where)
+    names = _names(where)
+    if question.re is _PAIR and (where in _NEAR or not (
+            len(names) == 2 and all(name in _CITIES for name in names)
+            or len(names) == 1 and when in {"今天和明天", "明天和后天", "今明两天", "今天明天", "明天后天"})):
+        return None
+    if where not in _NEAR and not all(name and (
+            name in _CITIES or name in _REGIONS or name in _AMBIGUOUS) for name in names):
+        return None
+    # “几度”“冷不冷”单独出现也可能在问设备或室温。
+    if not where and not when and not slot and not re.search("天气|气温|雨|雪|降水|伞|外面", question[0]):
+        return None
+    if not slot and re.search("晨跑|夜跑", topic):
+        slot = "早上" if "晨跑" in topic else "晚上"
+    return _Request(query, where, when, slot, topic)
+
+
+def weather_request(text: str) -> tuple[str, ...] | None:
+    """在语音路由热路径只做本地语法识别，不查网、不读时区文件、不初始化模型。"""
+    request = _parse(text)
+    if request is None:
+        return None
+    return ("weather_city",) if request.place in _NEAR else ("web", request.query)
+
+
+def unclear_period(text):
+    """识别时刻不成立或多个非连续区间的预报问句，只在本机补问，不把原话转交通用检索。"""
+    if not isinstance(text, str) or not 2 <= len(text) <= 96:
+        return False
+    query = _PREFIX.sub("", normalized_query(text).translate(_SIMPLIFIED).replace(" ", ""))
+    match = _PAIR.search(query) or _ADVICE.search(query) or _QUESTION.search(query)
+    if not match:
+        return False
+    head = query[:match.start()].strip("的,")
+    if not (_SPAN.search(head) or re.search(r"\d+:\d+", head)
+            or len(_DAY.findall(head)) > 1 or len(_SLOT.findall(head)) > 1):
+        return False
+    rest = _DAY.sub("", head)
+    rest = _MINUTES.sub("", _SPAN.sub("", rest))
+    rest = _SLOT.sub("", re.sub(r"\d+:\d+", "", rest)).strip("从至到和的,")
+    return rest in _NEAR or rest in _CITIES or rest in _REGIONS
+
+
+def corrected_weather(before, after):
+    """更正地点时沿用原问题的日期和天气要素。重述中所有地点必须一致，不把撤回部分传给服务。"""
+    original = _parse(before)
+    if not original or original.place in _NEAR or len(_names(original.place)) != 1:
+        return ""
+    parts = normalized_query(after).translate(_SIMPLIFIED).replace(" ", "").split(",")
+    if not 1 <= len(parts) <= 2 or not all(parts):
+        return ""
+    requested = ""
+    result = None
+    for part in parts:
+        part = re.sub(r"^(?:是|改为|改成|换成|换到|应该是|我说的是)", "", part)
+        current = _parse(part)
+        if current is None:
+            bare = _PREFIX.sub("", part).removesuffix("的")
+            if not bare:
+                return ""
+            period = "" if _DAY.search(bare) else original.when
+            hours = "" if _SLOT.search(bare) or _DAY.search(bare) else original.slot
+            current = _parse(bare + period + hours + original.topic)
+        if (not current or current.place in _NEAR or len(_names(current.place)) != 1
+                or requested and current.place != requested):
+            return ""
+        requested, result = current.place, current.query
+    return result
+
+
+def weather_followup(text: str, location: str) -> str | None:
+    """缺地点的原问句只能用下一轮明确地点补全，保留时段及降雨、升降温等原意。"""
+    request = _parse(text)
+    if not request or request.place not in _NEAR or not isinstance(location, str) or len(location) > 32:
+        return None
+    name = normalized_query(location).translate(_SIMPLIFIED).replace(" ", "")
+    name = re.sub(r"^(?:就查|查一下|我说的是|我在|就|查)|(?:吧|啊|呀)$", "", name)
+    name = _ENGLISH.get(name.lower(), name)
+    if name not in _CITIES and name not in _REGIONS and name not in _AMBIGUOUS:
+        return None
+    query = name + request.when + request.slot + request.topic
+    return query if weather_request(query) == ("web", query) else None
+
+
+def _needs(text):
+    """缺少地区或日期时给出具体补问，不触发通用网页搜索。"""
+    return WeatherReply(text, status="needs_input")
+
+
+def _cities(place):
+    """省级按具名城市取样，多城至多三个，无法分配地区时先询问。"""
+    if place in _NEAR:
+        return _needs("想查哪个城市的天气？")
+    names = _names(place)
+    for name in names:
+        if name in _AMBIGUOUS:
+            return _needs(_AMBIGUOUS[name])
+        if name in _REGIONS:
+            if len(names) > 1:
+                return _needs("请分别说出想比较的城市名。")
+            points = REGIONS[_REGIONS[name]]
+            return tuple(_CITIES[item] for item in tuple(points)[:3])
+    cities = tuple(dict.fromkeys(_CITIES[name] for name in names))
+    if len(cities) > 3:
+        return _needs("先比较哪三个城市的天气？")
+    return cities
+
+
+def _days(when, today):
+    """按目标城市的当地日历计算日期，保留跨年、周末和明确指定的年月日。"""
+    if interval := _DATE_SPAN.fullmatch(when):
+        starts, ends = _days(interval[1], today), _days(interval[2], today)
+        if len(starts) != 1 or len(ends) != 1:
+            return ()
+        length = (ends[0] - starts[0]).days + 1
+        if not 1 <= length <= 14:
+            return ()
+        return tuple(starts[0] + timedelta(days=offset) for offset in range(length))
+    if "月" in when:
+        *year, month, day = map(int, re.findall(r"\d+", when))
+        year = year[0] if year else today.year + ((month, day) < (today.month, today.day))
+        start = date(year, month, day)
+        return (start,)
+    if when.startswith(("未来", "接下来")):
+        count = int(re.search(r"\d+", when.translate(_DIGITS))[0])
+        start = today
+    elif re.search("周|星期|礼拜", when):
+        monday = today - timedelta(days=today.weekday())
+        if when.startswith("下"):
+            monday += timedelta(days=7)
+        if when[-1] in "周末":
+            start = max(today, monday + timedelta(days=5 if when.endswith("末") else 0))
+            count = (monday - start).days + 7
+        else:
+            weekday = "一二三四五六日".index(when[-1].replace("天", "日"))
+            start = monday + timedelta(days=weekday)
+            if start < today and not when.startswith(("这", "本")):
+                start += timedelta(days=7)
+            count = 1
+    else:
+        offset = {"明天": 1, "明日": 1, "后天": 2, "后日": 2, "大后天": 3, "明天和后天": 1, "明天后天": 1}.get(when, 0)
+        start = today + timedelta(days=offset)
+        count = 2 if when in {"今天和明天", "明天和后天", "今明两天", "今明天", "今天明天", "明天后天"} else 1
+    return tuple(start + timedelta(days=i) for i in range(count))
+
+
+def _now():
+    """每次任务固定一个参考时刻，防止在网络请求过程中跨日后重解相对日期。"""
+    return datetime.now(timezone.utc)
+
+
+def forecast_failure(document=False, *, new_day=False):
+    """预报缺失和日期变化都有固定的真实回执，不能借远端网页错误向云语音发送自由文本。"""
+    if new_day:
+        return WeatherReply(_FILE_NEW_DAY if document else _NEW_DAY, status="no_answer", day_changed=True)
+    return WeatherReply(_FILE_UNAVAILABLE if document else _UNAVAILABLE, status="no_answer")
+
+
+def forecast_day_changed(query, created_at):
+    """恢复旧任务时逐个检查目的地当地日期，避免跨日重查把原来的明天移到别的日期。"""
+    request = _parse(query)
+    cities = _cities(request.place) if request else None
+    if not isinstance(cities, tuple):
+        return False
+    created = datetime.fromtimestamp(created_at, timezone.utc)
+    now = datetime.now(timezone.utc)
+    return any(created.astimezone(ZoneInfo(city.zone)).date() != now.astimezone(ZoneInfo(city.zone)).date()
+               for city in cities)
+
+
+def _degrees(value):
+    """口语表达负温，不把负号交给不同的语音引擎自行解释。"""
+    n = round(value)
+    return ("零下" if n < 0 else "") + str(abs(n))
+
+
+def _change(before, after):
+    """以同一来源同一口径的日温度对比，微小差异用持平表达。"""
+    delta = round(after - before)
+    if not delta:
+        return "基本持平"
+    return ("升" if delta > 0 else "降") + f"{abs(delta)}度"
+
+
+def _clock(t):
+    """按当地时钟读出整点或半小时，避免将有半小时时差的城市说错。"""
+    return f"{t.hour}点" + (f"{t.minute}分" if t.minute else "")
+
+
+def _at(report, moment):
+    """跨午夜时标出次日，避免把凌晨的降水时间误听成同一天。"""
+    return ("次日" if moment.date() > report.day else "") + _clock(moment)
+
+
+def _temperature(low, high):
+    """把相同的整度读成一个数，保留负温区间。"""
+    first, last = _degrees(low), _degrees(high)
+    return (first if first == last else first + "到" + last) + "度"
+
+
+def _wind(speed, current=False, scale=False):
+    """风速只对应近地面的逐时样本，不作阵风或官方预警推断。"""
+    if speed is None:
+        return "缺少风速预报"
+    value = round(speed)
+    phrase = ("风速约" if current else "逐时风速最高约") + f"每小时{value}公里"
+    if scale:
+        # 香港天文台蒲福氏表使用平均风速。这里仅以样本风速近似换算，不充当正式风力预报。
+        grade = sum(value >= limit for limit in (2, 7, 13, 20, 31, 41, 52, 63, 76, 88, 104, 118))
+        phrase += f"，按风速换算约{grade}级"
+    return phrase
+
+
+def _label(report):
+    """境外地点说清是当地日期，时段来自实际落入计算的小时。"""
+    local = "当地" if report.city.name in WORLD else ""
+    return f"{report.city.name}{local}{report.day.month}月{report.day.day}日{report.period}"
+
+
+def _clothes(low, high):
+    """只基于该时段预报的气温给穿衣参考，不猜个人耐寒程度。"""
+    if low < 10:
+        return "偏冷时可以穿保暖外套"
+    if low < 20 or high - low >= 10:
+        return "怕冷可以备件薄外套"
+    return "单看气温，一般不用厚外套"
+
+
+def _gear(topic):
+    """区分问雨衣和问带伞的用户。"""
+    return "雨衣" if "雨衣" in topic else "伞"
+
+
+def _wet(report):
+    """逐时结果使用未结束的降水时刻。整日预报只能说明哪天有雨雪，不能编造具体降水时刻。"""
+    return bool(report.wet_at or report.night and re.search("雨|雪|冰雹", report.sky + report.night))
+
+
+def _for_trip(topic):
+    """出行用途仅使用未结束的预报时段。"""
+    return bool(_OUTDOOR.search(topic) or _GEAR.search(topic) or _CLOTHES.search(topic))
+
+
+def _outing(request, reports, activity):
+    """同一地点按出行目的筛选未来时段。单日给天气依据，多日优先推荐具体的一段。"""
+    first, last = reports[0], reports[-1]
+    wet = [r for r in reports if r.wet_at]
+    summary = _label(first)
+    if len(reports) == 1:
+        summary += f"{first.sky}，{_temperature(first.low, first.high)}"
+        summary += f"，{_at(first, first.wet_at)}前后有降水风险" if wet else "，预计无明显降水"
+    else:
+        summary = summary.removesuffix(first.period) + f"到{last.day.month}月{last.day.day}日{request.slot}"
+        summary += f"，有{len(wet)}天可能有降水" if wet else "，预计无明显降水"
+    wash = activity.endswith(("洗车", "洗个车"))
+    choices = [r.window for r in reports if r.window and not (wash and r.wet_at)]
+    if choices:
+        choice = min(choices, key=lambda w: w.rank())
+        start = choice.start
+        day = f"{start.month}月{start.day}日" if len(reports) > 1 or start.date() != first.day else ""
+        period = day + _clock(start) + "到" + _clock(choice.end)
+        details = []
+        if wet:
+            details.append("这段时间预计无明显降水")
+        if len(reports) > 1 or (choice.low, choice.high) != (first.low, first.high):
+            details.append(_temperature(choice.low, choice.high))
+        details.append(_wind(choice.wind))
+        return f"{summary}。单看天气，{activity}可考虑{period}，" + "，".join(details) + "。"
+    speed = max(r.wind for r in reports) if all(r.wind is not None for r in reports) else None
+    if wash and len(wet) == len(reports):
+        advice = "建议等降水过后再洗车"
+    else:
+        advice = f"没找到天气适合{activity}的连续两小时"
+    return f"{summary}，{_wind(speed)}。{advice}。"
+
+
+def _compare(request, reports, activity):
+    """多地分别按当地日期评价，不能把某地的适宜时段套用给其他城市。"""
+    parts = []
+    for r in reports:
+        if activity:
+            if r.window and not ("洗" in activity and r.wet_at):
+                value = f"可考虑{_at(r, r.window.start)}到{_clock(r.window.end)}"
+            else:
+                value = "有降水风险" if r.wet_at else "暂无合适时段"
+        elif _GEAR.search(request.topic):
+            value = ("建议带" if _wet(r) else "通常不用带") + _gear(request.topic)
+        elif _CLOTHES.search(request.topic):
+            value = _temperature(r.low, r.high)
+        else:
+            value = _wind(r.wind, r.period == "当前预估")
+        parts.append(_label(r) + "，" + value)
+    prefix = f"按预报看{activity}时段，" if activity else ""
+    return prefix + "。".join(parts) + "。"
+
+
+def _pair(request, reports):
+    """在两个城市同一时段或同城两个日期间比较；缺概率或温度区间交错时只说明可核实的差别。"""
+    left, right = reports
+    cities = left.city != right.city
+    names = (left.city.name, right.city.name) if cities else (f"{left.day.day}日", f"{right.day.day}日")
+    prefix = _label(left) + "、" + _label(right)
+    if "雨" in request.topic or "降水" in request.topic:
+        if left.chance is None or right.chance is None:
+            return f"{_label(left)}{left.sky}，{_label(right)}{right.sky}。缺少可比较的逐时降水概率。"
+        first, second = left.chance, right.chance
+        values = f"最高降水概率分别为{first}%和{second}%"
+        adjective = "降水概率更高"
+    elif "风" in request.topic:
+        if left.wind is None or right.wind is None:
+            return f"{_label(left)}，{_wind(left.wind)}。{_label(right)}，{_wind(right.wind)}。"
+        first, second = round(left.wind), round(right.wind)
+        values = f"最高风速分别约为每小时{first}和{second}公里"
+        adjective = "风更大"
+    else:
+        values = f"气温分别为{_temperature(left.low, left.high)}和{_temperature(right.low, right.high)}"
+        low, high = round(left.low) - round(right.low), round(left.high) - round(right.high)
+        if low * high < 0:
+            return f"{prefix}，{values}。{names[0 if low < 0 else 1]}最低温更低，最高温也更高。"
+        cold = re.search("冷|低|凉", request.topic)
+        first, second = (-(low + high) if cold else low + high), 0
+        adjective = "气温更低" if cold else "气温更高"
+    conclusion = "两者基本持平" if first == second else names[int(second > first)] + adjective
+    return f"{prefix}，{values}。{conclusion}。"
+
+
+def _voice(request, reports):
+    """将数值与已知天气类型组成短句，不让远端字段成为可播报的自由文本。"""
+    if _PAIR.fullmatch(request.topic) and len(reports) == 2:
+        return _pair(request, reports)
+    if _TREND.search(request.topic) and len(reports) == 2:
+        before, after = reports
+        return (f"{after.city.name}{after.day.month}月{after.day.day}日{after.period}预计{after.sky}，"
+                f"{_degrees(after.low)}到{_degrees(after.high)}度。相比{before.day.month}月{before.day.day}日，"
+                f"最高温{_change(before.high, after.high)}，最低温{_change(before.low, after.low)}。")
+    single = len(reports) == 1
+    action = _OUTDOOR.search(request.topic)
+    activity = action[0].replace("洗个车", "洗车").replace("跑个步", "跑步") if action else ""
+    if _for_trip(request.topic) or "风" in request.topic:
+        if reports[0].city != reports[-1].city:
+            return _compare(request, reports, activity)
+        if activity:
+            return _outing(request, reports, activity)
+        if not single:
+            first, last = reports[0], reports[-1]
+            span = _label(first).removesuffix(first.period) + f"到{last.day.month}月{last.day.day}日{request.slot}"
+            if _GEAR.search(request.topic):
+                risky = [f"{r.day.day}日" for r in reports if _wet(r)]
+                suggestion = "建议" + "、".join(risky) + "带" if risky else "通常不用带"
+                return f"{span}，{suggestion}{_gear(request.topic)}。"
+            if _CLOTHES.search(request.topic):
+                low, high = min(r.low for r in reports), max(r.high for r in reports)
+                return f"{span}，{_temperature(low, high)}，{_clothes(low, high)}。"
+            speed = max(r.wind for r in reports) if all(r.wind is not None for r in reports) else None
+            return f"{span}，{_wind(speed, scale=True)}。"
+    parts = []
+    for report in reports:
+        if report.night:
+            daily = (f"{_label(report)}白天{report.sky}，最高{_degrees(report.high)}度，"
+                     f"夜间{report.night}，最低{_degrees(report.low)}度")
+            if _GEAR.search(request.topic):
+                daily += ("，建议带" if _wet(report) else "，按日预报一般不用带") + _gear(request.topic)
+            elif _CLOTHES.search(request.topic):
+                daily += "，" + _clothes(report.low, report.high)
+            parts.append(daily)
+            continue
+        phrase = f"{_label(report)}{report.sky}，{_temperature(report.low, report.high)}"
+        if "风" in request.topic:
+            phrase += "，" + _wind(report.wind, report.period == "当前预估", scale=True)
+        elif single and report.period != "当前预估":
+            if report.chance is not None:
+                phrase += f"，最高降水概率{report.chance}%"
+            elif re.search("概率|几率", request.topic):
+                phrase += "，没有分时降水概率"
+            if report.water:
+                phrase += f"，预计降水{report.water:g}毫米"
+            elif report.water == 0 and not report.wet_at:
+                phrase += "，预计无明显降水"
+            if _GEAR.search(request.topic):
+                if report.wet_at:
+                    phrase += f"，{_at(report, report.wet_at)}前后可能有降水，建议带{_gear(request.topic)}"
+                else:
+                    phrase += "，通常不用带雨衣" if "雨衣" in request.topic else "，通常不用带雨伞"
+            elif _CLOTHES.search(request.topic):
+                phrase += "，" + _clothes(report.low, report.high)
+            elif report.wet_at and (re.search("几点|什么时候", request.topic) or "次日" in report.period):
+                phrase += f"，最早{_at(report, report.wet_at)}前后可能有降水"
+        parts.append(phrase)
+    prefix = request.place + "部分城市预报，" if request.place in _REGIONS else ""
+    if len(parts) > 3:
+        low = _degrees(min(r.low for r in reports))
+        high = _degrees(max(r.high for r in reports))
+        wet = [r for r in reports if r.water or re.search("雨|雪|冰雹", r.sky + r.night)]
+        rain = f"有{len(wet)}天预计有降水" if wet else "预计无明显降水"
+        first, last = reports[0], reports[-1]
+        return (f"{first.city.name}{first.day.month}月{first.day.day}日到{last.day.month}月{last.day.day}日，"
+                f"{low}到{high}度，{rain}。")
+    return prefix + "。".join(parts) + "。"
+
+
+def forecast(query: str, should_stop=lambda: False) -> WeatherReply | None:
+    """由任务线程同步调用。天气数据与一般网页检索分离，不以模型常识填补缺失预报。"""
+    request = _parse(query)
+    if request is None:
+        return None
+    cities = _cities(request.place)
+    if isinstance(cities, WeatherReply):
+        return cities
+    when, slot = request.when, request.slot
+    if when in {"现在", "当前", "此时", "此刻"} and not slot and not _for_trip(request.topic):
+        slot = "当前预估"
+    now = _now()
+    jobs = []
+    for city in cities:
+        local_now = now.astimezone(ZoneInfo(city.zone))
+        today = local_now.date()
+        try:
+            days = _days(when, today)
+        except ValueError:
+            return _needs("请再说一遍要查的日期。")
+        crosses = slot != "当前预估" and slot_bounds(slot)[1] > 24
+        if not days or days[0] < today or days[-1] > today + timedelta(days=13 - crosses):
+            return _needs("可以查从今天起十四天内的预报，想看哪一天？")
+        if len(days) > 1 and len(cities) > 1:
+            return _needs("想比较同一天的几个城市，还是看一个城市的多天预报？")
+        if (days[0] == today and slot != "当前预估" and local_now.hour >= slot_bounds(slot)[1]
+                and (_for_trip(request.topic) or slot not in _HOURS)):
+            days = days[1:]
+            if not days:
+                return _needs(f"{city.name}今天{slot}已经过了，想查哪一天的预报？")
+        if _TREND.search(request.topic):
+            if len(days) > 1 or len(cities) > 1 or slot == "当前预估":
+                return _needs("想比较哪个城市哪一天与前一天的气温？")
+            days = (days[0] - timedelta(days=1), days[0])
+        jobs.append((city, days))
+    if should_stop():
+        return WeatherReply("天气查询已停止。", status="no_answer")
+    from .weather_data import collect
+    reports = asyncio.run(collect(jobs, now, slot, request.topic, should_stop))
+    if should_stop():
+        return WeatherReply("天气查询已停止。", status="no_answer")
+    final = _now()
+    if any(now.astimezone(ZoneInfo(city.zone)).date() != final.astimezone(ZoneInfo(city.zone)).date()
+           for city in cities):
+        return forecast_failure(new_day=True)
+    if not reports:
+        return forecast_failure()
+    missing = [city.name for city in cities if all(r.city != city for r in reports)]
+    answer = _voice(request, reports)
+    if missing:
+        answer += "、".join(missing) + "的预报暂时没取到。"
+    sources = tuple(dict.fromkeys(r.url for r in reports))
+    providers = tuple(dict.fromkeys(r.provider for r in reports))
+    homepage = {"Open-Meteo": "https://open-meteo.com/", "MET Norway": "https://api.met.no/"}
+    sources += tuple(homepage[name] for name in providers if name in homepage)
+    if "按风速换算" in answer:
+        sources += ("https://www.hko.gov.hk/sc/education/beaufort.htm",)
+    attribution = ""
+    if hourly := [name for name in providers if name in homepage]:
+        sources += ("https://www.geonames.org/", "https://creativecommons.org/licenses/by/4.0/")
+        attribution = "、".join(hourly) + " 预报，GeoNames 城市坐标。中文摘译与汇总，CC BY 4.0。"
+    if "中国天气网" in providers:
+        issued = dict.fromkeys(r.city.name + " " + r.issued.isoformat(timespec="minutes") for r in reports if r.issued)
+        attribution += "中国天气网文字预报，发布时间 " + "、".join(issued) + "。"
+    if "按风速换算" in answer:
+        attribution += "风级仅按香港天文台蒲福氏风级表折算作参考，不代表阵风或正式风力预报。"
+    stamp = min(r.fetched for r in reports).isoformat(timespec="seconds")
+    dates = tuple(dict.fromkeys(r.city.name + " " + r.day.isoformat() +
+                               (" " if r.period[:1].isdecimal() else "") + r.period for r in reports))
+    return WeatherReply(answer, sources, "completed", stamp, attribution, dates)

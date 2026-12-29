@@ -29,7 +29,7 @@ struct Preferences: View {
             HStack {
                 Text(model.unlocked ? "会话设置在下次启动时生效" : "停止语音后可以修改设置").foregroundStyle(.secondary)
                 Spacer()
-                if !model.cloudVoice {
+                if !model.cloudVoice && !model.phone && model.config.flag("gateway_transcription_enabled") {
                     Button("清除网站缓存") { model.send("forgetWebsites") }.disabled(model.phase != "live")
                 }
             }.padding()
@@ -61,10 +61,17 @@ struct Preferences: View {
                 if model.cloudVoice {
                     LabeledContent("百炼语音", value: "Qwen3.8 Omni Flash Realtime")
                     Button("管理百炼音色…") { model.send("credentials") }
-                    Text("仅用于感知与对话，不发送本地记忆或调用电脑工具。").foregroundStyle(.secondary)
+                    Text("实时语音负责转写、视觉问答和语音回复。手机任务需另行授权。").foregroundStyle(.secondary)
                 } else {
                     Toggle(model.phone ? "本地转写与视觉问答" : "本地转写与电脑任务",
                            isOn: model.binding("gateway_transcription_enabled", true))
+                    if model.canVisionReview {
+                        let review = model.visionReviewNotice
+                        Toggle(review.text("label"), isOn: $model.visionReviewSelected)
+                            .help(review.text("body"))
+                        Text(review.text(model.usesVisionReview ? "body" : "hint"))
+                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    }
                     path("参考音频", "omni_ref_audio", folder: false)
                     path("Whisper 模型目录", "whisper_model_dir", folder: true)
                     TextField("本机 Gateway", text: model.binding("gateway_url", ""))
@@ -79,13 +86,15 @@ struct Preferences: View {
                         }
                     }
                     Text(model.searchHint).foregroundStyle(.secondary)
+                    Toggle("用手机语音下达任务", isOn: $model.phoneToolsSelected)
+                    Text(model.toolsNotice.text("hint") + "每次启动单独确认。").foregroundStyle(.secondary)
                 }
                 number("会话轮换（秒）", "gateway_session_seconds", 5...240)
                 number("异常重连次数", "gateway_retry_limit", 0...10)
             }
             Section("大脑与百炼") {
                 LabeledContent("当前任务大脑", value: Workbench.models[model.brain])
-                if model.brain == 0 {
+                if model.brain == 0 || model.usesVisionReview {
                     TextField("本地大脑地址", text: model.binding("gateway_brain_url", ""))
                         .onSubmit { applyURL() }
                 }
@@ -250,9 +259,15 @@ struct TaskComposer: View {
             Form {
                 Section("任务要求") {
                     TextEditor(text: $text).frame(minHeight: 76)
-                    Text(model.brain == 0 ? "可直接发布，或只选择资料留给下一项 Mac 本地语音任务。" :
-                         "任务、粘贴文字和必要工具结果将发送至百炼。文件、微信和电脑操作范围请使用本地大脑。")
-                        .foregroundStyle(.secondary)
+                    if model.brain != 0 {
+                        Text("任务、粘贴文字和必要工具结果将发送至百炼。文件、微信和电脑操作范围请使用本地大脑。")
+                            .foregroundStyle(.secondary)
+                    } else if model.canStageInputs {
+                        Text("可直接发布，或只选择资料留给下一项语音任务。").foregroundStyle(.secondary)
+                    } else if model.phone {
+                        Text("可直接发布文字任务。要把资料留给下一项手机语音任务，请先在「设置 → 语音服务」开启任务。")
+                            .foregroundStyle(.secondary)
+                    }
                 }
                 Section("本次资料") {
                     if model.brain == 0 {
@@ -279,9 +294,9 @@ struct TaskComposer: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(text.isEmpty ? "留给下一项任务" : "发布任务") { submit() }
+                Button(text.isEmpty && model.canStageInputs ? "留给下一项任务" : "发布任务") { submit() }
                     .buttonStyle(.glassProminent).keyboardShortcut(.return, modifiers: .command)
-                    .disabled(text.isEmpty && (model.cloudVoice || model.phone))
+                    .disabled(!model.canStageInputs && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }.padding(20)
         }.frame(width: 660, height: 610).onAppear { text = model.compose }
     }

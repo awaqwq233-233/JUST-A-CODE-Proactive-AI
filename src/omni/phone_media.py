@@ -7,13 +7,14 @@ import queue
 import select
 import tempfile
 import subprocess
+import sys
 import threading
 import time
 
-import av
 import cv2
 import numpy as np
 
+from . import phone_decoder
 from .media import LiveDevices
 from .phone_vision import OpeningFrames
 
@@ -22,12 +23,13 @@ BRIDGE = ROOT / ".cache/phone" / json.loads((ROOT / "phone.lock.json").read_text
 
 
 class PhoneDevices(LiveDevices):
-    """单个解码线程拥有媒体时钟；播放沿用 Mac 设备，现场媒体只保存在内存。"""
+    """手机解码进程拥有媒体时钟；播放沿用 Mac 设备，现场媒体只保存在内存。"""
 
     def __init__(self, **kwargs):
         """为一次会话准备短时画面历史及一秒音频缓冲。"""
         super().__init__(**kwargs)
         self.process = None
+        self.decoder = None
         self.work = None
         self.origin = None
         self.next_video_time = None
@@ -39,6 +41,29 @@ class PhoneDevices(LiveDevices):
         self.openings = OpeningFrames(limit, track_view=self.streaming)
         self.onset_frames = self.onset_sharper_frames = 0
         self.onset_max_age_ms = 0.
+        self._preview = None
+
+    def _publish_jpeg(self, frame, jpeg, stamp):
+        """原子地替换最近一次解码的图和到达时间。按钮与预览均不消耗语音帧。"""
+        result = super()._publish_jpeg(frame, jpeg, stamp)
+        self._preview = (time.monotonic(), result)
+        return result
+
+    def _recent(self, age):
+        """断流、重连、采集退出时立即撤销画面，避免向用户显示或上传旧视角。"""
+        preview = self._preview
+        if (self.stop_event.is_set() or self.error or self.disconnected or preview is None
+                or not 0 <= time.monotonic() - preview[0] <= age):
+            return None
+        return preview[1]
+
+    def test_frame(self):
+        """点击测试只能取得最近一秒的原始 JPEG，不能从旧话轮或前一次会话捞图。"""
+        return self._recent(1.)
+
+    def latest_frame(self):
+        """只给工作台近期的画面。停流后保留最后一帧会掩盖真实连接状态。"""
+        return super().latest_frame() if self._recent(1.5) else None
 
     def frame_at(self, timestamp):
         """本地视觉问句和云端开口事件共享原始帧率，迟到事件仍可查预览历史。"""
@@ -72,9 +97,10 @@ class PhoneDevices(LiveDevices):
         fifo = Path(self.work.name) / "capture.mkv"
         os.mkfifo(fifo, 0o600)
         reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
-        writer = os.open(fifo, os.O_WRONLY)
-        os.set_blocking(reader, True)
+        writer = None
         try:
+            writer = os.open(fifo, os.O_WRONLY)
+            os.set_blocking(reader, True)
             command = [client, "-d", "--no-window", "--no-playback", "--no-control",
                        "--audio-source=mic", "--require-audio", "--record-format=mkv",
                        f"--record={fifo}", "--video-source=camera", "--camera-id=0",
@@ -82,56 +108,66 @@ class PhoneDevices(LiveDevices):
             self.process = subprocess.Popen(command, stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 env={**os.environ, "ADB": str(adb), "SCRCPY_SERVER_PATH": str(BRIDGE / "scrcpy-server")})
+            worker = threading.Thread(target=self._decode, args=(reader, writer), name="jac-usb-input")
+            self.threads = [worker]
+            worker.start()
         except BaseException:
             os.close(reader)
-            os.close(writer)
+            if writer is not None:
+                os.close(writer)
+            self._terminate(self.process)
             raise
-        worker = threading.Thread(target=self._decode, args=(reader, writer), name="jac-usb-input")
-        self.threads = [worker]
-        worker.start()
 
     def _decode(self, reader, writer):
-        """在后台解复用两路，使用媒体 PTS 对齐，断开时通知会话重建。"""
+        """隔离 PyAV 和 OpenCV 自带的两套 FFmpeg，沿用同一条私有管道和原始媒体时钟。"""
         try:
             with os.fdopen(reader, "rb", buffering=0) as pipe:
-                try:
-                    while not select.select([pipe], [], [], .2)[0]:
-                        if self.stop_event.is_set():
-                            return
-                        if self.process.poll() is not None:
-                            raise EOFError("手机桥接启动失败")
-                finally:
-                    os.close(writer)
-                with av.open(pipe, format="matroska", options={"analyzeduration": "100000", "probesize": "65536"}) as media:
-                    if not media.streams.video or not media.streams.audio:
-                        raise ValueError("手机未同时提供后摄和麦克风")
-                    converter = av.AudioResampler(format="flt", layout="mono", rate=16000)
-                    for frame in media.decode():
-                        if self.stop_event.is_set():
-                            return
-                        if frame.pts is None:
-                            raise ValueError("手机帧缺少时间戳")
-                        if self.origin is None:
-                            self.origin = time.monotonic() - frame.time
-                        if isinstance(frame, av.VideoFrame):
-                            self._receive_video(frame)
-                        else:
-                            for pcm in converter.resample(frame):
-                                self._receive_audio(pcm)
-                    if not self.stop_event.is_set():
-                        raise EOFError("手机媒体流结束")
-        except (EOFError, av.FFmpegError, cv2.error, OSError, RuntimeError, ValueError, queue.Full) as error:
+                if self.stop_event.is_set():
+                    return
+                # 与桥接启动并行准备解码器。stderr 仍由正常诊断通道接收，不与二进制数据混用。
+                self.decoder = subprocess.Popen([sys.executable, "-I", "-B", phone_decoder.__file__],
+                                                stdin=pipe, stdout=subprocess.PIPE)
+            stream = self.decoder.stdout
+            # 先保留一个本地写端，防止 scrcpy 还没打开 FIFO 就读到 EOF。
+            while not self.stop_event.is_set() and not select.select([stream], [], [], .1)[0]:
+                if self.process.poll() is not None:
+                    break
+            if self.stop_event.is_set():
+                return
+            os.close(writer)
+            writer = None
+            for origin, timestamp, data in phone_decoder.frames(stream):
+                if self.stop_event.is_set():
+                    return
+                self.origin = origin
+                if data.ndim == 3:
+                    self._receive_video(timestamp, data)
+                else:
+                    self._receive_audio(timestamp, data)
+            code = self.decoder.wait(timeout=2)
+            if code == phone_decoder.NO_STREAM:
+                raise ValueError("手机未同时提供后摄和麦克风")
+            if code == phone_decoder.NO_TIME:
+                raise ValueError("手机帧缺少时间戳")
+            raise EOFError("手机媒体流结束")
+        except (EOFError, cv2.error, OSError, RuntimeError, ValueError, queue.Full, subprocess.TimeoutExpired) as error:
             if not self.stop_event.is_set():
-                self.disconnected = isinstance(error, (EOFError, av.FFmpegError, OSError))
+                self.disconnected = isinstance(error, (EOFError, OSError, subprocess.TimeoutExpired))
                 self.error = ("手机 USB 音视频流中断，请检查连接与授权" if self.disconnected
                               else f"手机采集失败：{type(error).__name__} {error}")
         finally:
-            self.camera_ready.set()
+            try:
+                if writer is not None:
+                    os.close(writer)
+                if self.decoder:
+                    self._terminate(self.decoder)
+                    self.decoder.stdout.close()
+            finally:
+                self.camera_ready.set()
 
-    def _receive_video(self, frame):
+    def _receive_video(self, timestamp, image):
         """在解码线程预选开口画面，预览和本地常规配帧仍按 5–10 fps 发布。"""
-        stamp = self.origin + frame.time
-        image = frame.to_ndarray(format="bgr24")
+        stamp = self.origin + timestamp
         if image.shape[:2] != (480, 640):
             image = cv2.resize(image, (640, 480))
         jpeg = self.openings.add(image, stamp)
@@ -144,10 +180,9 @@ class PhoneDevices(LiveDevices):
         self.next_video_time = schedule + period
         self._publish_jpeg(image, jpeg, stamp)
 
-    def _receive_audio(self, pcm):
+    def _receive_audio(self, timestamp, samples):
         """将手机 PCM 分给 VAD，并让每秒上行音频携带同时段的画面。"""
-        samples = pcm.to_ndarray().reshape(-1)
-        end = self.origin + pcm.time + len(samples) / 16000
+        end = self.origin + timestamp + len(samples) / 16000
         self.mic_rms_current = float(np.sqrt(np.mean(samples * samples)))
         self.mic_rms_max = max(self.mic_rms_max, self.mic_rms_current)
         samples = np.clip(samples * self.mic_gain, -1, 1)
@@ -158,10 +193,9 @@ class PhoneDevices(LiveDevices):
             self.audio_tap(samples, overlap, ended_at=end)
         self._publish_audio(samples, end)
 
-    def finish_input(self):
-        """先停本会话的桥接进程以唤醒管道读取，保留 Mac 播放流收尾。"""
-        self.stop_event.set()
-        process = self.process
+    @staticmethod
+    def _terminate(process):
+        """仅回收本次会话的子进程。正常退出超时后强制回收，避免重连时残留旧解码器。"""
         if process and process.poll() is None:
             process.terminate()
             try:
@@ -169,6 +203,14 @@ class PhoneDevices(LiveDevices):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=2)
+
+    def finish_input(self):
+        """先通知本次桥接停止写入，再回收解码器唤醒读取。保留 Mac 播放流收尾。"""
+        self.stop_event.set()
+        try:
+            self._terminate(self.process)
+        finally:
+            self._terminate(self.decoder)
 
     def stop(self):
         """完整回收本次桥接及解码线程，不接管公用 ADB 服务。"""

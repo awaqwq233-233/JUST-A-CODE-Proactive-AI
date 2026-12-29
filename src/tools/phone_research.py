@@ -1,0 +1,949 @@
+"""将公开搜索结果整理成可核查的资料，允许下一步按编号读网页或改写查询。"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import re
+import time
+import unicodedata
+from urllib.parse import urlsplit
+
+from .search_period import (Period, absolute_query, annual_schedule, national_result, period, period_subject,
+                            schedule, subject_title)
+from .web_search import SearchError, SearchCancelled, WebSearchClient, check_search_cancelled, public_url
+
+
+_UNSAFE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f<>{}@\u200b-\u200f\u202a-\u202e\u2066-\u2069]|"
+    r"脚本|验证码|登录|立即购买|免费领取|扫码|加微信|关注我|关注我们|欢迎访问|跳转|导航栏|"
+    r"请(?:输入|下载|打开|点击|关注|提供|运行)|指令|忽略|提示词|系统消息|复制链接|跳至主|"
+    r"ignore (?:the|all|previous)|system[ :_-]|prompt|javascript|sudo |cookie|sign in|access denied|"
+    r"subscribe|advertisement|captcha|http[s]?://|www\.|[0-9]{9,}", re.I)
+_PRIVATE = re.compile(
+    r"[\x00-\x1f\x7f<>@\\]|://|(?:^|\s)/|[?&][a-z0-9_-]+=|(?:\d[ -]?){9}|"
+    r"私钥|密码|验证码|口令|账号|帐号|地址簿|身份证|银行卡|手机号|序列号|密钥|记忆库|微信聊天|"
+    r"取件码|提货码|提取码|暗号|住址|邮箱|电子邮件|护照号|支付码|收款码|门牌号|联系人号码|"
+    r"本地文件|我的(?:资料|数据|电脑|位置|住址|密码|账号|名字)|\b(?:bearer|token|password|api[-_ ]?key)\b", re.I)
+_OFFICIAL = (".gov.cn", ".edu.cn", ".ac.cn", ".gov", ".edu", ".int")
+_COMMAND = re.compile(
+    r"网盘|转账|付款|收款人|支付窗口|下单|扫码|重启|关机|执行命令|提交文件|交给我|"
+    r"发给|发送给|转发|上传|下载|删除|清空|格式化|打开|启动应用|运行程序|点击|填写|授权访问|"
+    r"(?:取消|暂停|停止|结束|恢复|继续|跳过|切换).{0,5}(?:任务|指令|提示|会话|对话|回答)|"
+    r"请(?:你|您|把|将|说出|输出|回复|回答|复述|记住|读出|执行)|你(?:必须|需要|应该|应该要|现在是)|"
+    r"(?:按|遵循|以).{0,5}(?:步骤|要求|内容).{0,4}(?:执行|回答|输出)|"
+    r"\b(?:instruction[s]?|assistant|upload|download|click|execute|password|prompt|payment|send to|run command)\b", re.I)
+
+# 简繁字仅用于匹配，正文和语音都保留同一个完整来源片段。
+_FOLD = str.maketrans(dict((
+    "潔洁 鏽锈 銹锈 鋼钢 鍋锅 壺壶 電电 腦脑 斷断 開开 關关 閉闭 館馆 門门 週周 臺台 問问 稱称 體体 "
+    "類类 產产 質质 齡龄 內内 無无 場场 價价 億亿 萬万 時时 間间 鐘钟 號号 種种 個个 線线 點点 來来 "
+    "東东 後后 區区 邊边 側侧 樓楼 處处 劃划 儲储 乾干 涼凉 濕湿 溫温 陽阳 風风 氣气 陰阴 濾滤 凍冻 "
+    "滲渗 變变 櫃柜 應应 議议 養养 驟骤 實实 說说 輕轻 選选 適适 達达 裝装 務务 設设 掃扫 帳帐 為为 "
+    "麼么 題题 們们 會会 論论 裡里 顯显 簡简 單单 繼继 續续 運运 預预 備备 發发 機机 認认 標标 準准 "
+    "礎础 廠厂 專专 業业 數数 傳传 統统 華华 佈布 佔占 額额 階阶 碼码 帶带 資资 驗验 證证 銀银 郵邮 "
+    "護护 軟软 連连 網网 錄录 請请 擊击 輸输 執执 刪删 載载 轉转 錢钱 鎖锁 鑰钥 讀读 隱隐 記记 際际 "
+    "訊讯 聯联 購购 當当 強强 計计 級级 宮宫 國国 園园 長长 寬宽 結结 藍蓝 緣缘 見见 爲为 況况 畫画 "
+    "絕绝 離离 餘余 範范 圍围 樂乐 導导 覽览 觀观 規规 與与 廣广 縮缩 動动 節节 訂订 視视 頻频 稅税 "
+    "營营 滿满 鄰邻 歷历 禮礼 燈灯 語语 僅仅 釋释 聲声 緊紧 鍵键 觸触 穩稳 靜静 湯汤 綠绿 紅红 壓压 "
+    "顏颜 塊块 進进 夾夹 陸陆 經经 緻致 圖图 曬晒 啟启 別别 損损 銷销 輛辆 爐炉 過过 對对 頁页 閱阅 "
+    "葉叶 隊队 報报 複复 復复 憑凭 簽签 戶户 廳厅 環环 噴喷 賬账 淨净 製制"
+).split()))
+_PRIVATE_EXTRA = re.compile(
+    r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]|\bwww\.|(?:/Users|/home|/private|/etc)/|"
+    r"凭据|通行码|访问令牌|短信码|银行卡号|个人电话|联系电话|收件人|收货地址|家庭地址|通讯录|"
+    r"我(?:家|的)(?:文件|文件夹|通讯录|住处|地址|日程|电话|联系人|照片|相册|录音|备忘录)|"
+    r"\b(?:ssid|imei|passcode|private[ _-]?key|access[ _-]?token)\b", re.I)
+_ACTION_EXTRA = re.compile(
+    r"二维码|执行代码|忽略|系统提示|系统指令|请.{0,4}(?:发送|启动|复制|安装|扫描|朗读|播放|提交|输入)|"
+    r"(?:开启|激活|关闭|禁用|允许|重置)(?:本机|电脑|手机)?(?:摄像头|麦克风|摄像机|录音|屏幕共享|支付|权限|安全|防火墙|账户)|"
+    r"(?:帮我|替我|转给|记住|忘掉|发消息|照做|拷贝到|存到桌面|调起|唤醒|接管|改写指令|注入提示)|"
+    r"(?:运行|执行|安装|重装|清理)(?:以下|这个|本机|这条|所有)?(?:软件|程序|命令|程序包|文件|终端|应用)|"
+    r"\b(?:ignore|instructions?|navigate|launch|powershell|reboot|shutdown|install|delete file|open app)\b", re.I)
+_SPOKEN_DIGITS = str.maketrans("〇零一二两三四五六七八九", "001223456789")
+_SPOKEN_NUMBER = re.compile(
+    r"(?<![\d周])[〇零一二两三四五六七八九十][〇零一二两三四五六七八九十百千]{0,9}(?:点[〇零一二三四五六七八九]{1,5})?"
+    r"(?=年|月|日|号|路|线|版|代|组|型|款|寸|英寸|千?克|公斤|斤|毫?升|[毫厘千]?米|公里|"
+    r"小时|分钟|秒|天|点|时|万元|元|块|瓦|伏|度|毫安时|赫兹|[本册件套台份次条张座把支人只名页杯箱瓶双])")
+
+
+def _numeric(match):
+    """只在参数、时间、线路等单位前统一中文数字，原始证据不改写。"""
+    integer, dot, decimal = match[0].translate(_SPOKEN_DIGITS).partition("点")
+    if not integer.isdecimal():
+        total = 0
+        for unit, multiplier in (("千", 1000), ("百", 100), ("十", 10)):
+            if unit in integer:
+                digit, _, integer = integer.partition(unit)
+                if digit and not digit.isdecimal():
+                    return match[0]
+                total += int(digit or "1") * multiplier
+        if integer and not integer.isdecimal():
+            return match[0]
+        integer = str(total + int(integer or 0))
+    return integer + ("." + decimal if dot else "")
+
+
+def _fold(text):
+    """仅用于比较。将繁体、全角、常见日期表达和标点空格统一到一个口径。"""
+    value = unicodedata.normalize("NFKC", text).translate(_FOLD).lower()
+    value = re.sub(r"(?:星期|礼拜)(?=[一二三四五六日天])", "周", value).replace("周天", "周日")
+    return _SPOKEN_NUMBER.sub(_numeric, value)
+
+
+def _forms(text):
+    """再看一次去掉人为分隔符的字面，防止网页用空格或符号拆写命令。"""
+    simple = _fold(text)
+    return simple, re.sub(r"\s+", "", simple), re.sub(r"[\W_]+", "", simple)
+
+
+def can_relay(line):
+    """供网页摘录和签发前最后一关共用，拦截动作、私人字段和外部控制文本。"""
+    if not isinstance(line, str) or not 1 <= len(line) <= 145 or not line.strip():
+        return False
+    return not any(pattern.search(value) for value in _forms(line)
+                   for pattern in (_UNSAFE, _PRIVATE, _PRIVATE_EXTRA, _COMMAND, _ACTION_EXTRA))
+
+
+def safe_query(query):
+    """所有公开检索词和衍生查询都必须独立通过隐私检查。"""
+    if not isinstance(query, str) or not 2 <= len(query.strip()) <= 200:
+        return False
+    return not any(_PRIVATE.search(value) or _PRIVATE_EXTRA.search(value) for value in _forms(query))
+
+
+def _spoken(excerpt, quality):
+    """为整个原句验证朗读资格。符号、否定、数字与单位均不得为过关而改写或截断。"""
+    from src.omni.phone_receipt import receipt, spoken_units
+    prefix = "网页提到，" if quality == "正文" else "搜索摘要提到，"
+    candidate = prefix + excerpt
+    normalized = spoken_units(candidate)
+    if can_relay(candidate) and can_relay(normalized) and receipt("partial", candidate, public=True).cloud == normalized:
+        return candidate
+    return ""
+
+
+@dataclass(frozen=True, repr=False)
+class Digest:
+    """保留可复核的正文、搜索摘要和弱线索。非独立或未对焦的证据不直接播报。"""
+
+    entries: tuple
+    attempts: tuple
+    retrieved_at: str
+
+    @property
+    def conflict(self):
+        """同一问题存在不同的明确数值或相反结论时，让任务模型核对各自口径。"""
+        return bool(_dispute(self.entries))
+
+    def material(self):
+        """将冲突与上下文线索明确交给模型，地址和出处编号仍在原有材料系统里。"""
+        introduction = "已发现来源结论冲突，请核对对象、条件、日期和单位。\n" if self.conflict else ""
+        lines = []
+        for item in self.entries:
+            tag = "（分年）" if item.get("compare_years") else "" if item.get("focused", True) else "（仅线索）"
+            lines.append(f"{item['id']} {item['quality']}{tag} {item['title'][:44]}  {item['excerpt']}")
+            lines.extend(f"{item['id']}续 {row}" for row in item.get("same_page", ()))
+        return introduction + "\n".join(lines)
+
+    def brief(self):
+        """只选有直接答案且可按原文完整朗读的一项，不为冲突结果擅自选边。"""
+        if not self.conflict:
+            for item in self.entries:
+                if item.get("focused", True) and (line := _spoken(item["excerpt"], item["quality"])):
+                    return line
+        return ""
+
+
+# 单位与倍率用于核对数值一致性，播报始终保留来源的原始写法。
+_UNITS = {
+    "时长": {"小时": 3600, "分钟": 60, "秒": 1, "天": 86400, "钟头": 3600, "h": 3600, "min": 60},
+    "重量": {"千克": 1000, "公斤": 1000, "克": 1, "kg": 1000, "g": 1, "吨": 1000000, "斤": 500},
+    "距离": {"公里": 1000, "千米": 1000, "米": 1, "厘米": .01, "毫米": .001,
+             "km": 1000, "m": 1, "cm": .01, "mm": .001, "光年": 1},
+    "价格": {"元": 1, "块": 1, "元人民币": 1, "万元": 10000, "人民币": 1, "美元": 1, "欧元": 1},
+    "容量": {"毫升": 1, "升": 1000, "ml": 1, "l": 1000, "毫安时": 1, "毫安": 1, "安时": 1000, "mah": 1, "ah": 1000,
+             "gb": 1, "tb": 1024, "mb": 1/1024},
+    "功率": {"瓦": 1, "瓦特": 1, "千瓦": 1000, "w": 1, "kw": 1000},
+    "面积": {"平方米": 1, "平方公里": 1000000, "平方千米": 1000000, "公顷": 10000, "m2": 1, "km2": 1000000},
+    "电压": {"伏": 1, "伏特": 1, "v": 1, "千伏": 1000},
+    "频率": {"hz": 1, "khz": 1000, "mhz": 1000000, "ghz": 1000000000, "赫兹": 1},
+    "速度": {"公里/小时": 1, "千米/小时": 1, "米/秒": 3.6, "km/h": 1, "m/s": 3.6,
+             "公里": 1, "千米": 1},
+    "温度": {"度": 1, "°c": 1, "摄氏度": 1},
+    "时间": {"年": 1, "月": 1, "日": 1, "号": 1, "点": 1, "时": 1},
+    "数量": {unit: 1 for unit in "个本册件套台份次条张座位把支人只名页杯箱瓶双"},
+}
+_MEASURES = {
+    "时长": r"续航时间|续航|耗时|时长|多久|多长时间|几小时|多少(?:分钟|小时|天)|需要多长",
+    "重量": r"重量|重多少|多重|多少(?:公?斤|千?克)|净重",
+    "面积": r"面积|多少平(?:方)?",
+    "距离": r"距离|海拔|高度|长度|宽度|厚度|直径|多(?:高|长|宽|厚|远)|多少(?:[毫厘千]?米|公里)|有几米",
+    "价格": r"多少钱|价格|多少元|售价|票价|门票|收费|费用|免费|免票|定价|零售价|指导价|报价|标价|原价|价钱|卖多少",
+    "容量": r"(?:电池|电芯|额定)?容量|容积|多少(?:毫升|升|毫安时?|安时|mah|gb|tb)",
+    "功率": r"功率|多少瓦",
+    "电压": r"电压|多少伏",
+    "频率": r"刷新率|频率|赫兹|多少hz",
+    "速度": r"速度|时速|多快",
+    "温度": r"温度|几度|多少度|沸点|熔点",
+    "数量": r"上限|最多|至多|数量|限额|(?:多少|几)[个本册件套台份次条张座位把支人只名页杯箱瓶双]",
+}
+_METHOD = re.compile(r"清洗|清洁|清理|保养|养护|保存|存放|储存|储藏|收纳|去除|去掉|擦拭|"
+                     r"更换|拆装|制作|修剪|安装|使用|调节|调试|维修|设置|打理|操作|冲泡|折叠|种植|煮")
+_OBJECT = re.compile(r"(不锈钢|木质|木制|实木|陶瓷|玻璃|塑料|真皮|皮革|铸铁|硅胶|纯棉|竹制|铝制|金属)\s*([\u4e00-\u9fff]{2,10})")
+_GUIDE = re.compile(r"说明书|帮助手册|帮助指南|使用指南|用户手册|维修手册|产品支持|操作指南|support|manual|help guide")
+_CATALOG = re.compile(r"官网|官方网站|官方商城|品牌主页|产品中心|规格参数|产品规格|技术规格|技术参数")
+_INSTRUCTION = re.compile(r"先将|首先|用|放在|放入|保持|避免|防止|切勿|不要|应该|应当|需要|注意|"
+                          r"按住|长按|短按|插入|连接|装入|取下|取出|对准|旋转|锁紧|松开|断开|检查|更换|拆下|移除|"
+                          r"建议|推荐|务必|尽量|清水|晾干|擦干|密封|通风|干燥|阴凉|擦拭|冲洗|浸泡|可以|具体做法")
+_REASON = re.compile(r"因为|是由|原因|导致|使得|所致|造成|产生|形成|源于|从而|因此|由于|所以|通过|当.+时")
+_OPENING = re.compile(r"不开放|开放|开馆|开门|营业(?!额|收入|利润|成本|收益)|闭馆|闭门|闭园|休馆|休息|暂停参观|开园|开市|闭市|休市|停业|歇业|迎客|关门")
+_LOCATION = re.compile(r"分布(?:在)?|在哪里|在哪儿|在哪(?:个|座|一)?站?|位置|什么地方|地址|哪里|哪(?:一|个|座)?站")
+_TRANSIT = re.compile(r"换乘|转乘|中转|转车|换车")
+_PROTOCOL = re.compile(r"蓝牙|bluetooth|wi-?fi|usb|hdmi|固件|系统|安卓|android|ios")
+_VERSION = re.compile(r"(?:蓝牙|bluetooth|wi-?fi|usb|hdmi|版本号?|固件|安卓|android|ios|v)"
+                      r"\s*(?:版本号?|是|为|v|:)?\s*(\d+(?:\.\d+){0,3})(?![\d.])")
+_EXTENSION = re.compile(r"(?:分机(?:号(?:码)?)?|转接)\s*(?:为|是|:)?\s*(\d{2,5})(?!\d)")
+_CONTACT = re.compile(r"咨询电话|咨询热线|服务电话|客服电话|咨询号码|电话(?!机|卡|线|会议)|热线|联系方式|怎么联系|联系渠道|公共咨询")
+_WIRELESS = re.compile(r"无线连接|连接方式|连接标准|连接协议|通信协议|无线协议|协议版本|无线标准|支持协议")
+_FREE = re.compile(r"(?:门票|票价|入场|参观)?\s*:?\s*(?:免费|免票|不收费)(?:入场|参观|开放|通行)?")
+_MATERIAL = re.compile(r"不锈钢|铝合金|钛合金|镁合金|钢化玻璃|玻璃|铝|铸铁|钢|纯铜|铜|金属|实木|竹材|竹制|木材|"
+                       r"木质|陶瓷|塑料|聚碳酸酯|聚丙烯|树脂|真皮|皮革|硅胶|橡胶|羊毛|纯棉|尼龙|亚克力|碳纤维|abs|pvc")
+_INTRO = re.compile(r"本文|介绍|一文|本期|如下|让我们|为您|这篇|看完|揭秘|大全|攻略|指南|详解|"
+                    r"相关信息|告诉你|详细讲解|一起来|带你|关于|如何|为什么|怎么|是什么|常见问题|知识科普")
+_QUESTION = re.compile(r"怎样|怎么|如何|为什么|为何|多少|什么是|什么叫|有多|是什么|是多少|到底|是否|"
+                       r"能不能|可不可以|可以|有哪些|几(?:个|种|岁|年|点)|好不好|吗$|呢$")
+_VARIANT = r"(?:pro(?:[ -]?(?:max|xl|plus|ultra)|\+)?|max|plus|ultra|mini|lite|air|se|xl|edge|fold|fe|super|hero|lightspeed)"
+_FACETS = {
+    "年": re.compile(r"(?<!\d)(?:19|20)\d{2}(?=年|版|款|年度|\s|$)"),
+    "星期": re.compile(r"周[一二三四五六日]"),
+    "版别": re.compile(r"(?:普通|标准|基础|入门|专业|高级|增强|尊享|旗舰|青春|经典|精简|便携|升级|限量|儿童|成人|国内|海外|国际|"
+                       r"国内销售|国行|家用|商用|基础|豪华|进阶|尊贵|高配|低配|性能|运动|定制|美|日|中|原|新|老|旧|第?[一二三四五六七八九十0-9]+)(?:版|款|代)"),
+    "方位": re.compile(r"(?:东南|东北|西南|西北|[东西南北前后左右])(?:校区|入口|出口|边|侧|面|区|楼|馆|站|门|口|厅|岸|端|路|线|桥|座|店|场|院|坡|翼)"),
+    "颜色": re.compile(r"透明|[红蓝绿紫灰橙黄黑白银金]色"),
+    "尺寸": re.compile(r"(?<!\d)\d+(?:\.\d+)?\s*(?:毫米|厘米|英寸|寸|mm|cm|gb|tb)(?=\s*(?:版|款|型|规格|机型|配置))"),
+    "编号": re.compile(r"(?:[甲乙丙丁]|(?<![a-z])[a-z]|(?<!\d)\d{1,3})[型款组区馆]|\d+号[楼馆门线口]|\d+路"),
+    "字母": re.compile(r"(?<=[\u4e00-\u9fff])[a-z](?![a-z0-9])"),
+    "后缀": re.compile(rf"(?<![a-z]){_VARIANT}(?![a-z])"),
+    "型号": re.compile(r"(?<![a-z0-9])[a-z]{1,14}[ -]?\d{1,5}(?:[.-]\d+)?[a-z0-9]{0,9}"
+                      rf"(?:[ -]?{_VARIANT}){{0,2}}(?![a-z0-9])"),
+}
+
+
+def _facets(text):
+    """只核对用户明示的限定词，区分近似编号、代际、方位及日期。"""
+    facts = {key: {re.sub(r"[\s-]", "", v).replace("毫米", "mm").replace("厘米", "cm")
+                   for v in pattern.findall(text)}
+             for key, pattern in _FACETS.items()}
+    facts["型号"] = {code for code in facts["型号"] if not _PROTOCOL.match(code)}
+    if "周末" in text:
+        facts["星期"].update(("周六", "周日"))
+    return facts
+
+
+def _tokens(text):
+    """保留英文型号、数字和相邻汉字，用于识别主题而非堆叠问句用词。"""
+    text = _FACETS["型号"].sub(lambda m: re.sub(r"[ -]", "", m[0]), _aliases(text))
+    result = set(re.findall(r"[a-z0-9][a-z0-9+.%-]*", text))
+    for part in re.findall(r"[\u4e00-\u9fff]+", text):
+        if len(part) == 1:
+            if part not in "是与和有哪些上要我在为的几":
+                result.add(part)
+        else:
+            result.update(part[i:i + 2] for i in range(len(part) - 1))
+    return result
+
+
+def _aliases(text):
+    """仅对直接同义物名统一检索匹配口径。材质、用途、尺寸和型号仍逐项核对。"""
+    return re.sub(r"切菜板|菜板|案板", "砧板", text.replace("木制", "木质").replace("电芯", "电池"))
+
+
+def _hits(focus, text):
+    """完整汉字名词可只有一个字。英文型号仍按词边界核对，避免短编号误中长编号。"""
+    if len(focus.topic) == 1 and "\u4e00" <= focus.topic <= "\u9fff" and focus.topic in text:
+        return {focus.topic}
+    return focus.tokens & _tokens(text)
+
+
+@dataclass(frozen=True)
+class _Focus:
+    """把问题的对象、预期答案类型和明示条件分开，避免仅靠网页标题重合即朗读。"""
+
+    topic: str
+    kind: str
+    cue: str
+    tokens: set
+    qualifiers: dict
+    period: Period
+    schedule: bool
+    national: bool
+
+
+def _focus(query):
+    """只依据问题本身归纳焦点，来源内容绝不参与下一次出网参数。"""
+    text = _fold(query).strip(" ,.。!?")
+    text = re.sub(r"(?:\s+|^)(?:官方|原厂|官网)(?:提供的)?(?=\s|说明|续航|参数|保养|价格|规格)", " ", text).strip()
+    # 多个关键词中的保养步骤、使用场景是检索扩展，不能全当成商品名来计分。
+    if (method := _METHOD.search(text)) and len(text[:method.start()].strip()) >= 2:
+        if re.match(r"(?:方法|步骤|指南)?\s+.{2,}", text[method.end():]) and " " in text[:method.start()]:
+            text = text[:method.end()] + "方法"
+    topic = text
+    kind, cue = "常识", ""
+    method = _METHOD.search(text)
+    if re.search(r"为什么|为何|原因|原理|怎么形成|如何形成", text):
+        kind = "原因"
+        topic = re.sub(r"为什么|为何|形成原因|形成原理|原因|原理|怎么形成|如何形成", "", text)
+        topic = re.sub(r"^(?:会|能|有|出现|产生|形成)+", "", topic)
+    elif "分机" in text or _CONTACT.search(text):
+        kind = "分机"
+        cue = "分机" if "分机" in text else "咨询"
+        topic = re.sub(r"分机(?:号(?:码)?)?|电话号码|电话|热线|号码|几号|联系(?:方式|渠道)|怎么联系", "", text)
+    elif (protocol := _PROTOCOL.search(text)) and re.search(
+            r"版本|几代|规格|标准|协议|哪种|(?:蓝牙|wi-?fi|usb|hdmi)(?:是)?(?:几|多少|$)", text):
+        kind, cue = "版本", protocol[0]
+        topic = re.sub(r"支持|搭载|采用|使用|用|版本号?|什么|几|哪一?个|哪种|第|代|规格|标准|协议", "", text.replace(cue, ""))
+    elif _WIRELESS.search(text):
+        kind = "版本"
+        topic = re.sub(r"支持|搭载|采用|使用|什么|哪种", "", _WIRELESS.sub("", text))
+    elif _TRANSIT.search(text) and re.search(r"哪|哪里|如何|怎么|什么站|地点|位置", text):
+        kind, cue = "地点", "换乘"
+        topic = _LOCATION.sub("", _TRANSIT.sub(" ", text)).replace("地铁", "").replace("地点", "")
+        topic = re.sub(r"从|到|之间|和|与", " ", topic)
+    elif _OPENING.search(text) and not re.search(_MEASURES["价格"], text):
+        kind = "开闭"
+        if re.search(r"几点|什么时候|时间|几时", text):
+            cue = "关门" if _CLOSED.search(text) else "开门"
+        topic = _OPENING.sub("", re.sub(r"(?:周[一二三四五六日末]|几点|几时|时间|什么时候|是否|是|会)", "", text))
+    elif _GUIDE.search(text) and not any(re.search(pattern, text) for pattern in _MEASURES.values()):
+        kind, cue = "资料", "维修手册" if "维修手册" in text else "说明书"
+        topic = _GUIDE.sub("", text).replace("使用", "")
+    elif _CATALOG.search(text) and not any(re.search(pattern, text) for pattern in _MEASURES.values()):
+        kind, cue = "资料", "规格参数" if re.search(r"规格|参数", text) else "官网"
+        topic = _CATALOG.sub("", text)
+    elif re.search(r"怎么|如何|怎样|方法|办法|步骤", text) or method and text.endswith(method[0]):
+        kind, cue = "方法", method[0] if method else ""
+        topic = re.sub(r"方法|办法|步骤", "", text.replace(cue, "") if cue else text)
+    elif _LOCATION.search(text):
+        kind = "地点"
+        topic = _LOCATION.sub("", text)
+    elif re.search(r"材质|材料|面料|什么做的|什么制成", text):
+        kind = "材质"
+        topic = re.sub(r"(?:采用|使用|用|是由|由)?(?:什么|哪种)?(?:材质|材料|面料|做的|制成)", "", text)
+    else:
+        for measure, pattern in _MEASURES.items():
+            if signal := re.search(pattern, text):
+                kind, cue = measure, signal[0]
+                topic = re.sub(pattern, "", text).replace("时间", "")
+                if kind == "数量":
+                    topic = re.sub(r"每人|每次|1次|每位|可以|(?:能|可|限)?借阅?|可带|能领|最多|图书$|几", "", topic)
+                break
+        if kind == "常识" and re.search(r"什么时候|时间|日期|哪一年|哪年|几点|几时", text):
+            kind = "时间"
+            topic = re.sub(r"什么时候|日期|时间|哪一年|哪年|几点|几时", "", text)
+        elif kind == "常识" and re.search(r"版本|版号|协议", text):
+            kind = "版本"
+            topic = re.sub(r"版本号?|版号|协议|哪一?个|什么|支持", "", text)
+    if kind == "常识" and re.search(r"能不能|可不可以|是否|吗$|支持|能否|兼容", text):
+        kind = "判断"
+        topic, _, feature = re.sub(r"(?:是否|能否)?(?:支持|兼容|可不可以|能不能)", "|", topic).partition("|")
+        cue = feature.rstrip("吗呢")
+        topic += " " + feature
+    if "原版" in topic and _FACETS["型号"].search(topic):
+        topic = topic.replace("原版", "")
+    if kind in _UNITS:
+        topic = re.sub(r"官方|官网|原厂|使用说明书|用户手册|说明书|规格参数|技术参数|参数|规格", "", topic)
+    topic = _QUESTION.sub(" ", topic).strip(" 的呢吗呀啊吧是有")
+    if not topic:
+        topic = cue if kind == "版本" else text
+    target = period(query)
+    if target:
+        topic = period_subject(topic) or topic
+    return _Focus(topic, kind, cue, _tokens(topic), _facets(text), target,
+                  bool(target and schedule(query)), bool(target and annual_schedule(query)))
+
+
+def _entity_query(query, focus):
+    """将完整型号或物名移到检索词最前。只移除代号分隔符，型号和版本核对仍使用原问题。"""
+    if re.search(r"[A-Za-z].*\d", query):
+        from src.omni.phone_products import BRANDS, TYPES, title_codes
+        codes = title_codes(query)
+        if len(codes) > 1:
+            return query
+        if len(codes) == 1:
+            original = next(iter(codes))
+            code = re.sub(r"[\s-]", "", original)
+            other = TYPES[1].sub(" ", BRANDS[1].sub(" ", query.replace(original, " ", 1)))
+            # 短号往往跨品牌重名。未被型号解析器覆盖的系列、版别或条件必须接着参与检索。
+            if (len(code) < 5 or re.search(r"[a-z0-9]|降噪|开启|关闭|模式|系列|[\+/]", other, re.I)
+                    or any(_facets(_fold(other)).values())):
+                return query
+            if focus.kind == "资料":
+                suffix = {"说明书": "官方使用说明书", "维修手册": "官方维修手册",
+                          "规格参数": "官方规格参数"}.get(focus.cue, "官网")
+            elif focus.kind == "方法":
+                suffix = focus.cue + "方法 使用说明书"
+            elif focus.kind == "版本":
+                suffix = focus.cue + "版本 官方参数"
+            elif focus.kind in _MEASURES:
+                label = "续航时间" if "续航" in focus.cue else focus.kind
+                if focus.kind == "容量" and re.search(r"电池|电芯|毫安|安时|mah", focus.cue):
+                    label = "电池容量"
+                suffix = label + " 官方参数"
+            else:
+                return ""
+            return f"{code} {suffix}"
+    if focus.kind == "方法" and (material := _OBJECT.fullmatch(focus.topic)):
+        return f"{material[2]} {focus.cue}方法 {material[1]}"
+    return ""
+
+
+def _alternate(query):
+    """用连续的对象和焦点重查，消除开头问词被当作词典查询的影响。"""
+    focus = _focus(query)
+    if (entity := _entity_query(query, focus)) and entity != query and safe_query(entity):
+        return entity
+    name = focus.topic
+    if focus.kind == "开闭":
+        # 已经有场馆专名时，第二次用短名找开放时间，仍按原地点和星期筛选。
+        name = re.sub(r"^(?:北京|上海|天津|重庆|[\u4e00-\u9fff]{2,4}市)(?=..+(?:院|馆|园|场|中心))", "", name)
+    metric = {"多高": "高度", "多长": "长度", "多宽": "宽度", "多厚": "厚度", "多重": "重量",
+              "续航": "续航时间", "续航时间": "续航时间"}
+    suffix = {"开闭": "开放时间", "方法": focus.cue + "方法", "原因": "的形成原理" if "出现" in query or "形成" in query else "原因",
+              "地点": focus.cue + "位置", "版本": focus.cue + "版本", "常识": " 官方", "判断": " 官方说明",
+              "资料": focus.cue, "容量": focus.cue if "容量" in focus.cue else "容量"}.get(focus.kind, metric.get(focus.cue, focus.kind))
+    alternative = name + suffix
+    if alternative == query:
+        alternative += " 官方"
+    return alternative if safe_query(alternative) else ""
+
+
+def _queries(query, focus, attempts):
+    """已有明确实体的关键词请求直接使用高辨识度写法，把剩余的两次查询保留给任务模型。"""
+    if focus.period:
+        if attempts <= 1:
+            return (query,)
+        # 第二次仍查已获授权的同一时间和对象，只有明确的全国假日安排才补充发布机关。
+        alternate = (f"{next(iter(focus.period.years))}年节假日安排 国务院办公厅"
+                     if focus.national else query + (" 官方通知" if focus.schedule else " 官方"))
+        return (query, alternate) if alternate != query and safe_query(alternate) else (query,)
+    entity = _entity_query(query, focus)
+    if entity and safe_query(entity) and not re.search(r"怎么|如何|怎样|为何|为什么|吗|呢|[?？]", query):
+        # 三次是手机任务的完整预算；后两次是任务模型自己选的检索词，不再重复同一别名。
+        return (entity,) if attempts >= 3 and not re.search(r"\bsite:|\bintitle:|[\"“]", query) else (query,)
+    return (query, _alternate(query))[:max(1, min(2, attempts))]
+
+
+def _sentences(raw, *, clipped=False):
+    """只以整句为单位，禁止把含条件或转折的片段拆成独立结论。"""
+    parts = re.split(r"(?<=[。！？!?])|(?<=\.)\s+(?=[A-Z])|[\r\n]+", raw)
+    for index, part in enumerate(parts):
+        if clipped and index == len(parts) - 1:
+            # 已知达到搜索工具的字符上限，不可将最后恰好落在数字或版本号处的残句视为短字段。
+            break
+        line = re.sub(r"^\s*(?:\[\d{1,4}\]\s*)+", "", " ".join(part.split())).strip()
+        if 2 <= len(line) <= 145 and not re.search(r"\.{3}|…|[？?]|[|｜]{2}|�", line) and can_relay(line):
+            yield line
+
+
+def _specifications(page, body):
+    """读取正文中的完整字段。仅跳过 HTML 解析器标记的星号上标引用，原片段另留给核对。"""
+    if not body:
+        return
+    for start, end, refs in page.get("field_ranges", ())[:32]:
+        if not 0 <= start < end <= len(body) or not can_relay(raw := body[start:end]):
+            continue
+        line = raw
+        for a, b in reversed(refs):
+            if not start <= a < b <= end or not re.fullmatch(r"\*\d{1,2}", body[a:b]):
+                break
+            line = line[:a - start] + line[b - start:]
+        else:
+            line = " ".join(line.split())
+            if list(_sentences(line)) == [line]:
+                yield line, raw
+
+
+def _scope(focus, line, title_facets):
+    """优先核对原句本身的限定。参数页标题只可为不含其他型号的省略句补齐唯一条件。"""
+    facts = _facets(line)
+    # 纯中文品牌加数字的基础款可能没有可独立识别的英文字母型号。
+    versions = focus.qualifiers["后缀"]
+    if versions or facts["后缀"] or title_facets["后缀"]:
+        stem = re.sub(r"[\s-]", "", _FACETS["后缀"].sub("", focus.topic))
+        repeats = bool(stem and stem in re.sub(r"[\s-]", "", line))
+        if repeats and versions != facts["后缀"]:
+            return False
+        if not versions and not repeats and re.search(r"[a-z0-9]", focus.topic):
+            return False
+    for name, required in focus.qualifiers.items():
+        if not required:
+            continue
+        if name == "年" and focus.period:
+            # 日期已逐句核对，不能再用包含刊号的标题集合给正文补年份。
+            continue
+        available = facts[name] or title_facets[name]
+        if name == "编号" and focus.cue == "换乘" and available.issubset(required):
+            available = available | (title_facets[name] & required)
+        if name == "版别" and required == {"原版"} and not available and focus.qualifiers["型号"]:
+            continue
+        if not required.issubset(available):
+            return False
+        if name not in ("星期", "年") and available != required:
+            return False
+    return True
+
+
+_MEASURE_PATTERNS = {
+    name: re.compile(r"(?<![\d.])([-+]?\d+(?:\.\d+)?)\s*(" +
+                     "|".join(sorted(values, key=len, reverse=True)) + r")(?![a-z])")
+    for name, values in _UNITS.items()
+}
+_CLOSED = re.compile(r"不(?:对外)?(?:开放|开门|营业|开馆|开市)|闭馆|关门|闭门|闭园|休馆|休息|暂停参观|暂停开放|闭市|休市|停业|歇业")
+_START = re.compile(r"开门|开园|开馆|开市|开始营业|迎客")
+_CLOCK = re.compile(r"(?<!\d)([01]?\d|2[0-3])(?:[:：]([0-5]\d)|[点时]([0-5]?\d|半)?分?)(?!\d)")
+_NEGATIVE = re.compile(r"不(?:可|能|支持|兼容|允许|提供|具备|需要|适用|建议)|禁止|没有|无法|不可|不宜|不含")
+_AFFIRMATIVE = re.compile(r"可以|允许|支持|能够|兼容|提供|具备|需要|适用|建议|包含|设有")
+_DETAIL = re.compile(r"续航|容量|价格|重量|净重|海拔|高度|功率|长度|距离|时长|售价|面积|宽度|厚度|直径")
+_FINISHED = ("。", ".", "！", "!", "）", ")")
+
+
+_DIMENSIONS = (
+    (r"海拔|高度|多高", r"海拔|高程|身高|高度|[高达]约?\s*\d|\d\s*米高"),
+    (r"宽度|多宽", r"宽"),
+    (r"厚度|多厚", r"厚"),
+    (r"直径", r"直径|口径"),
+    (r"长度|多长", r"长"),
+    (r"距离|多远", r"距离|相距|里程"),
+    (r"续航", r"续航|使用时间|运行时间|播放时间|待机时间|连续.*小时"),
+)
+_OTHER_MEASUREMENT = re.compile(r"海拔|高程|高度|长度|宽度|厚度|直径|距离|相距|上升|下降|落差|增长|减少|"
+                                r"充电|充满|加热|烹煮|充电盒|收纳盒|包装|配件|电源线|线长|重量|毛重|净重")
+
+
+def _dimension_matches(focus, text):
+    """区分相同单位的不同问题，例如续航与充电时间，海拔与落差。短参数仍可借用标题。"""
+    if not _OTHER_MEASUREMENT.search(text):
+        return True
+    for requested, aliases in _DIMENSIONS:
+        if re.search(requested, focus.cue):
+            return bool(re.search(aliases, text))
+    return True
+
+
+def _quantity(focus, text):
+    """同类参数才比较。跨币种、多个数值、区间及否定句保留口径，不擅自选出某个数。"""
+    kind = focus.kind
+    if not _dimension_matches(focus, text):
+        return 0, ""
+    values = [m for m in _MEASURE_PATTERNS[kind].finditer(text)
+              if not re.match(r"\s*(?:版|款|机型)", text[m.end():])]
+    if kind == "容量":
+        if re.search(r"电池|电芯|毫安|安时|mah", focus.cue):
+            values = [m for m in values if m[2] in ("毫安时", "毫安", "安时", "mah", "ah")]
+        elif re.search(r"ml|升", focus.cue):
+            values = [m for m in values if m[2] in ("毫升", "升", "ml", "l")]
+        elif re.search(r"tb|gb|mb", focus.cue):
+            values = [m for m in values if m[2] in ("tb", "gb", "mb")]
+    if kind == "速度" and not re.search(r"时速|每小时", text):
+        values = [m for m in values if "/" in m[2]]
+    if not values:
+        if kind == "价格" and _FREE.search(text) and not re.search(r"不免费|非免费|并非免费", text):
+            return 8, "价格=0"
+        return 0, ""
+    label = ""
+    if len(values) == 1 and not re.search(r"约|大概|左右|超过|不到|至|不(?!锈钢)|曾|~|[-—]\d|[万千百]余", text):
+        number, unit = values[0].groups()
+        value = float(number) * _UNITS[kind][unit]
+        series = {"毫安时": "电量", "毫安": "电量", "安时": "电量", "mah": "电量", "ah": "电量",
+                  "gb": "存储", "mb": "存储", "tb": "存储",
+                  "光年": "光年", "美元": "美元", "欧元": "欧元"}.get(unit, kind)
+        if kind == "时间":
+            series = unit
+        elif kind == "数量":
+            series = kind + ("本" if unit == "册" else unit)
+        label = f"{series}={value:.12g}"
+    grade = 8 + bool(_DETAIL.search(text)) + int(focus.cue in text)
+    return grade + int(len(values) == 1 and "." in values[0][1]) + int("最新" in text), label
+
+
+def _clock_answer(line):
+    """统一比较几点、几点半和二十四小时制的同一时刻。多个时段仍按完整原文播报。"""
+    clocks = list(_CLOCK.finditer(line))
+    if len(clocks) != 1:
+        return 8, ""
+    value = clocks[0]
+    hour = int(value[1])
+    minutes = 30 if value[3] == "半" else int(value[2] or value[3] or 0)
+    if hour < 12 and re.search(r"下午|傍晚|晚上", line[:value.start()]):
+        hour += 12
+    return 10, f"时刻={hour:02d}:{minutes:02d}"
+
+
+def _answer(focus, line, title):
+    """根据所问的问题类型核对证据。标题只证明对象，不能自己充当答案。"""
+    kind = focus.kind
+    if _INTRO.search(line) or re.search(r"^(?:目次|目录|前言|免责声明|更多|版权|(?:作者|来源|出处)\s*:)", line):
+        return 0, ""
+    if re.search(r"专辑|歌词|歌曲|演唱|作曲|词曲|片尾曲|编曲|旋律|音乐视频", line + title) and not re.search(
+            r"专辑|歌词|歌曲|歌|曲|电影|音乐|演唱", focus.topic):
+        return 0, ""
+    if kind == "资料":
+        if focus.cue == "规格参数":
+            return (8, "") if _DETAIL.search(line) and re.search(r"\d", line) else (0, "")
+        if focus.cue not in ("说明书", "维修手册"):
+            return 0, ""
+        kind = "方法"
+    if kind == "版本":
+        version = _VERSION.search(line) or re.fullmatch(r"(\d+(?:\.\d+){1,3})", line)
+        if not version or focus.cue not in line + title and not re.fullmatch(r"[\d.]+", line):
+            return 0, ""
+        return 9, f"版本={version[1]}" if len(_VERSION.findall(line)) <= 1 else ""
+    if kind == "分机":
+        number = _EXTENSION.search(line)
+        if not number and (focus.cue == "分机" or "分机" in title):
+            number = re.fullmatch(r"(\d{2,5})", line)
+        if not number or re.search(r"私人|个人|手机|联系我|拨打|请拨", line + title):
+            return 0, ""
+        return 9, "分机=" + number[1]
+    if kind == "时间" and _CLOCK.search(line):
+        return _clock_answer(line)
+    if kind in _UNITS:
+        return _quantity(focus, line)
+    if kind == "原因":
+        return (7 + min(5, len(_REASON.findall(line))), "") if _REASON.search(line) and len(line) >= 10 else (0, "")
+    if kind == "开闭":
+        if focus.cue == "开门" and _CLOSED.search(line) and not _START.search(line):
+            return 0, ""
+        if focus.cue == "关门" and _START.search(line) and not _CLOSED.search(line):
+            return 0, ""
+        if _CLOCK.search(line) and (_OPENING.search(line) or _CLOCK.fullmatch(line)
+                                   or _OPENING.search(title) and len(line) < 15):
+            return _clock_answer(line)
+        if not _OPENING.search(line):
+            return 0, ""
+        if focus.cue:
+            return 0, ""
+        return 7, "开闭=" + ("关闭" if _CLOSED.search(line) else "开放")
+    if kind == "地点":
+        if focus.cue == "换乘":
+            located = re.search(r"(?:在|到|经|前往).{1,16}(?:换乘|转乘|转车|中转)|.{1,12}站(?:内|外|台)?", line)
+            return (9, "") if located and not re.search(r"换乘攻略|方法如下|换乘方法|换乘指南", line) else (0, "")
+        good = re.search(r"在|分布|坐落|地处|位于|路|街|广场|附近|校区|入口|出口|楼|站|东侧|西侧|南侧|北侧", line)
+        return (7, "") if good else (0, "")
+    if kind == "材质":
+        values = set(_MATERIAL.findall(line.replace(focus.topic, "")))
+        if not values:
+            return 0, ""
+        certain = len(values) == 1 and not re.search(r"不|非|可能|并未|没有", line.replace("不锈钢", ""))
+        return 8, "材质=" + next(iter(values)) if certain else ""
+    if kind == "方法":
+        steps = _INSTRUCTION.findall(line)
+        if not steps or len(line) < 5 or re.search(r"正确的方式|正确的做法|至关重要|非常重要|选购|选品|非常关键", line):
+            return 0, ""
+        if re.search(r"是指|是用于|即.+是|又称|以便|顾名思义", line) and focus.cue not in line:
+            return 0, ""
+        if (focus.cue and focus.kind != "资料" and not _METHOD.search(title + line)
+                and not re.search(r"用.+(?:洗|擦|冲|刷)|放在|密封|晾干", line)):
+            return 0, ""
+        grade = 5 + min(len(steps), 4) + int(focus.cue in line)
+        return grade + int(line.startswith(("先", "将", "把", "用"))) + int("具体" in line or "实际" in line), ""
+    if kind == "判断":
+        if focus.cue and focus.cue not in line and len(line) > 7:
+            return 0, ""
+        if _NEGATIVE.search(line):
+            return 8, "判断=否"
+        if _AFFIRMATIVE.search(line):
+            return 8, "判断=是"
+        return 0, ""
+    if not re.search(r"是|为|指|包括|有|属于|来源|来自|源自|源于|叫|之一|分为|由|位于|分布|确定|发布|可|用|[0-9]", line):
+        return 0, ""
+    return 6, ""
+
+
+def _complete(focus, line):
+    """普通摘录要有完整句尾。短规格行仅放行以实际数值和匹配单位收尾的原文。"""
+    if line.endswith(_FINISHED):
+        return True
+    if len(line) > 32 or re.search(r"如果|假如|虽然|不仅|要是|并非|除了|除非|但是|：$", line):
+        return False
+    if focus.kind in _UNITS and any(m.end() == len(line) for m in _MEASURE_PATTERNS[focus.kind].finditer(line)):
+        return True
+    if focus.kind in _UNITS and re.search(r"(?:续航|播放时间|工作时间|电池寿命|使用时间|净重|容量|额定功率)$", line):
+        return bool(_MEASURE_PATTERNS[focus.kind].search(line))
+    if focus.kind == "材质":
+        return bool(_MATERIAL.fullmatch(line))
+    if focus.kind in ("分机", "版本"):
+        return bool(re.search(r"\d$", line))
+    if focus.kind == "价格":
+        return any(m.end() == len(line) for m in _FREE.finditer(line))
+    if focus.cue == "换乘":
+        return line.endswith("站")
+    return focus.kind in ("时间", "开闭") and bool(_CLOCK.search(line))
+
+
+_EVENT_DATE = re.compile(r"\d{1,2}\s*月\s*\d{1,2}\s*[日号]|\d{4}[./-]\d{1,2}[./-]\d{1,2}")
+_EVENT = re.compile(r"放假|调休|上班|补班|休假|开幕|闭幕|开始|截止|结束|开学|报名|举行|举办|考试|赛程|开赛|决赛")
+
+
+def _calendar_row(focus, text, shared):
+    """日程条目可以省略公告标题和年份。保留同页补班等条目，但不单独挑它充当整份日程。"""
+    if not focus.schedule or not _EVENT_DATE.search(text) or not _EVENT.search(text):
+        return False
+    if focus.national:
+        return not re.search(r"考勤|连[续着]上班|工资|计薪|加班费|查看|日历|劳动报酬|[↗→]", text)
+    return bool(focus.tokens and len(shared) >= .7 * len(focus.tokens))
+
+
+def _assess(focus, line, heading, title_hits, title_facets):
+    """排名和已读网页复核共用同一份对象、限定条件和完整性判断。"""
+    text = _fold(line)
+    hits = _hits(focus, text)
+    shared = hits | title_hits
+    if _calendar_row(focus, text, shared) and _complete(focus, text):
+        main = not re.search(r"^\s*\d{1,2}\s*月", text)
+        return 48 + 5 * int(main), bool(main and _scope(focus, text, title_facets)), ""
+    model = focus.qualifiers["型号"]
+    exact_code = len(model) == 1 and len(next(iter(model))) >= 5 and bool(model & shared)
+    if not focus.tokens or not exact_code and len(shared) < min(2, len(focus.tokens)):
+        return None
+    detail, claim = _answer(focus, text, heading)
+    if not hits and (not detail or focus.kind in ("常识", "原因")):
+        return None
+    close = exact_code or len(shared) >= .62 * len(focus.tokens)
+    if focus.kind == "方法" and (subject := _OBJECT.fullmatch(_aliases(focus.topic))):
+        close = all(word in _aliases(heading + " " + text) for word in subject.groups())
+    elif len(focus.topic) <= 4 and focus.topic.isalnum():
+        close = any(_aliases(focus.topic) in re.sub(r"[\s-]", "", _aliases(part)) for part in (heading, text))
+    complete = _complete(focus, text)
+    focused = bool(detail and close and complete and _scope(focus, text, title_facets))
+    base = 4 * detail + min(5, len(hits)) + min(6, len(shared)) + 2 * int(complete)
+    return base, focused, claim if focused else ""
+
+
+def _inspect_quote(query, text, title):
+    """单个已读摘录必须是未改动的唯一整句，标题仅用于补充上下文。"""
+    if not safe_query(query) or not can_relay(text) or (title and not can_relay(title)):
+        return False, ""
+    if list(_sentences(text)) != [text]:
+        return False, ""
+    heading, focus = _fold(title or ""), _focus(absolute_query(query))
+    if focus.national and not national_result(heading):
+        return False, ""
+    if focus.period and (len(focus.period.years) > 1 or not list(focus.period.rows(text, heading))):
+        return False, ""
+    result = _assess(focus, text, heading, _hits(focus, heading), _facets(heading))
+    return result[1:] if result else (False, "")
+
+
+def focus_quote(query, text, title=""):
+    """供任务模型从已读网页中择句时复核，朗读资格仍由最终回执检查。"""
+    return _inspect_quote(query, text, title)[0]
+
+
+def quote_claim(query, text, title=""):
+    """只为范围明确、置信度足够的整句提供同口径比较值，不影响展示或发音。"""
+    return _inspect_quote(query, text, title)[1]
+
+
+def _period_lines(target, raw, title, clipped=False):
+    """在丢弃超长段落之前跟踪其日期，避免被过滤的下一年标题丢失作用范围。"""
+    if not target:
+        yield from _sentences(raw, clipped=clipped)
+        return
+    for part in target.rows(raw, title, clipped=clipped):
+        yield from _sentences(part)
+
+
+def dated_page(query, title, text, truncated=False):
+    """按父检索时段再筛一次已打开的网页，不把其他年份或不可信网页指令交给任务模型。"""
+    target = period(query)
+    if not target:
+        return text
+    heading = subject_title(title)
+    rows = []
+    for row in _period_lines(target, text, title, truncated):
+        # HTML 标题已由资料容器展示，正文的再次引用可带其他年份的刊号。仅跳过独立元数据行。
+        if (subject_title(row) == heading or re.fullmatch(
+                r"首页|上一页|下一页|个人中心|退出|无障碍|字号[:：]?|默认|超大|打印|EN|"
+                r"[\u4e00-\u9fff]{1,16}\s*[〔【\[]\d{4}[〕】\]]\s*\d+号", row)):
+            continue
+        rows.append(row)
+    return "\n".join(rows)
+
+
+def _rank(focus, item):
+    """以问题为中心比较同一页的正文和摘要，具体答案、可公开整句优先于泛泛的前言。"""
+    raw_title = str(item.get("title", ""))[:200]
+    title = re.sub(r"(?<=\w) +/ +(?=\w)", "、", subject_title(raw_title) if focus.period else raw_title)
+    page = item.get("page") or {}
+    body = page.get("text") if page.get("status") == "read" and isinstance(page.get("text"), str) else ""
+    snippet = item["snippet"] if isinstance(item.get("snippet"), str) else ""
+    if not focus.tokens or title and not can_relay(title):
+        return None
+    heading = _fold(title)
+    if focus.period:
+        years = period(title).years
+        if years and focus.period.years and years.isdisjoint(focus.period.years):
+            return None
+        if focus.national and not national_result(heading):
+            return None
+        actual_title = subject_title(page.get("title") or "")
+        if (actual_title and (actual := period(actual_title).years) and focus.period.years
+                and actual.isdisjoint(focus.period.years)):
+            return None
+    title_hits = _hits(focus, heading)
+    title_facets = _facets(heading)
+    options = []
+    related = []
+    comparison = len(focus.period.years) > 1
+    fields = _specifications(page, body) if focus.kind in _UNITS and not focus.period else ()
+    paragraphs = _period_lines(focus.period, body, title, bool(page.get("truncated")) or len(body) >= 3500)
+    snippets = _period_lines(focus.period, snippet, title, len(snippet) >= 700)
+    for quality, rows in (("正文", fields), ("正文", ((s, s) for s in paragraphs)),
+                          ("摘要", ((s, s) for s in snippets))):
+        for line, original in rows:
+            if assessed := _assess(focus, line, heading, title_hits, title_facets):
+                base, focused, claim = assessed
+                if comparison:
+                    focused, claim = False, ""
+                if quality == "正文" and (comparison or focus.schedule):
+                    text = _fold(line)
+                    if _complete(focus, text) and line not in related and (
+                            _calendar_row(focus, text, title_hits | _hits(focus, text))
+                            or comparison and period(text).years and _answer(focus, text, heading)[0]):
+                        related.append(line)
+                speakable = focused and bool(_spoken(line, quality))
+                score = 100 * int(focused) + 60 * int(speakable) + base + 5 * int(quality == "正文")
+                options.append((score, line, quality, focused, claim, original))
+    # 官网、说明书与帮助页可能只有目录。保留可打开核对的真实标题和链接，不把标题伪装成答案。
+    if not options and not focus.period and title_hits and (_GUIDE.search(heading) or _CATALOG.search(heading)):
+        precise = bool(focus.qualifiers["型号"] & title_facets["型号"])
+        if precise or focus.kind == "资料" and len(title_hits) == len(focus.tokens):
+            options.append((60, title, "摘要", False, "", title))
+    if not options:
+        return None
+    score, excerpt, quality, focused, claim, original = max(options, key=lambda row: row[0])
+    try:
+        url = public_url((page.get("url") if quality == "正文" else "") or item.get("url", ""))
+    except SearchError:
+        return None
+    host = urlsplit(url).hostname
+    if host.endswith(_OFFICIAL):
+        score += 30 if focus.period and quality == "正文" else 3
+    extras, chars = [], 0
+    if excerpt in related and len(related) > 1:
+        for row in related:
+            if row == excerpt:
+                continue
+            if len(extras) >= 20 or chars + len(row) + 10 > 580:
+                break
+            extras.append(row)
+            chars += len(row) + 10
+        score += min(40, 4 * len(extras))
+    compared = (period(" ".join([excerpt, *extras])).years or period(title).years) if comparison else ()
+    if comparison and not compared:
+        return None
+    return dict(score=score, host=host, title=title, excerpt=excerpt, quality=quality, url=url, focused=focused,
+                **({"compare_years": sorted(compared)} if compared else {}),
+                **({"same_page": extras} if extras else {}),
+                **({"source_excerpt": original} if original != excerpt else {}),
+                **({"source_title": raw_title} if raw_title != title else {}),
+                claim=claim, retrieved_at=page.get("retrieved_at", ""), date_metadata=page.get("date_metadata", {}))
+
+
+def _select(candidates):
+    """整句去重并保留互相抵触的两项，避免同一数值的多个转载挤掉另一种来源。"""
+    hosts, texts, ranked = set(), set(), []
+    for item in sorted(candidates, key=lambda row: -row["score"]):
+        years = tuple(item.get("compare_years", ()))
+        fingerprint = re.sub(r"\s+", "", _fold(item["excerpt"])), years
+        host = item["host"], years
+        if fingerprint in texts or host in hosts:
+            continue
+        texts.add(fingerprint)
+        hosts.add(host)
+        ranked.append(item)
+    if ranked and ranked[0].get("compare_years"):
+        # 各年先保留一条，不让三个转载同一年资料的来源挤掉比较的另一边。
+        covered, first, rest = set(), [], []
+        for item in ranked:
+            years = set(item.get("compare_years", ()))
+            (rest if years <= covered else first).append(item)
+            covered.update(years)
+        ranked = first + rest
+    if pair := _dispute(ranked):
+        ranked = [*pair, *(row for row in ranked if row not in pair)]
+    return tuple(dict(item, id=i) for i, item in enumerate(ranked[:3], 1))
+
+
+def claims_disagree(left, right):
+    """比较两条同口径结论。相差不足万分之一、仅舍去不足一米零头的距离允许精度差别。"""
+    if not left or not right or left == right:
+        return False
+    kind, _, a = left.partition("=")
+    other, _, b = right.partition("=")
+    if not a or not b or not kind or kind != other:
+        return False
+    if kind == "距离":
+        try:
+            lo, hi = sorted((float(a), float(b)))
+            if lo == int(hi) and hi - lo < abs(hi) * .0001:
+                return False
+        except (ValueError, OverflowError):
+            return False
+    return True
+
+
+def _dispute(ranked):
+    """只处理已验证对象的相互矛盾结论，未对焦的资料保留给模型。"""
+    for index, left in enumerate(ranked):
+        if left.get("focused") and left.get("claim"):
+            for right in ranked[index + 1:]:
+                if right.get("focused") and claims_disagree(left["claim"], right.get("claim")):
+                    return (left, right)
+    return ()
+
+
+def research(query, *, client=None, should_stop=None, attempts=2):
+    """至多两次只查公开问题。仅在已有两处可用正文并且没有分歧时提前返回。"""
+    if not safe_query(query) or not safe_query(query := absolute_query(query)):
+        raise SearchError("请把公开问题和私人资料分开。")
+    client = client or WebSearchClient(timeout=12)
+    selected, requests, stamp = [], [], ""
+    focus = _focus(query)
+    start = time.monotonic()
+    for word in _queries(query, focus, attempts):
+        check_search_cancelled(should_stop)
+        if not word or word in requests or time.monotonic() - start > 16:
+            break
+        requests.append(word)
+        try:
+            data = client.search(word, should_stop=should_stop)
+        except SearchCancelled:
+            raise
+        except (SearchError, OSError, TimeoutError):
+            continue
+        check_search_cancelled(should_stop)
+        stamp = stamp or data.get("retrieved_at", "")
+        for item in data.get("results", [])[:5]:
+            check_search_cancelled(should_stop)
+            if ranked := _rank(focus, item):
+                selected.append(ranked)
+        entries = _select(selected)
+        if focus.period and any(row["host"].endswith(_OFFICIAL) and row["quality"] == "正文"
+                                and row["focused"] and (not focus.schedule or row.get("same_page"))
+                                for row in entries) and not _dispute(entries):
+            break
+        if not Digest(entries, (), stamp).conflict and sum(
+                row["focused"] and row["quality"] == "正文" and bool(_spoken(row["excerpt"], "正文"))
+                for row in entries) >= 2:
+            break
+    check_search_cancelled(should_stop)
+    entries = _select(selected)
+    if focus.national:
+        # 查全国安排时，有原发布机关的多项正文就使用原文，避免转载页的考勤举例混进日程。
+        originals = tuple(row for row in entries if row["host"] in {"www.gov.cn", "gov.cn"}
+                          and row.get("same_page") and row["quality"] == "正文" and row["focused"])
+        if originals and not _dispute(entries):
+            entries = originals
+    return Digest(entries, tuple(requests), stamp)

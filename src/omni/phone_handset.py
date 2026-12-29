@@ -41,7 +41,7 @@ class CameraBar:
     def queries(self):
         """同时保留不带颜色的竞争图集，避免偏色把候选限制在一个版本。"""
         if self.tone == "银":
-            return _BAR, "iPhone Pro 银色 一体 同色背板"
+            return _BAR, "iPhone Pro 相机平台"
         if self.tone in _COLORS:
             return f"iPhone Pro {_COLORS[self.tone]} 背面 实拍", _BAR
         return _BAR, "iPhone Pro 相机平台"
@@ -168,6 +168,14 @@ def refinement(bar, pages):
     if not available:
         return ""
     family = max(available, key=lambda name: (len(tints.get(name, ())), len(sites[name])))
+    if bar.tone == "银" and len(sites[family]) >= 4:
+        # 银色多代外形近似。图库已有大量同代图时，用原第三页配额交叉核对收录较少的相邻代。
+        # 仍须两家独立公开站点明确给出该代号，不凭代数推测未出现的新款。
+        alternatives = [name for name in available
+                        if abs(int(name.split()[1]) - int(family.split()[1])) == 1
+                        and len(sites[name]) * 2 <= len(sites[family])]
+        if len(alternatives) == 1:
+            family, = alternatives
     if bar.tone in _COLORS:
         return f"{family} {_COLORS[bar.tone]} 实拍"
     return f"{family} 背面 实拍"

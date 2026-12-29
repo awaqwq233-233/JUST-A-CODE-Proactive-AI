@@ -218,6 +218,7 @@ def test_installer_mirror_failure_falls_back_without_disabling_tls(tmp_path, mon
     monkeypatch.setattr(installer.platform, "mac_ver", lambda: ("26.0", (), "arm64"))
     monkeypatch.setattr(installer, "PROJECT_ROOT", str(tmp_path))
     monkeypatch.setattr(installer.os.path, "exists", lambda path: True)
+    monkeypatch.setattr(installer.os.path, "isfile", lambda path: path == installer.gateway_python())
     calls = []
     agent = []
     monkeypatch.setattr(installer, "install_agent", lambda **kwargs: agent.append(kwargs))
@@ -232,7 +233,8 @@ def test_installer_mirror_failure_falls_back_without_disabling_tls(tmp_path, mon
     monkeypatch.setattr(installer, "run_cmd", command)
     assert installer.step_m0(SimpleNamespace(mirror=None, no_mirror=False, dry_run=False,
         skip_transcription_model=True, whisper_model_dir=str(tmp_path / "external-whisper"))) is True
-    assert calls[-3][-1] == installer.OFFICIAL_PIP_INDEX
+    assert calls[-4][-1] == installer.OFFICIAL_PIP_INDEX
+    assert calls[-3] == [installer.gateway_python(), "-I", "-B", str(tmp_path / "src" / "omni" / "phone_decoder.py"), "--check"]
     assert "PySide6" in calls[-2][-1] and "GatewayClient" in calls[-2][-1]
     assert "reference_wav()" in calls[-2][-1] and "BailianConfig.load" not in calls[-2][-1]
     assert calls[-1][-1].endswith("prepare_macos.py")
@@ -242,19 +244,26 @@ def test_installer_mirror_failure_falls_back_without_disabling_tls(tmp_path, mon
     assert memory == [{"mirror": installer.DEFAULT_PIP_INDEX}]
 
 
-def test_installer_rejects_dependency_import_failure(tmp_path, monkeypatch):
-    """pip 成功但 GUI/客户端无法导入时，安装结果必须失败。"""
+@pytest.mark.parametrize("fault", ["decoder", "imports"])
+def test_installer_rejects_dependency_import_failure(tmp_path, monkeypatch, fault):
+    """pip 成功但解码器或 GUI/客户端自检失败时，安装必须到此为止。"""
     monkeypatch.setattr(installer, "PROJECT_ROOT", str(tmp_path))
     monkeypatch.setattr(installer.os.path, "exists", lambda path: True)
+    monkeypatch.setattr(installer.os.path, "isfile", lambda path: path == installer.gateway_python())
     calls = []
 
     def command(arguments, **kwargs):
         """模拟版本正确、安装成功，但导入自检失败。"""
         calls.append(arguments)
-        return SimpleNamespace(stdout="3.11\n", stderr="missing dependency", returncode=1 if len(calls) == 3 else 0)
+        step = 3 if fault == "decoder" else 4
+        return SimpleNamespace(stdout="3.11\n", stderr="missing dependency", returncode=int(len(calls) == step))
 
     monkeypatch.setattr(installer, "run_cmd", command)
     assert installer.step_m0(SimpleNamespace(mirror=None, no_mirror=False, dry_run=False)) is False
+    assert calls[2][-1] == "--check"
+    assert len(calls) == (3 if fault == "decoder" else 4)
+    if fault == "imports":
+        assert "GatewayClient" in calls[-1][-1]
 
 
 def test_gui_lifecycle_events_are_opt_in_and_machine_readable(capsys):

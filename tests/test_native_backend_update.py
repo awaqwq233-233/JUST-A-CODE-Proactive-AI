@@ -61,6 +61,19 @@ def test_unknown_changes_and_wrong_revision_are_preserved(checkout):
     assert source.read_text() == 'user change\n'
 
 
+@pytest.mark.parametrize('working', ['old-approved\n', 'base\n'])
+def test_staged_user_change_is_preserved_even_when_worktree_matches_lock(checkout, working):
+    """旧补丁和空工作树都不能掩盖已暂存的用户改动。"""
+    repo, source, lock, _ = checkout
+    source.write_text('staged user edit\n')
+    updater.git(repo, 'add', 'source.cpp')
+    source.write_text(working)
+    with pytest.raises(ValueError, match='已暂存'):
+        updater.update_engine(repo, lock)
+    assert updater.git(repo, 'show', ':source.cpp') == 'staged user edit\n'
+    assert source.read_text() == working
+
+
 def test_failed_new_patch_restores_approved_previous_diff(checkout, monkeypatch):
     """旧补丁反向移除后发生新补丁失败，必须恢复旧源码和原始 diff。"""
     repo, source, lock, patch = checkout

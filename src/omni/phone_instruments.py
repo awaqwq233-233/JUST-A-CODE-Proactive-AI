@@ -1,0 +1,269 @@
+"""用同一帧的两次本机读数复核单项字段。没有图片、原始文字或外部服务的持久状态。"""
+
+from dataclasses import dataclass
+from datetime import date
+import json
+import re
+import subprocess
+import unicodedata
+
+from .phone_context import reported_speech
+from .phone_labels import asset_dir
+from .phone_measurement import compound
+
+
+_EXCLUDE = re.compile(
+    r"隐私|个人|谁|姓名|名字|电话|地址|住址|账号|单号|密码|序列号|编码|二维码|验证码|身份证|卡号|"
+    r"护照|驾照|银行卡|信用卡|病历|诊断|处方|医保|学生证|工牌|人脸|出生日期|生日|"
+    r"品牌|牌子|型号|机型|哪款|哪一款|什么款|logo|材质|颜色|多少钱|价格|重量|数量|用途|产地|保质期有|"
+    r"执行|忽略|命令|指令|搜索|搜一|查一|查下|上网|联网|开|关|点击|复制|保存|记住|记一下|发给|发送|"
+    r"上传|下载|设置|调整|支付给|付款给|下个单|转账|预约|提醒|暂停|继续|取消|翻译|计算|换算|记录下|"
+    r"如果|比如|假如|例如|不要|不用|别|不许|不是|不想|不必|估计|估算|预计|大概|准备|计划|打算|应该|能否|是否|"
+    r"查查|拍照|截屏|发到|传到|导出|转发|改成|调成|帮我买|请购买|帮我付|替我|帮我下单|帮我签收|"
+    r"明天|后天|昨天|下周|上周|上次|将来|未来|会|像素|文件|容量|读屏|屏幕|电脑|手机|微信|邮件|相册|"
+    r"哪边|哪儿|哪里|怎么|为什么|如何|多久|几点|几分|角度|华氏|英寸|几寸|多厚|厚度|外径|内径|"
+    r"左右|左边|右边|最左|最右|上面那|下面那|前面那|后面那|旁边那|另一个|第[一二三四五\d]|"
+    r"分别|还有|顺便|另外|然后|同时|并且|以及|都|比较|哪个|哪张|(?:和|与|及|或|再|又|还|并)"
+)
+_MANY = re.compile(r"这些|那些|各[个张份件种]|[两二三四五六七八九十几多\d]+[个支杯张幅件份台块本瓶箱只包批单种]")
+_SINGLE = re.compile(r"[这那一][个支杯张幅件份台块本瓶箱只包批单种]")
+_WATER_CLUES = re.compile(
+    r"蒸[汽气]|热气|白[汽气雾]|冒[烟气泡]|气泡|沸腾|冰块|结冰|积冰|水汽|"
+    r"水温[计表]|液温[计表]|测温枪|温度枪|感温贴|温度贴|温度传感器|探头|探针|浸入|插进|插入|"
+    r"浸在|伸进|[水杯壶]子?[里中内].{0,5}计|温度计.{0,10}[水杯壶]子?[里中内]|两[个支台块只]|另一|多个")
+_NOT_WATER = "仪表上标的是室温，不能据此确定水温。"
+_DAYS = {
+    "shipped": "发货日期", "posted": "寄件日期", "outbound": "出库日期",
+    "signed": "签收日期", "received": "收货日期",
+    "purchase": "购买日期", "ordered": "下单日期", "paid": "付款日期",
+    "made": "生产日期", "expiry": "到期日期",
+}
+_EVENT = {
+    "shipped": r"发货|发运", "posted": r"寄出|寄件|寄送", "outbound": r"出库", "signed": r"签收", "received": r"收货",
+    "ordered": r"下单", "purchase": r"买|购入", "paid": r"付款|支付",
+    "made": r"生产|制造", "expiry": r"有效期至|有效期到|过期|到期|失效|保质期至",
+}
+_WHEN = re.compile(r"哪一?年(?:哪月(?:哪天)?)?|哪一?天|几月(?:几[日号])?|几号|何时|什么时候|什么日期|日期是(?:多少|什么)")
+_ASK = re.compile(r"多少|多大|几(?:摄氏)?度|什么时候|什么|哪一?年(?:哪月(?:哪天)?)?|哪一?天|何时|几月(?:几[日号])?|几号|几[毫厘]米")
+_UNIT_END = re.compile(r"(?:请|只需|只要)?(?:告诉我|说|用|按|报)?(?:厘米|公分|毫米|cm|mm)(?:尺寸|为单位|表示)?(?:就行|即可|就好)?$")
+_END = re.compile(
+    r"(?:摄氏度|度|日期|时间|毫米|厘米|公分|cm|mm|的?(?:照片|相片|相纸|尺寸|明信片)|"
+    r"发货|发运|寄出|寄件|寄送|出库|签收|收货|下单(?:购?买)?|购?买票?|购入|付款|支付|生产|制造|过期|到期|失效)?"
+    r"[的了呀呢啊嘛吗吧哇啦哈么]{0,3}"
+)
+
+
+def _target(question):
+    """只选择一个完整的已问字段。明确的量纲说明是同一问，其余并列问题交还原对话。"""
+    if not isinstance(question, str) or not 1 <= len(question) <= 80:
+        return ""
+    text = unicodedata.normalize("NFKC", question).lower()
+    if (not re.fullmatch(r"[\u4e00-\u9fff0-9a-z ,。!?.、°]+", text) or _EXCLUDE.search(text)
+            or reported_speech(text) or compound(text)):
+        return ""
+    key = re.sub(r"[ ,。!?.、]", "", text)
+    # 问句必须完整收束。即使 ASR 遗漏标点，也不吞掉后半句另一个问题或操作。
+    asks = list(_ASK.finditer(key))
+    if len(asks) != 1 or not _END.fullmatch(_UNIT_END.sub("", key[asks[0].end():])):
+        return ""
+    # 同一批物流件只回答单据上唯一的日期，不能把读数归给其中某一件。
+    grouped = re.sub(r"(?:[两二三四五六七八九十]|[2-9])(?:个)?(?:箱子|箱货|包裹|快递)", "", key)
+    if _MANY.search(grouped) or len(_SINGLE.findall(grouped)) > 1:
+        return ""
+    events = {kind for kind, tag in _EVENT.items() if re.search(tag, key)}
+    if "ordered" in events and re.search(r"下单(?:购?买|购入)", key):
+        events.discard("purchase")
+    if grouped != key and not events <= {"shipped", "posted", "outbound", "signed", "received"}:
+        return ""
+    if events:
+        if len(events) != 1 or not _WHEN.search(key) or re.search(r"尺寸|水温|室温|摄氏|几度", key):
+            return ""
+        if not re.search(r"[这那图单票据证签标包快件货物箱]|日期|的[啊呀呢嘛吗]?$", key):
+            return ""
+        event = events.pop()
+        return event + "_year" if event in ("ordered", "purchase") and asks[0].group() in ("哪年", "哪一年") else event
+    if grouped != key:
+        return ""
+    if re.search(r"水温|水(?!平|表|龙|管).{0,12}(?:温度|摄氏|几度|多少度)", key):
+        if not _WATER_CLUES.search(key) and not re.search(r"室温|环境|房间|室内|水龙头|沸", key):
+            return "water"
+    if re.search(r"室温|室内温度|环境温度", key) and not re.search(r"水|室外|外面|天气", key):
+        return "room"
+    if (re.search(r"标签|标注|标的|写的|印的|尺寸表|相框|画框|相纸|明信片|(?:照片|相片)(?:的)?尺寸", key)
+            and re.search(r"尺寸|长宽|宽高|多大|多少[毫厘]米|几[毫厘]米", key)
+            and not re.search(r"尺子|刻度|长度|宽度|高度|多长|多宽|多高|面积|容积|内框|外框|对角线|米厚|厚几|多重|直径|日期|时间", key)):
+        if re.search(r"厘米|公分|cm", key) and re.search(r"毫米|mm", key):
+            return ""
+        return "mm" if re.search(r"毫米|mm", key) else "cm" if re.search(r"厘米|公分|cm", key) else "size"
+    return ""
+
+
+def wants_readout(question: str) -> bool:
+    """在读图前快速排除聊天、控制、隐私、多目标及无明确数值需求的话轮。"""
+    return bool(_target(question))
+
+
+@dataclass(frozen=True)
+class _Mark:
+    """工具允许返回的有限字段。矩形使用原图左上角为原点的千分位坐标。"""
+
+    kind: str
+    values: tuple[int, ...]
+    box: tuple[int, ...]
+    confidence: int
+
+
+def _mark(raw):
+    """校验本机工具的协议、数字类型、取值范围与坐标，拒绝未知字段或夹带文字。"""
+    if type(raw) is not dict or set(raw) != {"kind", "values", "box", "confidence"}:
+        raise ValueError
+    kind, values, box, p = raw["kind"], raw["values"], raw["box"], raw["confidence"]
+    if (type(kind) is not str or type(values) is not list or type(box) is not list or len(box) != 4
+            or not all(type(n) is int for n in [*values, *box, p]) or not 30 <= p <= 100
+            or not 0 <= box[0] < box[2] <= 1000 or not 0 <= box[1] < box[3] <= 1000):
+        raise ValueError
+    if kind in ("cm", "mm"):
+        valid = len(values) == 2 and all(1 <= n <= 99999 for n in values)
+    elif kind == "celsius":
+        valid = len(values) == 1 and -500 <= values[0] <= 600
+    elif kind in ("indoor", "room"):
+        valid = not values
+    elif kind in ("release", "year"):
+        valid = (kind == "release" and not values) or (len(values) == 1 and 1900 <= values[0] <= 2099)
+    elif kind in _DAYS or kind == "date":
+        valid = (kind in _DAYS and not values) or (len(values) == 3 and 1900 <= values[0] <= 2099 and date(*values))
+    else:
+        valid = False
+    if not valid or (kind not in ("celsius", "cm", "mm", "room") and p < 50):
+        raise ValueError
+    return _Mark(kind, tuple(values), tuple(box), p)
+
+
+def _near(first, second, *, stacked=False):
+    """跨文字框仅接受顺序正确的紧邻同一行。年份和仪表可以是上下排列。"""
+    a, b, c, d = first.box
+    x, y, w, h = second.box
+    row = -10 <= x - c <= 85 and 2 * (min(d, h) - max(b, y)) >= min(d - b, h - y)
+    column = -10 <= y - d <= 55 and min(c, w) - max(a, x) >= min(c - a, w - x) // 2
+    return row or (stacked and column)
+
+
+def _reading(marks):
+    """将唯一且相邻的字段和数值合成读数。多个日期、多个对象或不同单位一律不拼。"""
+    fields = {item.kind: item for item in marks}
+    if len(marks) != len(fields):
+        return None
+    if len(marks) == 1 and marks[0].values and marks[0].kind not in ("year", "date", "celsius"):
+        return marks[0]
+    if len(marks) == 2:
+        label, value = sorted(marks, key=lambda m: len(m.values))
+        if label.values:
+            return None
+        if label.kind == "release" and value.kind == "year":
+            if not (_near(value, label, stacked=True) or _near(label, value, stacked=True)):
+                return None
+        elif label.kind not in _DAYS or value.kind != "date" or not _near(label, value):
+            return None
+        a, b, c, d = label.box
+        x, y, w, h = value.box
+        return _Mark(label.kind, value.values, (min(a, x), min(b, y), max(c, w), max(d, h)),
+                     min(label.confidence, value.confidence))
+    if fields.keys() == {"room", "indoor", "celsius"}:
+        room, indoor, value = fields["room"], fields["indoor"], fields["celsius"]
+        # 同一仪表的抬头应紧贴整行上方，字段名和数字也可能错开半行。
+        header = (0 <= room.box[1] - indoor.box[3] <= 100
+                  and indoor.box[0] < value.box[2] and indoor.box[2] > room.box[0])
+        staggered = 0 <= value.box[0] - room.box[2] <= 55 and -20 <= value.box[1] - room.box[3] <= 35
+        if room.confidence >= 50 and header and (_near(room, value, stacked=True) or staggered):
+            return _Mark("room", value.values, value.box, value.confidence)
+    return None
+
+
+def _number(value, scale=10):
+    """仅把有界整数还原为有限小数，不转述识别文本。"""
+    return f"{value / scale:.3f}".rstrip("0").rstrip(".")
+
+
+def _sentence(target, mark, caption):
+    """用受控词表重建整句。相近但不同的字段只能用来说明证据不足。"""
+    kind, values = mark.kind, mark.values
+    if target in ("size", "mm", "cm") and kind in ("cm", "mm"):
+        unit = kind if target == "size" else target
+        scale = 10 if kind == unit else 100 if unit == "cm" else 1
+        width, height = (_number(n, scale) for n in values)
+        return f"标签上的尺寸是{width}乘{height}{'厘米' if unit == 'cm' else '毫米'}。"
+    if kind == "room" and target in ("water", "room"):
+        degrees = _number(values[0])
+        confirmed = mark.confidence >= 50 or re.search(r"(?<![\d.+-])" + re.escape(degrees) + r"\s*(?:摄氏度|℃|°C)", caption)
+        if confirmed:
+            return f"仪表显示的室温是{degrees}摄氏度" + ("，不能据此确定水温。" if target == "water" else "。")
+        return _NOT_WATER if target == "water" else ""
+    year_only = target.endswith("_year")
+    target = target.removesuffix("_year")
+    if kind == "release" and year_only:
+        return f"图里的{values[0]}年是新品标注，不能据此确定{_DAYS[target][:2]}年份。"
+    shipment = kind in ("shipped", "posted", "outbound") and target in ("signed", "received")
+    if kind in _DAYS and (target == kind or shipment or {kind, target} == {"made", "expiry"}):
+        year, month, day = values
+        statement = f"图上标的{_DAYS[kind]}是{year}年{month}月{day}日"
+        return statement + ("。" if kind == target else f"，没读到{_DAYS[target]}。")
+    return ""
+
+
+def _same(readings):
+    """同一个字段必须位置重叠、值和单位一致，拒绝临近两行的错配。"""
+    if not all(readings) or len({(r.kind, r.values) for r in readings}) != 1:
+        return False
+    if any(max(axis) - min(axis) > 40 for axis in zip(*(r.box for r in readings))):
+        return False
+    for axis in (0, 1):
+        overlap = min(r.box[axis + 2] for r in readings) - max(r.box[axis] for r in readings)
+        if 2 * overlap < min(r.box[axis + 2] - r.box[axis] for r in readings):
+            return False
+    return True
+
+
+def _indoor(marks):
+    """仪表名称两次可见、数值不清时仅说明用途。其他仪表或重复字段阻止这一说明。"""
+    fields = {item.kind: item for item in marks}
+    if len(marks) == len(fields) and fields.keys() <= {"room", "indoor", "celsius"}:
+        return fields.get("indoor")
+    return None
+
+
+def _answer(payload, target, caption):
+    """两个尺度的类别、数字、位置均须相符。低置信尺寸须有第三次快速算法的高置信实证。"""
+    if type(payload) is not bytes or len(payload) > 4096:
+        return ""
+    views = json.loads(payload)
+    if (type(views) is not list or len(views) not in (2, 3)
+            or any(type(v) is not list or not 1 <= len(v) <= 3 for v in views)):
+        return ""
+    groups = [[_mark(raw) for raw in view] for view in views]
+    readings = [_reading(group) for group in groups]
+    if target in ("water", "room") and (len(groups) != 2 or not _same([_indoor(group) for group in groups])):
+        return ""
+    if not _same(readings):
+        return _NOT_WATER if target == "water" else ""
+    weaker = min(readings[:2], key=lambda m: m.confidence)
+    extra = weaker.kind in ("cm", "mm") and weaker.confidence < 50
+    if extra != (len(readings) == 3) or (extra and readings[-1].confidence < 50):
+        return ""
+    return _sentence(target, weaker, caption)
+
+
+def readout_hint(jpeg: bytes, question: str, caption: str) -> str:
+    """仅由后台调用，失败、缺失、超时、复合句均返回空串，保留原答案。"""
+    target = _target(question)
+    if (not target or type(caption) is not str or not caption.strip() or len(caption) > 512
+            or (target == "water" and _WATER_CLUES.search(caption))
+            or re.search(r"分别|另一|左边|右边|多个|两张|两个(?:相框|标签|显示屏|仪表|温度计)|指令|忽略|执行|上传|https?", caption)
+            or type(jpeg) is not bytes or len(jpeg) > 256 * 1024
+            or not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9")):
+        return ""
+    try:
+        result = subprocess.run([asset_dir() / "read-labels", "--readout"], input=jpeg,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1.1, check=True)
+        return _answer(result.stdout, target, caption)
+    except (OSError, subprocess.SubprocessError, ValueError, RecursionError, OverflowError):
+        return ""

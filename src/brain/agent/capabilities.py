@@ -2,10 +2,11 @@
 from dataclasses import dataclass
 import json
 import re
+import unicodedata
 
 from .assistant import schema, text_spec
 from .boundary import AgentRefused
-from .office_output import xlsx_bytes, docx_bytes
+from .office_output import table_artifact, docx_bytes
 from .table_tools import checked_rows, load_tables, transform
 
 
@@ -34,8 +35,8 @@ CAPABILITIES = (
                {'source': text_spec(), 'table': text_spec()}, 'authorized_sources', 'read', 'rectangular_rows'),
     Capability('transform_table', '程序数据运算，operation_json严格JSON。分组示例：{"op":"group","fields":["负责人"],"aggregate":"sum","value_field":"工时","result_field":"总工时"}。其他op：select/dedupe用fields；sort用fields/numeric/descending；convert用fields/type(number/text/date)；filter用field/operator(eq/ne/contains/gt/ge/lt/le/empty/not_empty)/value；join用fields和other表ID。其余other为空。',
                {'source': text_spec(), 'operation_json': text_spec(), 'other': text_spec()}, 'task_data', 'pure', 'computed_rows'),
-    Capability('export_table', '将数据表ID完整导出XLSX，程序传递全部行，不需模型逐行重写。',
-               {'source': text_spec(), 'name': text_spec()}, 'new_artifacts', 'private_draft', 'xlsx_rows_match'),
+    Capability('export_table', '将数据表 ID 的全部行原样导出到 .xlsx 或 .csv，不要逐行重抄。CSV 含 UTF-8 BOM，公式按文字保存。',
+               {'source': text_spec(), 'name': text_spec()}, 'new_artifacts', 'private_draft', 'table_rows_match'),
     Capability('write_document', '生成可编辑中文Word报告，paragraphs_json为正文字符串数组。',
                {'name': text_spec(), 'title': text_spec(), 'paragraphs_json': text_spec()}, 'new_artifacts', 'private_draft', 'docx_readable'),
     Capability('validate_result', '按任务验收要求检查当前产物与引用；返回需修正项，不结束任务。',
@@ -49,11 +50,11 @@ REGISTRY = {capability.name: capability for capability in CAPABILITIES}
 def extension_schemas(tools):
     """按资料和任务域开放能力，私有任务无公网入口，表格和文档能力按需加载。"""
     selected = ['find_source', 'validate_result']
-    task = tools.task
-    if (re.search(r'表|数据|统计|去重|筛选|排序|汇总|Excel|xlsx|csv|CSV', task)
+    task = unicodedata.normalize('NFKC', tools.task).casefold().replace(' ', '')
+    if (re.search(r'表|数据|统计|去重|筛选|排序|汇总|excel|xlsx|csv', task)
             or any(path.suffix.lower() in {'.csv', '.tsv', '.json', '.xlsx', '.docx'} for path in tools.materials.paths.values())):
         selected += ['load_table', 'transform_table', 'export_table']
-    if re.search(r'Word|word|docx|文档|报告', task):
+    if re.search(r'word|docx|文档|报告|味的', task):
         selected += ['write_document']
     if tools.allow_web:
         selected += ['read_web_page']
@@ -125,7 +126,8 @@ def execute_extension(tools, name, args):
         if 'table' not in source:
             raise AgentRefused('导出对象须为数据表ID')
         table = source['table']
-        result = tools._stage(args['name'], xlsx_bytes([table['headers']] + table['rows']), 'xlsx')
+        data, extension = table_artifact(args['name'], [table['headers']] + table['rows'])
+        result = tools._stage(args['name'], data, extension)
         tools.record.setdefault('artifact_sources', {})[args['name']] = args['source']
         return {**result, 'row_count': len(table['rows']), 'columns': table['headers']}
     if name == 'write_document':
@@ -139,16 +141,28 @@ def execute_extension(tools, name, args):
         source = tools.materials.sources[args['source']]
         if source['provenance']['kind'] != 'web':
             raise AgentRefused('只能继续读取实际搜索返回的网页')
-        data = json.loads(source['text'])
-        item = next((r for r in data.get('results', []) if r['id'] == args['result_id']), None)
+        results = source['provenance'].get('results')
+        if results is None:
+            results = json.loads(source['text']).get('results', [])
+        item = next((r for r in results if r['id'] == args['result_id']), None)
         if item is None:
             raise AgentRefused('搜索结果编号不存在')
         from src.tools.web_search import WebSearchClient
         client = tools.search_client or WebSearchClient()
         page = client.read_page(item['url'], tools.should_stop)
-        identifier = tools.materials.add(page.get('title') or item['title'], page['text'],
+        title, content = page.get('title') or item['title'], page['text']
+        restricted = source['provenance'].get('period_query')
+        if restricted:
+            from src.tools.phone_research import dated_page
+            from src.tools.search_period import subject_title
+            title = subject_title(title)
+            content = dated_page(restricted, title, content, page['truncated'])
+            if not content:
+                raise AgentRefused('此页没有与所查时段相符的完整正文，请换用同一时段的其他来源')
+        identifier = tools.materials.add(title, content,
                                         {'kind': 'web_page', 'url': page['url'], 'retrieved_at': page['retrieved_at'],
                                          'date_metadata': page.get('date_metadata', {}), 'inputs': [args['source']],
+                                         **({'period_query': restricted} if restricted else {}),
                                          'truncated': page['truncated']})
         return tools._read(identifier)
     raise AgentRefused('工具未注册')

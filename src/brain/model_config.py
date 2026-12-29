@@ -1,5 +1,6 @@
 """直连客户端和独立 Harness 共用的精确模型标识与预算，无第三方依赖。"""
 import os
+import re
 
 MODEL = "qwen/qwen4-35b-a3b"
 BAILIAN_35B = "qwen4-35b-a3b"
@@ -8,6 +9,13 @@ CLOUD_MODELS = (BAILIAN_35B, BAILIAN_MAX)
 BRAIN_LABELS = {MODEL: "本地 35B", BAILIAN_35B: "云端 35B", BAILIAN_MAX: "云端 Max"}
 CONTEXT_LIMIT = 15000
 REASONING_EFFORTS = {"off": "none", "low": "low", "high": "high", "xhigh": "xhigh"}
+
+
+def local_endpoint(url):
+    """客户端和工作台只接受同一种回环地址，杜绝凭据、特殊路径、控制字符或无效端口。"""
+    address = isinstance(url, str) and re.fullmatch(
+        r"http://(?:127\.0\.0\.1|localhost|\[::1\])(?::([0-9]{1,5}))?/?", url, re.ASCII | re.I)
+    return bool(address and 1 <= int(address.group(1) or "80") <= 65535)
 
 
 def reasoning_effort():

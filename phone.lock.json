@@ -1,6 +1,6 @@
 {
   "bundle": "scrcpy-macos-aarch64-v5.0.1",
-  "label_reader_sha256": "d7bb3197c3db061c0e02ccffa27184c7249914a9371ef5f003718ff3dacd669c",
+  "label_reader_sha256": "a2fb6126781e5fbab29904cfd642ad109ba69efd1c516f885141f23d46308f16",
   "url": "https://github.com/Genymobile/scrcpy/releases/download/v5.0.1/scrcpy-macos-aarch64-v5.0.1.tar.gz",
   "sha256": "33611e51977a8289e2e124b220f727895181ef2eb9060e0987a4dc2db9cf0d6b",
   "playback_vad": {

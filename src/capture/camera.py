@@ -1,129 +1,61 @@
-import cv2
+"""独立摄像头排障。仅预览指定的本机摄像头，不保存图像、不推流，按 Q 或 Esc 退出。"""
+
+import argparse
 import time
-import platform
 
-PLATFORM = platform.system()
-IS_WINDOWS = PLATFORM == 'Windows'
-IS_MACOS = PLATFORM == 'Darwin'
-IS_LINUX = PLATFORM == 'Linux'
 
-class Camera:
-    """
-    摄像头管理类
-    负责视频流的采集、帧获取和资源释放。
-    兼容 Windows / macOS / Linux 平台（OpenCV VideoCapture 自动选择后端）。
-    """
-    def __init__(self, camera_id=None, width=1280, height=720):
-        """
-        初始化摄像头
-        
-        Args:
-            camera_id (int, optional): 摄像头设备ID，None 表示自动检测系统默认摄像头
-            width (int): 期望的视频宽度
-            height (int): 期望的视频高度
-        """
-        self.camera_id = camera_id
-        self.width = width
-        self.height = height
-        self.cap = None
-        self.is_running = False
-    
-    @staticmethod
-    def find_default_camera():
-        """
-        自动检测系统默认摄像头
-        
-        Returns:
-            int: 找到的可用摄像头 ID，如果未找到返回 0
-        """
-        # 尝试从 ID 0 开始检测，最多检测 5 个摄像头
-        for test_id in range(5):
-            cap = cv2.VideoCapture(test_id)
-            if cap.isOpened():
-                cap.release()
-                return test_id
-        return 0
+def diagnose(camera: int) -> int:
+    """只尝试选定设备。首次授权可能延迟生效，打开失败时释放设备后重试一次。"""
+    import cv2
 
-    def start(self):
-        """
-        启动摄像头
+    title = "J.A.C. Camera"
+    for attempt in range(2):
+        capture = cv2.VideoCapture(camera)
+        visible = False
+        try:
+            if capture.isOpened():
+                capture.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                capture.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                print(f"正在预览摄像头 {camera}，按 Q 或 Esc 退出。")
+                while True:
+                    ok, frame = capture.read()
+                    if not ok or frame is None or not frame.size:
+                        print("摄像头未返回有效画面，请检查设备连接或是否被占用。")
+                        return 1
+                    cv2.imshow(title, frame)
+                    visible = True
+                    if cv2.waitKey(1) & 0xFF in (ord("q"), ord("Q"), 27):
+                        return 0
+                    if cv2.getWindowProperty(title, cv2.WND_PROP_VISIBLE) < 1:
+                        return 0
+        finally:
+            capture.release()
+            if visible:
+                cv2.destroyAllWindows()
+        if attempt == 0:
+            print("摄像头暂未就绪，请检查系统授权。两秒后重试同一设备。")
+            time.sleep(2)
+    print("未能打开摄像头，请检查设备编号、系统权限或占用状态。")
+    return 1
 
-        兼容 macOS 摄像头授权弹窗的时序：首次打开常因权限尚未授予而失败，
-        这里在失败后等待 2 秒重试一次（权限弹窗点允许后设备即可用）。
-        """
-        # 自动检测默认摄像头（如果未指定）
-        if self.camera_id is None:
-            print("[系统] 正在自动检测默认摄像头...")
-            self.camera_id = self.find_default_camera()
-            print(f"[系统] 使用摄像头 ID: {self.camera_id}")
 
-        last_err = ""
-        for attempt in range(2):
-            print(f"[系统] 正在尝试打开摄像头 (ID: {self.camera_id})... (尝试 {attempt + 1}/2)")
-            self.cap = cv2.VideoCapture(self.camera_id)
-            self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.width)
-            self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.height)
-            self.cap.set(cv2.CAP_PROP_FPS, 30)
+def main(argv: list[str] | None = None) -> int:
+    """先确认本次预览授权，避免参数错误时打开设备或扫描其他摄像头。"""
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--consent-devices", action="store_true", required=True,
+                        help="同意本次本机摄像头预览")
+    parser.add_argument("--camera", type=int, default=0, help="摄像头编号，默认为 0")
+    args = parser.parse_args(argv)
+    if args.camera < 0:
+        parser.error("摄像头编号必须为非负整数")
+    try:
+        return diagnose(args.camera)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"摄像头预览失败。{exc}")
+        return 1
 
-            if self.cap.isOpened():
-                print(f"[系统] 摄像头启动成功。分辨率: {self.width}x{self.height}")
-                self.is_running = True
-                return True
-
-            # 失败：释放后重试（macOS 权限弹窗后设备可能稍后才就绪）
-            if self.cap is not None:
-                self.cap.release()
-                self.cap = None
-            last_err = "无法打开摄像头"
-            if attempt == 0:
-                print("[提示] 摄像头首次打开失败，2 秒后自动重试（若 macOS 弹出摄像头权限请求，请点「允许」）。")
-                time.sleep(2)
-
-        print(f"[错误] {last_err}！请检查设备连接。")
-        if IS_MACOS:
-            print("[提示] macOS 用户请确保已授权摄像头访问权限（系统设置 → 隐私与安全性 → 摄像头）")
-        self.is_running = False
-        return False
-
-    def get_frame(self):
-        """
-        读取一帧图像
-        
-        Returns:
-            ret (bool): 读取是否成功
-            frame (numpy.ndarray): 图像数据
-        """
-        if not self.is_running or self.cap is None:
-            return False, None
-        
-        ret, frame = self.cap.read()
-        
-        if not ret:
-            print("[警告] 无法读取视频帧。")
-            return False, None
-            
-        return True, frame
-
-    def stop(self):
-        """
-        释放摄像头资源
-        """
-        if self.cap is not None:
-            self.cap.release()
-            self.is_running = False
-            print("[系统] 摄像头已关闭。")
 
 if __name__ == "__main__":
-    cam = Camera()
-    if cam.start():
-        try:
-            while True:
-                ret, frame = cam.get_frame()
-                if ret:
-                    cv2.imshow("Test Camera", frame)
-                
-                if cv2.waitKey(1) & 0xFF == ord('q'):
-                    break
-        finally:
-            cam.stop()
-            cv2.destroyAllWindows()
+    raise SystemExit(main())

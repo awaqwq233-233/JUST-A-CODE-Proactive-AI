@@ -1,0 +1,320 @@
+"""根据系统实测数据组成语音短答。只允许指定字段，未知值不猜测。"""
+
+from dataclasses import dataclass
+from datetime import datetime
+import os
+import platform
+import re
+import shutil
+import subprocess
+
+from .system_info import get_system_info
+
+_AVAILABLE = re.compile(r"剩|可用|还有|能用|可以用|够用|余量|空余|空着|富余")
+_USED = re.compile(r"占用|用量|已用|用了|占了|使用情况|用掉|用到|占掉")
+_RATE = re.compile(r"占用率|使用率|百分之|占比|用了几成")
+_IDLE = re.compile(r"空闲|余量|还剩|富余")
+_BATTERY = re.compile(r"电池电量：(\d{1,3})%(?:（(放电中|已接入电源，未充电|已接入电源|充电中)）)?")
+_DURATION = re.compile(r"多久|多长时间")
+_PAGES = re.compile(
+    r"^内存：(?:活跃与有线页合计约 \d{1,6}\.\d GiB / )?共 (\d{1,6}\.\d) GiB(?:（不含压缩等类别，macOS）)?"
+    r"，估算可用约 (\d{1,6}\.\d{1,3}) ([GM])iB，其中空闲约 (\d{1,6}\.\d{1,3}) ([GM])iB$", re.M)
+
+
+@dataclass(frozen=True)
+class Reading:
+    """本次查询的简答和可复核原文，原文只留在本机。"""
+
+    answer: str
+    evidence: str
+    status: str
+
+
+@dataclass(frozen=True, repr=False)
+class Sample:
+    """当前连接可短时比较的一个测量值，不保留命令输出、设备名称或用户原话。"""
+
+    field: str
+    label: str
+    value: float
+    percent: bool = False
+
+    def previous(self):
+        """历史问题只复述这次连接的上一项读数，明确不当作当前采样。"""
+        value = f"百分之{self.value:g}" if self.percent else _spoken_size(self.value)
+        return "上次测得的" + self.label.removeprefix("当前").removeprefix("最近一秒") + value + "。"
+
+    def compare(self, previous):
+        """只比较两个同口径的量，百分比相减使用百分点。"""
+        if (self.field, self.label, self.percent) != (previous.field, previous.label, previous.percent):
+            return ""
+        delta = round(self.value - previous.value, 6)
+        if self.percent:
+            current = f"百分之{self.value:g}"
+            change = ("高" if delta > 0 else "低") + f"了{abs(delta):g}个百分点"
+        else:
+            current = _spoken_size(self.value)
+            change = ("多" if delta > 0 else "少") + "了" + _spoken_size(abs(delta))
+        return self.label + current + ("，和上次持平。" if not delta else "，比上次" + change + "。")
+
+
+def _cpu_idle(raw):
+    """只接受系统第二次采样的有效空闲比例，不用平均负载替代占用率。"""
+    match = re.search(r"CPU usage:.*?(?<![\d.-])(\d{1,3}(?:\.\d+)?)% idle", raw)
+    if match and 0 <= float(match[1]) <= 100:
+        return float(match[1])
+    return None
+
+
+def sample(field, question, reading):
+    """从本次实际证据重建可比较的聚合读数。来源缺失时不从播报字符串或模型补值。"""
+    if reading.status != "completed":
+        return None
+    raw = reading.evidence
+    if field == "cpu" and (idle := _cpu_idle(raw)) is not None:
+        if _IDLE.search(question):
+            return Sample(field, "最近一秒CPU空闲约", round(idle), True)
+        return Sample(field, "最近一秒CPU占用约", round(100 - idle), True)
+    if field == "battery" and (battery := _BATTERY.search(raw)) and int(battery[1]) <= 100:
+        return Sample(field, "当前电量", int(battery[1]), True)
+    if field == "memory" and (pages := _memory_estimate(raw)):
+        total, available, free = pages
+        if _RATE.search(question):
+            return Sample(field, "含缓存的内存占用约", round(100 * (total - free) / total, 1), True)
+        if _USED.search(question):
+            return Sample(field, "含缓存的内存占用", total - free)
+        if "空闲" in question:
+            return Sample(field, "空闲内存", free)
+        return Sample(field, "估算可用内存", available)
+    if field == "disk" and (disk := re.fullmatch(r"磁盘字节数 (\d+) (\d+) (\d+)", raw)):
+        total, used, free = map(int, disk.groups())
+        if total > 0 and 0 <= used <= total and 0 <= free <= total:
+            if _USED.search(question):
+                return Sample(field, "数据盘已用", used / 1024**3)
+            return Sample(field, "数据盘可用", free / 1024**3)
+    return None
+
+
+def _performance(raw):
+    """卡顿时只汇报当前负载和估计可用量。短时高占用是线索，不据此宣布具体故障。"""
+    idle, pages = _cpu_idle(raw), _memory_estimate(raw)
+    parts = []
+    if idle is not None:
+        parts.append(f"最近一秒CPU占用约百分之{round(100 - idle)}")
+    if pages:
+        parts.append(f"估算可用内存{_spoken_size(pages[1])}")
+    if not parts:
+        return Reading("这次没读到处理器占用和可用内存，还不能定位卡顿原因。", raw, "no_answer")
+    if idle is not None and idle <= 10:
+        hint = "这一秒处理器较忙，可能拖慢响应。可以稍后再测一次，看是否持续。"
+    elif pages and pages[1] < min(2, pages[0] * .1):
+        hint = "当前估算可用内存较少，可以再看活动监视器里的内存压力。"
+    else:
+        hint = "单次读数还不能定位卡顿原因，可在卡顿时再测一次。"
+    return Reading("，".join(parts) + "。" + hint, raw, "completed" if len(parts) == 2 else "partial")
+
+
+def _runtime(raw, question):
+    """把系统提供的整分钟数说成小时和分钟。目标与充放电方向不一致时不转换另一指标。"""
+    asking_charge = "充" in question
+    raw = next((line for line in raw.splitlines() if line.startswith("电池电量：")), "")
+    match = _BATTERY.match(raw)
+    if not match or int(match[1]) > 100:
+        return Reading("我没读到本机电量和时间预估。", raw, "no_answer")
+    power = _summary("battery", raw, question)
+    if asking_charge and int(match[1]) == 100:
+        return Reading(power + "，已经充满。", raw, "completed")
+    duration = re.fullmatch(r"，预计剩余([1-9]\d{0,3})分钟", raw[match.end():])
+    if not duration or match[2] != ("充电中" if asking_charge else "放电中"):
+        field = "充满时间" if asking_charge else "电池续航时间"
+        return Reading(power + "，系统暂时没有给出" + field + "预估。", raw, "partial")
+    hours, minutes = divmod(int(duration[1]), 60)
+    value = (f"{hours}小时" if hours else "") + (f"{minutes}分钟" if minutes else "")
+    result = f"还需约{value}充满" if asking_charge else f"还能用约{value}"
+    return Reading(f"{power}。系统估计{result}。", raw, "completed")
+
+
+def _load_snapshot(field):
+    """只读 Mac 总览，不收集进程名。CPU 采用相隔一秒的第二个采样，内存可单独立即读取。"""
+    if platform.system() != "Darwin" or field not in {"all", "cpu", "memory"}:
+        return ""
+    samples = 1 if field == "memory" else 2
+    try:
+        value = subprocess.run(
+            ["/usr/bin/top", "-l", str(samples), "-s", "1", "-n", "0"],
+            timeout=4, capture_output=True, env={**os.environ, "LC_ALL": "C"}, text=True,
+            encoding="utf-8", errors="replace", check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    lines = []
+    for key, prefix in (("cpu", "CPU usage:"), ("memory", "PhysMem:")):
+        if field in ("all", key):
+            matching = [line for line in value.splitlines() if line.startswith(prefix)]
+            if len(matching) >= samples:
+                lines.append(matching[-1])
+    return "\n".join(lines)
+
+
+def _memory_estimate(raw):
+    """仅从同一次页统计的数值重建总量、估算可用量和空闲量，统一为 GiB。"""
+    match = _PAGES.search(raw)
+    if not match:
+        return None
+    total = float(match[1])
+    available = float(match[2]) / (1024 if match[3] == "M" else 1)
+    free = float(match[4]) / (1024 if match[5] == "M" else 1)
+    if 0 <= free <= available <= total and total > 0:
+        return total, available, free
+    return None
+
+
+def _spoken_size(value):
+    """可用量不足一 GiB 时改用 MiB 念数，保留真正的零值。"""
+    if not value:
+        return "为零"
+    if value < 1 / 1024:
+        return "不到1M"
+    if value < 1:
+        return f"约{value * 1024:.0f}M"
+    return f"约{value:.1f}G"
+
+
+def _memory_summary(raw, question):
+    """可用量包含非活跃页，算占用率时只减空闲量，避免把缓存重复扣除。"""
+    if sample := _memory_estimate(raw):
+        total, available, free = sample
+        usable = f"估算可用{_spoken_size(available)}"
+        if _RATE.search(question):
+            rate = round((total - free) * 100 / total, 1)
+            return f"物理内存占用约百分之{rate:g}，含缓存，{usable}"
+        if _USED.search(question):
+            return f"内存共{total:g}G，已占用{_spoken_size(total - free)}，含缓存，{usable}"
+        return f"物理内存共{total:g}G，{usable}，其中空闲{_spoken_size(free)}"
+    # 旧平台仍可返回 top 的空闲量，但不能把它当成可用量。
+    note = "，暂时无法估算可用量" if _AVAILABLE.search(question) else ""
+    match = re.search(r"PhysMem: (\d{1,8}(?:\.\d+)?)([GM]) used .*? (\d{1,8}(?:\.\d+)?)([GM]) unused", raw)
+    if match:
+        used = float(match[1]) / (1024 if match[2] == "M" else 1)
+        free = float(match[3]) / (1024 if match[4] == "M" else 1)
+        return f"物理内存已用约{used:g}G，空闲{_spoken_size(free)}" + note
+    match = re.search(r"活跃与有线页合计约 (\d{1,6}\.\d+) GiB / 共 (\d{1,6}\.\d+) GiB", raw)
+    if match and 0 <= float(match[1]) <= float(match[2]) and float(match[2]) > 0:
+        return f"内存共{float(match[2]):g}G，活跃和有线内存合计约{match[1]}G" + note
+    return ""
+
+
+def _summary(field, raw, question):
+    """只重建受限的数值与状态，原始工具返回中的其它文字不会进入播报。"""
+    if field == "time":
+        match = re.search(r"当前时间：(\d{4}-\d{2}-\d{2} \d\d:\d\d:\d\d)(?!\d)", raw)
+        if match:
+            try:
+                clock = datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                return ""
+            date = f"{clock.month}月{clock.day}日"
+            if re.search("哪年|哪一年|年月日|年份", question):
+                date = f"{clock.year}年" + date
+            if re.search(r"星期|周几|礼拜|几月|几号|日期|哪天|哪一?年|年份", question):
+                date += "，星期" + "一二三四五六日"[clock.weekday()]
+                if not re.search(r"时间|几点|几分|几秒", question):
+                    return "今天是" + date
+                date += "，"
+            time = f"{clock.hour}点" + (f"{clock.minute}分" if clock.minute or "秒" in question else "整")
+            return f"现在是{date}{time}" + (f"{clock.second}秒" if "秒" in question else "")
+    if field == "battery":
+        match = _BATTERY.search(raw)
+        if match and 0 <= int(match[1]) <= 100:
+            return f"电量还剩百分之{int(match[1])}" + ("，" + match[2] if match[2] else "")
+    if field == "cpu":
+        if (idle := _cpu_idle(raw)) is not None:
+            if _IDLE.search(question):
+                return f"最近一秒CPU空闲约百分之{round(idle)}"
+            return f"最近一秒CPU占用约百分之{round(100 - idle)}"
+        match = re.search(r"最近 1/5/15 分钟负载：(\d{1,5}\.\d{1,2})/", raw)
+        if match:
+            return f"最近一分钟系统平均负载是{match[1]}，这不是占用率"
+    if field == "memory":
+        return _memory_summary(raw, question)
+    return ""
+
+
+def _disk():
+    """仅统计当前用户主目录所在卷的空间，不枚举文件、卷名或可移动设备。"""
+    try:
+        sample = shutil.disk_usage(os.path.expanduser("~"))
+        if not 0 <= sample.free <= sample.total or not 0 <= sample.used <= sample.total or not sample.total:
+            raise ValueError("异常卷容量")
+    except (ValueError, OSError, OverflowError):
+        return Reading("我没读到这台电脑的磁盘空间。", "", "no_answer")
+    total, used, free = (_spoken_size(n / 1024**3) for n in (sample.total, sample.used, sample.free))
+    return Reading(f"本机数据盘共{total}，已用{used}，可用{free}。", f"磁盘字节数 {sample.total} {sample.used} {sample.free}", "completed")
+
+
+def _boot():
+    """读取 macOS 内核的本次开机时间，按同一时区计算持续时间，不读取登录用户或历史记录。"""
+    try:
+        if platform.system() != "Darwin":
+            raise ValueError("当前平台没有对应的开机时钟")
+        data = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"], timeout=2, capture_output=True,
+                              text=True, check=True, encoding="utf-8", errors="replace").stdout
+        stamp = re.match(r"^\s*\{\s*sec\s*=\s*(\d{9,11})\s*,", data)
+        now = datetime.now().timestamp()
+        if not stamp or not 946684800 <= int(stamp[1]) <= now:
+            raise ValueError("无效开机时间")
+        since = int(stamp[1])
+        boot = datetime.fromtimestamp(since)
+        days, mins = divmod(int((now - since) // 60), 1440)
+    except (ValueError, OSError, OverflowError, subprocess.SubprocessError):
+        return Reading("我没读到这台电脑的开机时间。", "", "no_answer")
+    elapsed = (f"{days}天" if days else "") + (f"{mins // 60}小时" if mins >= 60 else "")
+    elapsed += f"{mins % 60}分钟" if mins % 60 else "" if elapsed else "不到一分钟"
+    calendar = (f"{boot.year}年" if datetime.fromtimestamp(now).year != boot.year else "") + f"{boot.month}月{boot.day}日"
+    time = f"{boot.hour}点" + (f"{boot.minute}分" if boot.minute else "整")
+    return Reading(f"本机在{calendar}{time}开机，到现在{elapsed}。", f"开机时间 {boot.isoformat()}", "completed")
+
+
+def read_status(field, question=""):
+    """按字段读取当前主机，仅缺项时说明缺了哪项，不把局部失败扩大为整句失败。"""
+    if field == "disk":
+        return _disk()
+    if field == "boot":
+        return _boot()
+    if field == "battery" and _DURATION.search(question):
+        return _runtime(get_system_info({"info_type": field, "estimate": True}), question)
+    if field == "all" and re.search(r"卡|慢", question):
+        # 性能诊断不需要其余总览项目，尤其不需要读取电池信息和本地时间。
+        return _performance(get_system_info({"info_type": "memory"}) + "\n" + _load_snapshot("cpu"))
+    labels = {"time": "时间", "battery": "电量", "cpu": "CPU负载", "memory": "内存"}
+    if field not in (*labels, "all"):
+        raise ValueError("未知系统字段")
+    raw = get_system_info({"info_type": field})
+    snapshot = "" if field == "memory" and _memory_estimate(raw) else _load_snapshot(field)
+    raw = "\n".join(part for part in (raw, snapshot) if part)
+    parts, missing = [], []
+    for name, label in labels.items():
+        if name == field or field == "all":
+            summary = _summary(name, raw, question)
+            if summary:
+                parts.append(summary)
+            else:
+                missing.append(label)
+    status = "completed" if not missing else "partial" if parts else "no_answer"
+    if field == "memory" and parts and _AVAILABLE.search(question) and not _memory_estimate(raw):
+        status = "partial"
+    if missing:
+        parts.append("暂时读不到这台电脑的" + "和".join(missing))
+    return Reading("。".join(parts) + "。", raw, status)
+
+
+def read_requested(fields, question=""):
+    """按提问次序汇总最多三项独立读数，局部失败不吞掉其他答复，拒绝未知或重复字段。"""
+    if len(fields) == 1:
+        return read_status(fields[0], question)
+    choices = {"cpu", "memory", "time", "battery", "disk", "boot"}
+    if not 2 <= len(fields) <= 3 or len(set(fields)) != len(fields) or not set(fields) <= choices:
+        raise ValueError("无法识别所需的系统读数")
+    values = [read_status(name, question) for name in fields]
+    states = {v.status for v in values}
+    status = values[0].status if len(states) == 1 else "partial"
+    return Reading("".join(v.answer for v in values), "\n".join(v.evidence for v in values), status)

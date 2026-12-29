@@ -7,12 +7,15 @@ import json
 import math
 import subprocess
 
+import cv2
 import numpy as np
 
+from .phone_equipment import EQUIPMENT, PHOTO_TERMS, equipment_queries
 from .phone_gamepad import GAMEPAD_TERMS, gamepad_queries
 from .phone_handset import HANDSET_TERMS, CameraBar, camera_bar, safe_refinement
 from .phone_labels import asset_dir
 from .phone_models import cpu_session, model_files
+from .phone_product_views import PRODUCT_TERMS, PRODUCT_VIEWS, select_views
 from .phone_products import TYPES
 
 # 每个条目是品类、固定检索词和本机分类描述。条目只能选择在哪一批图中比对，不能作为型号证据。
@@ -60,7 +63,7 @@ _FAMILIES = (
     ("平板", "平板电脑", "tablet computer"),
     ("", "", "person or face"), ("", "", "document or screenshot"), ("", "", "room"),
     ("", "", "remote control"), ("", "", "anything else"),
-)
+) + EQUIPMENT
 # 通用品类易混入壁纸和零件。先按系列筛选，再按镜头岛和相机排布找两组不同代际的实物图。
 _ALBUMS = {
     "苹果 iPhone 手机 图赏": (
@@ -111,8 +114,8 @@ _REAR = {
     "Switch 2 Pro 手柄": "Nintendo Switch 2 Pro controller back",
     "Xbox 无线手柄": "Xbox Wireless Controller back", "Xbox Elite Series 2": "Xbox Elite Series 2 back",
 }
-_TERMS = (GAMEPAD_TERMS | HANDSET_TERMS | frozenset(TYPES[0].values()) | {term for _, term, _ in _FAMILIES if term}
-          | {term for term, _ in _DETAILS} | set(_REAR.values()))
+_TERMS = (GAMEPAD_TERMS | HANDSET_TERMS | PHOTO_TERMS | PRODUCT_TERMS | frozenset(TYPES[0].values())
+          | {term for _, term, _ in _FAMILIES if term} | {term for term, _ in _DETAILS} | set(_REAR.values()))
 _PAIRS = (("Xbox 无线手柄", "Xbox Elite Series 2"), ("Switch Pro 手柄", "Switch 2 Pro 手柄"),
           ("索尼游戏手柄", "DualSense Edge"))
 _PAD_BRANDS = {"SCUF 手柄": "SCUF ", "SCUF Instinct Pro": "SCUF ", "良值 Switch 手柄": "良值 ",
@@ -169,22 +172,44 @@ def _unit(vectors):
     return vectors / length
 
 
-@lru_cache(maxsize=1)
-def _encoder():
-    """首次获授权查图时载入，文本模型仅编码内置词表，随后释放，只保留视觉模型。"""
+def _text_input(directory, texts):
+    """两级分类都只编码内置词表。分词器使用锁定文件和固定长度，不接收外部标题或用户原话。"""
     from tokenizers import Tokenizer
-    directory = model_files("visual_match")
     tokenizer = Tokenizer.from_file(str(directory / "tokenizer.json"))
-    texts = [f"a photo of a {label}.".lower() for _, _, label in _FAMILIES]
-    texts.extend(f"a photo of a {label}.".lower() for _, label in _DETAILS)
-    texts.extend(f"a photo of a {label}." for label in _VIEWS)
     tokens = np.array([tokenizer.encode(text).ids for text in texts], dtype=np.int64)
     if tokens.shape != (len(texts), 64):
         raise ValueError("视觉词表维度不符")
+    return tokens
+
+
+@lru_cache(maxsize=1)
+def _encoder():
+    """首次获授权查图时载入，文本模型仅编码内置词表，随后释放，只保留视觉模型。"""
+    directory = model_files("visual_match")
+    texts = [f"a photo of a {label}.".lower() for _, _, label in _FAMILIES]
+    texts.extend(f"a photo of a {label}.".lower() for _, label in _DETAILS)
+    texts.extend(f"a photo of a {label}." for label in _VIEWS)
+    tokens = _text_input(directory, texts)
     text_model = cpu_session(directory / "text_model_int8.onnx")
-    features = _unit(text_model.run(["pooler_output"], {"input_ids": tokens})[0])
-    del text_model, tokenizer
+    # 保持原有手机、手柄和细节词的量化批次。新增词分块处理，限制首次编码峰值。
+    start, end = len(_FAMILIES) - len(EQUIPMENT), len(_FAMILIES)
+    original = np.concatenate((tokens[:start], tokens[end:]))
+    known = _unit(text_model.run(["pooler_output"], {"input_ids": original})[0])
+    added = [_unit(text_model.run(["pooler_output"], {"input_ids": tokens[i:min(i + 64, end)]})[0])
+             for i in range(start, end, 64)]
+    features = np.concatenate((known[:start], *added, known[start:]))
+    del text_model
     return cpu_session(directory / "vision_model_int8.onnx"), features
+
+
+@lru_cache(maxsize=len(PRODUCT_VIEWS))
+def _view_words(kind):
+    """首次见到某类设备时仅编码该类少量细分词，释放文本模型后复用本机向量。"""
+    directory = model_files("visual_match")
+    texts = [f"a photo of a {title}.".lower() for _, title, _ in PRODUCT_VIEWS[kind]]
+    tokens = _text_input(directory, texts)
+    model = cpu_session(directory / "text_model_int8.onnx")
+    return _unit(model.run(["pooler_output"], {"input_ids": tokens})[0])
 
 
 def _encode(session, encoded):
@@ -193,6 +218,62 @@ def _encode(session, encoded):
     rgb = np.frombuffer(data, dtype=np.uint8).reshape(224, 224, 4)[:, :, :3]
     tensor = (rgb.astype(np.float32) / 127.5 - 1).transpose(2, 0, 1)[None]
     return _unit(session.run(["pooler_output"], {"pixel_values": tensor})[0])[0]
+
+
+def independent_indices(items, keys):
+    """每张图只留首次可信来源。同一图上有多个品牌或型号时，连第一条也不能作证。"""
+    groups = {}
+    for index, key in enumerate(keys):
+        if key is not None:
+            groups.setdefault(key, []).append(index)
+    for group in groups.values():
+        models = {items[i].model for i in group if items[i].model}
+        brands = {items[i].brand for i in group if items[i].brand}
+        if len(models) <= 1 and len(brands) <= 1:
+            yield next((i for i in group if items[i].model), group[0])
+
+
+def _same_view(first, second):
+    """以 32 像素灰度图核对镜像、裁切和补边，在局部主体相似时仍要求整幅裁图结构近乎一致。"""
+    for view in (first, first[:, ::-1]):
+        distance = np.square(view - second).mean()
+        if distance <= .02:
+            return True
+        if distance > 1.65:
+            continue
+        for source, target in ((view, second), (second, view)):
+            for side in (30, 28, 26, 24, 22):
+                reduced = cv2.resize(source, (side, side), interpolation=cv2.INTER_AREA)
+                if cv2.matchTemplate(target, reduced, cv2.TM_CCOEFF_NORMED).max() >= .985:
+                    return True
+    return False
+
+
+def independent_scores(items, pixels, scores):
+    """同一商品图改尺寸、换 JPEG 后仍只计一份。相同画面挂在不同商品名下则整组弃用。"""
+    if len(items) != len(pixels) or len(items) != len(scores):
+        return [None] * len(items)
+    groups, seen = [None] * len(items), []
+    for i, raw in enumerate(pixels):
+        if not raw:
+            continue
+        try:
+            data = np.frombuffer(base64.b64decode(raw, validate=True), dtype=np.uint8).reshape(224, 224, 4)
+        except (TypeError, ValueError):
+            continue
+        small = data[:, :, :3].reshape(32, 7, 32, 7, 3).mean(axis=(1, 3, 4), dtype=np.float32)
+        scale = float(small.std())
+        if scale < 1:
+            continue
+        # 降采样后比较空间结构，忽略镜像及小幅色调变化。桥接两版压缩图时合并整个连通组。
+        signature = (small - small.mean()) / scale
+        copies = {groups[index] for index, other in seen if _same_view(signature, other)}
+        groups[i] = min(copies, default=i)
+        if len(copies) > 1:
+            groups = [groups[i] if key in copies else key for key in groups]
+        seen.append((i, signature))
+    keep = set(independent_indices(items, groups))
+    return [score if i in keep else None for i, score in enumerate(scores)]
 
 
 @dataclass(frozen=True, repr=False)
@@ -204,17 +285,22 @@ class Photo:
     queries: tuple
     vector: object = None
     bar: CameraBar | None = None
+    alternate_kind: str = ""
+    hint_source: str = ""
+    hint_detail: str = ""
 
     def scores(self, thumbnails, cancelled):
         """对每个原始位置回传相似度，拒绝跳过坏图后错配到别的商品标题。"""
         return self.compare(thumbnails, cancelled)[0]
 
     def compare(self, thumbnails, cancelled):
-        """只解码一次，给同一组图片的向量打分与局部布局校验共用有界像素。"""
+        """向量打分与布局核验共用有界像素。系统特征回退时另取缩略图做转载去重。"""
         if self.vector is None:
             values = _vision("--compare", [self.image, *thumbnails])
             scores = [1 - distance * distance / 2 if type(distance) in (float, int) and 0 <= distance <= 2
                       else None for distance in values]
+            if self.kind not in {"手机", "手柄", ""} and len(thumbnails) >= 2 and not cancelled():
+                return scores, _vision("--pixels", thumbnails)
             return scores, None
         session, _ = _encoder()
         values = []
@@ -238,12 +324,74 @@ def _layout_override(image, kind, scores, best, target):
     if query == "苹果 iPhone 手机 图赏":
         bar = camera_bar(image)
         if bar:
-            return Photo(image, observed, bar.queries(), target, bar)
+            return Photo(image, observed, bar.queries(), target, bar, hint_source="siglip")
     if query == "Xbox 无线手柄" and scores[-1] > scores[-2] + .01:
         queries = gamepad_queries(image, (query,))
         if queries[0] in GAMEPAD_TERMS:
-            return Photo(image, observed, queries, target)
+            return Photo(image, observed, queries, target, hint_source="siglip")
     return None
+
+
+def _category_source(kind, observed, scores, order):
+    """区分视觉分类和指定图库。两个本机模型意见不同时，须等外部图源交叉验证。"""
+    if not kind:
+        return ""
+    best = order[0]
+    if scores[best] < .085:
+        return "vision" if observed == kind else ""
+    if _FAMILIES[best][0] != kind:
+        return ""
+    if observed == kind:
+        return "siglip+vision"
+    rival = next((scores[i] for i in order if _FAMILIES[i][0] != kind), 0)
+    if observed:
+        return "pending" if scores[best] >= max(.12, rival + .01) else ""
+    return "siglip" if scores[best] >= max(.10, rival + .01) else ""
+
+
+def _view_hint(kind, scores):
+    """只取明显领先的固定用途词，排除品牌、型号、任意标题与同分的相近用途。"""
+    choices = sorted(((score, term) for (term, _, brand), score in zip(PRODUCT_VIEWS[kind], scores)
+                      if not brand), reverse=True)
+    if (not choices or choices[0][1] == kind or choices[0][0] < .11
+            or len(choices) > 1 and choices[0][0] < choices[1][0] + .01):
+        return ""
+    return choices[0][1]
+
+
+def _shape_tiebreak(target, scores, order):
+    """两类接近时用已有的无品牌用途词再看一次，要求两个新词同时领先才允许调整图库。"""
+    peak = scores[order[0]]
+    if peak < .10:
+        return ""
+    tied = {}
+    for i in order:
+        if scores[i] < peak - .01:
+            break
+        kind = _FAMILIES[i][0]
+        if kind in {"", "手机", "手柄"}:
+            return ""
+        tied.setdefault(kind, scores[i])
+    if len(tied) != 2:
+        return ""
+    winners = []
+    first, other = tied
+    for kind, rival in ((first, other), (other, first)):
+        seen = {query for name, query, _ in _FAMILIES if name == kind}
+        fresh = [i for i, (term, _, brand) in enumerate(PRODUCT_VIEWS.get(kind, ()))
+                 if not brand and term not in seen]
+        if len(fresh) < 2:
+            continue
+        try:
+            detail = (_view_words(kind) * target).sum(axis=1)
+        except (ImportError, OSError, ValueError, TypeError, RuntimeError):
+            return ""
+        if len(detail) != len(PRODUCT_VIEWS[kind]):
+            return ""
+        best, second = sorted((detail[i] for i in fresh), reverse=True)[:2]
+        if best >= max(.12, peak + .01) and second >= tied[rival]:
+            winners.append(kind)
+    return winners[0] if len(winners) == 1 else ""
 
 
 def prepare(image, kind_hint, category):
@@ -257,7 +405,8 @@ def prepare(image, kind_hint, category):
         kind = kind or observed
         fallback = {"手柄": ("索尼游戏手柄", "Xbox 无线手柄", "Switch Pro 手柄"),
                     "手机": ("手机背面", "苹果 iPhone 手机 图赏", "小米手机 实拍")}
-        return Photo(image, kind, fallback.get(kind, (kind,) if kind else ()))
+        return Photo(image, kind, fallback.get(kind, (kind,) if kind else ()),
+                     hint_source="vision" if observed and observed == kind else "")
     scores = (words * target).sum(axis=1)
     order = np.argsort(-scores[:len(_FAMILIES)])
     best = order[0]
@@ -266,11 +415,16 @@ def prepare(image, kind_hint, category):
         kind = kind or observed
     elif alternate := _layout_override(image, kind, scores, best, target):
         return alternate
+    hint_source = _category_source(kind, observed, scores, order)
+    if not kind_hint and kind and not hint_source:
+        if preferred := _shape_tiebreak(target, scores, order):
+            # 细分类仍是同一模型的判断。候选必须再由外部独立图片或直接反搜佐证。
+            kind, hint_source = preferred, "pending"
     queries = tuple(_FAMILIES[i][1] for i in order if _FAMILIES[i][0] == kind and _FAMILIES[i][1])
     if kind == "手机" and "苹果 iPhone 手机 图赏" in queries[:3]:
         bar = camera_bar(image)
         if bar:
-            return Photo(image, kind, bar.queries(), target, bar)
+            return Photo(image, kind, bar.queries(), target, bar, hint_source=hint_source)
     if queries and kind == "手柄":
         # 同款正反面走不同图集，但只占一次候选位置，留空位给其他外形相近的产品。
         if queries[0] in {"八位堂 Pro 2", "八位堂 Pro 2 背面"}:
@@ -288,9 +442,26 @@ def prepare(image, kind_hint, category):
         group = _ALBUMS[queries[0]]
         ordered = np.argsort(-scores[len(_FAMILIES):len(_FAMILIES) + len(_DETAILS)])
         queries = (queries[0], *(_DETAILS[i][0] for i in ordered if _DETAILS[i] in group))
+    if queries and kind not in {"手机", "手柄"}:
+        queries = equipment_queries([(_FAMILIES[i][1], scores[i]) for i in order if _FAMILIES[i][0] == kind])
     if not queries and kind:
         queries = (kind,)
-    return Photo(image, kind, queries[:3], target)
+    # 单一图库的近似类别（例如电钻和电动螺丝刀）可借本轮反搜消歧。明确指定类别时不改道。
+    alternate = ""
+    if not kind_hint and kind and kind not in {"手柄", "手机"} and len(queries) == 1:
+        alternate = next((_FAMILIES[i][0] for i in order if _FAMILIES[i][0] not in {"", kind, "手柄", "手机"}
+                          and scores[i] >= max(.115, scores[best] - .025)), "")
+    detail = ""
+    if kind in PRODUCT_VIEWS:
+        try:
+            scores = (_view_words(kind) * target).sum(axis=1)
+            queries = select_views(kind, queries, scores)
+            if hint_source and hint_source != "pending":
+                detail = _view_hint(kind, scores)
+        except (ImportError, OSError, ValueError, TypeError, RuntimeError):
+            pass  # 二级词向量不可用时继续使用已选好的通用图库。
+    return Photo(image, kind, queries[:3], target, alternate_kind=alternate,
+                 hint_source=hint_source, hint_detail=detail)
 
 
 def allowed_query(text):

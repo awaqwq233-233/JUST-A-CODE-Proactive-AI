@@ -135,6 +135,11 @@ def local_instruction(text):
     match = re.fullmatch(r"(?:打[开開]|[启啟][动動])\s*(.+)", text)
     if match:
         target = match[1].strip()
+        if target.startswith("一下"):
+            # 不把口头修饰当未知站名的一部分，也不借它扩大原有 URL 或应用范围。
+            target = target[2:].strip()
+            if not target:
+                return None
         app, explicit_application = application_target(target)
         if explicit_application:
             return pack_action("open_app", {"app_name": app}) if app else None

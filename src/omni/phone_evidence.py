@@ -6,12 +6,25 @@ import re
 import unicodedata
 from urllib.parse import urlsplit
 
-from .phone_labels import CUE, NO_FRAME_CUE, label_answer
+from .phone_labels import CUE, NO_FRAME_CUE, LabelReading, label_answer
+from .phone_products import Product, product_code
 
 ACCESSORY = re.compile(r"\b(?:for|case|cover|protector|compatible|replacement|repair|adapter)\b"
                         r"|适用|替换|保护套|手机壳|保护壳|维修|配件|兼容|耳罩|收纳盒", re.I)
 _VARIANTS = re.compile(r"^[\s-]*(?:pro|max|ultra|plus|mini|lite|air|se|ti|super|fe|hero|lightspeed|edge|xl|fold|x|s)(?![a-z])"
                        r"|\s*\+", re.I)
+
+
+def searchable(labels):
+    """外发使用最后一次筛查的目标帧。空白产品有空 Product，缺失对象表示冲突或未通过筛查。"""
+    if (not isinstance(labels, LabelReading) or labels.status not in {"unclear", "matched", "printed"}
+            or "model" in labels or not isinstance(labels.product, Product)):
+        return False
+    code = labels.product.code
+    if type(code) is not str or type(labels.hint) is not str or (code and not product_code(code)):
+        return False
+    return not labels.hint or (re.sub(r"[\s-]", "", labels.hint).casefold() == re.sub(r"[\s-]", "", code).casefold()
+                               and bool(code))
 
 
 @dataclass(frozen=True, repr=False)
@@ -24,8 +37,7 @@ class Evidence:
 
     def needs_model(self, fields):
         """只为明确询问过的型号开放检索。必须先拿到本地隐私检查的有效回执。"""
-        return ("model" in fields and "model" not in self.labels and
-                getattr(self.labels, "status", None) in {"unclear", "matched", "printed"})
+        return "model" in fields and searchable(self.labels)
 
 
 async def first_read(fields, jpeg, count, cancelled, reader):

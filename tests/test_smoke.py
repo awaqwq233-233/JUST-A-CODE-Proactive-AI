@@ -1,59 +1,63 @@
-"""Phase 0 smoke test：验证测试基线可跑，且 conftest 的 mock_brain 可用。
-
-Scope:
-  * test_smoke_baseline             -> 纯 `assert True`，不依赖任何项目代码。
-  * test_mock_brain_fixture         -> 验证 conftest + pythonpath=src + mock_brain
-                                       fixture（离线、返回可解析的确定性 JSON）。
-  * test_mock_brain_can_be_scripted -> 验证 mock_brain 的队列编排能力。
-
-⚠️ 契约同步说明（2026-09-24 修复）：
-mock_brain 返回的 JSON 契约已随 `src/memory/recorder.py` 演进为
-    {"should_store", "reason", "kind", "confidence", "content", "tags"}
-而本文件仍停留在 memory 子系统 Phase 0 的早期草案（{"decision", "type", ...}），
-`mock_brain.queue_decision()` 也早已改成 `queue_decision(should_store, *, kind=...)`。
-两处不同步导致本文件 2 个用例长期假失败（代码正确、断言过时）。
-真值来源是 `MemoryRecorder._parse_llm_json()` 与 `src/memory/prompts.py` 的 schema 定义。
-"""
+"""新旧入口交接自检。全部数据落在临时目录，不启动服务或采集设备。"""
 
 import json
 
+import pytest
 
-def test_smoke_baseline():
-    """测试：smokebaseline"""
-    assert 1 == 1
-
-
-def test_mock_brain_fixture(mock_brain):
-    """测试：mock大脑fixture"""
-    # Offline: never tried to talk to LM Studio / Ollama / llama.cpp.
-    assert mock_brain.backend == "mock"
-
-    # 默认回复是确定性 JSON，形状与 MemoryRecorder 的解析契约一致
-    out = mock_brain.think("anything")
-    decision = json.loads(out)
-    assert decision == {
-        "should_store": False,
-        "kind": None,
-        "content": "",
-        "tags": [],
-        "reason": "low_confidence",
-        "confidence": 0.3,
-    }
-
-    # think_with_image 复用同一份离线 JSON 契约
-    out_img = mock_brain.think_with_image("anything", frame=None)
-    assert json.loads(out_img)["should_store"] is False
+from src.memory.longterm.store import FactStore
+from src.omni.phone_plan import plan_turn
 
 
-def test_mock_brain_can_be_scripted(mock_brain):
-    """测试：mock大脑能否bescripted"""
-    # kind 必须落在 MemoryKind 的合法取值内：profile | preference | convention | event | topic
-    mock_brain.queue_decision(True, kind="event", content="buy milk", tags=["errand"])
-    parsed = json.loads(mock_brain.think("remember to buy milk"))
-    assert parsed["should_store"] is True
-    assert parsed["kind"] == "event"
-    assert parsed["content"] == "buy milk"
-    assert parsed["tags"] == ["errand"]
+def test_phone_memory_routes_share_current_service():
+    """仅本人明确要求记忆时取到记忆计划，普通对话和转述不写入。"""
+    assert plan_turn("记住我喜欢喝红茶").scope == ("memory", "remember")
+    assert plan_turn("你还记得我喜欢喝什么吗").scope == ("memory", "recall")
+    assert plan_turn("我喜欢喝红茶") is None
+    assert plan_turn("电视里在说记住我喜欢喝红茶") is None
 
-    # 队列消费完后回落默认（保守不记）
-    assert json.loads(mock_brain.think("next"))["should_store"] is False
+
+def test_legacy_import_preserves_input_and_forget_barrier(tmp_path):
+    """真实旧信封中的日期、候选、种子和向量采用现行规则，首次迁移后不重新导入删除项。"""
+    stored = tmp_path / "memory.json"
+    row = {"id": "old", "content": "我喜欢喝红茶", "kind": "preference", "source": "explicit",
+           "created_at": "2026-01-01", "updated_at": "2026-02-01", "embedding": [1, 0]}
+    rows = [row, dict(row, id="base_preference", content="我是固定种子"),
+            dict(row, id="expired", content="我在旧地居住", ttl="2002-05-02T10:10:00Z"),
+            dict(row, id="unusable", source=[]),
+            dict(row, id="maybe", source="inferred", content="我可能喜欢散步")]
+    original = json.dumps({"version": "1.0.0", "facts": rows}, ensure_ascii=False).encode("utf-8")
+    stored.write_bytes(original)
+    path = tmp_path / "memory-v2"
+    store = FactStore(path)
+    try:
+        assert [record["content"] for record in store.snapshot()] == [row["content"]]
+        assert {entry["status"] for entry in store.state["facts"].values()} == {"active", "candidate"}
+        assert store.state["migration_count"] == 2
+        assert "embedding" not in store.path.read_text(encoding="utf-8")
+        assert stored.read_bytes() == original
+        store.forget()
+    finally:
+        store.close()
+    restored = FactStore(path)
+    try:
+        assert restored.snapshot() == []
+        assert not stored.exists()
+    finally:
+        restored.close()
+
+
+@pytest.mark.parametrize("envelope", [[], {"version": "2", "facts": []}, {"version": "1", "facts": {}}])
+def test_malformed_legacy_data_is_not_marked_imported(tmp_path, envelope):
+    """拒绝结构不明的旧文件，修正后仍可按首次启动流程导入。"""
+    path = tmp_path / "memory-v2"
+    original = tmp_path / "memory.json"
+    original.write_text(json.dumps(envelope), encoding="utf-8")
+    with pytest.raises(ValueError, match="旧记忆"):
+        FactStore(path)
+    assert json.loads(original.read_text(encoding="utf-8")) == envelope
+    original.write_text('{"version":"1.0.0","facts":[]}', encoding="utf-8")
+    rebuilt = FactStore(path)
+    try:
+        assert rebuilt.state["migrated"] and rebuilt.snapshot() == []
+    finally:
+        rebuilt.close()

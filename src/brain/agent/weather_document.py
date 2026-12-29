@@ -1,4 +1,4 @@
-"""将单一地区和日期的天气摘录交付为 Word，复用任务库的搜索、草稿和发布。"""
+"""识别前置天气问句和后置制件要求。桌面原有单日 Word 路径单独核对交付位置。"""
 from datetime import datetime, timedelta
 import json
 import os
@@ -7,10 +7,11 @@ import re
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from src.tools.search_query import normalized_query, weather_query
+from src.tools.search_query import WeatherQuery, normalized_query, weather_query
 from src.tools.province_forecast import PROVINCES
 from .boundary import AgentRefused, open_directory
 from .materials import read_bytes
+from .phone_delivery import split_delivery
 
 
 def document_query(request):
@@ -29,6 +30,46 @@ def document_query(request):
     if weather is None or weather.offset is None:
         return None
     return query, weather, bool(desktop), form
+
+
+_REPORT_WORDS = re.compile(
+    r"保存|整理|汇总|制作|创建|新建|生成|导出|输出|另存|制成|记录|编辑|分别|同时|然后|并且|另外|以及|一份|一张|一个|"
+    r"预报|天气|结果|查询|数据|内容|资料|文字|格式|形式|纯文本|文本|文档|文件|报告|清单|表格|工作簿|工作表|明细表|"
+    r"word|docx|excel|xlsx|csv|txt|给我|电子表格|按照?|[把将它存放写做给为列转成一份个张在的里到中去面内进至入并再也和及与另出表下吧可新以用、,，。;；.\s]", re.I)
+
+
+def phone_document_query(request):
+    """手机只从完整地名与时间问题生成报告，不把额外动作、路径或资料当成预报要求。"""
+    from src.tools.phone_weather import _parse, weather_request
+    old = document_query(request)
+    if old and weather_request(old[0]):
+        return old
+    parts = split_delivery(request)
+    if not parts or _REPORT_WORDS.sub("", parts[1]):
+        return None
+    head = re.sub(r"^(?:请你?|帮我|给我|麻烦你?|先){0,4}(?:把|将)", "", parts[0])
+    head = re.sub(r"^(上网|联网)?(?:找一下|找找|找|查找)", "查询", head)
+    head = re.sub(r"是否(?=下雨|下雪|降雨|降温|升温)", "是否会", head)
+    head = re.sub(r"(?<!未来)(?<!接下来)(?<![一二三四五六七两\d])([2-7二三四五六七两]天)(?=的?天气)", r"未来\1", head)
+    parsed = _parse(head)
+    if not parsed:
+        return None
+    where = "" if weather_request(parsed.query) == ("weather_city",) else parsed.place
+    return parsed.query, WeatherQuery(where, None), False, ""
+
+
+def report_followup(request, location):
+    """补地名时只重建已核对的预报问题，保留最初请求的交付动作与格式。"""
+    from src.tools.phone_weather import weather_followup
+    document = phone_document_query(request)
+    if not document or document[1].location:
+        return None
+    parts = split_delivery(request)
+    query = weather_followup(document[0], location)
+    if not parts or not query:
+        return None
+    restored = f"查询{query}，{parts[1]}"
+    return restored if phone_document_query(restored) else None
 
 
 def forecast_excerpt(data, location, target):

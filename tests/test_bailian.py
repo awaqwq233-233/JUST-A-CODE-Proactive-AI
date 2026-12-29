@@ -271,10 +271,10 @@ def test_phone_cloud_onset_sends_one_frame_with_evidence_instructions():
     clear = np.full((480, 640, 3), 180, dtype=np.uint8)
     cv2.putText(clear, "TEST LABEL", (165, 240), cv2.FONT_HERSHEY_SIMPLEX, 1.4, (0, 0, 0), 3, cv2.LINE_AA)
     blurred = cv2.GaussianBlur(clear, (0, 0), 2.)
-    devices._receive_video(SimpleNamespace(time=1., to_ndarray=lambda format: clear))
+    devices._receive_video(1., clear)
     first = devices.latest_video()
     for stamp, image in ((1.067, blurred), (1.133, blurred), (1.20, np.zeros_like(clear))):
-        devices._receive_video(SimpleNamespace(time=stamp, to_ndarray=lambda format: image))
+        devices._receive_video(stamp, image)
     assert first != devices.latest_video()
     socket = ScriptedSocket({"type": "session.updated", "session": protocol.session_options()})
     session = cloud._Conversation(client, socket, devices)

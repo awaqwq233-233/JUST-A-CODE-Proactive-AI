@@ -1,63 +1,121 @@
 """任务中心：独立于语音连接的进度、恢复控制与资料补充。"""
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl, QSaveFile, QIODevice
+from PySide6.QtCore import Qt, QTimer, QUrl, QSaveFile, QIODevice, QThreadPool, Signal, Slot
 from PySide6.QtGui import QDesktopServices, QPixmap, QPainter, QPen, QColor
 from src.brain.model_config import BRAIN_LABELS, CLOUD_MODELS, MODEL
 from PySide6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
                                QTreeWidget, QTreeWidgetItem, QPlainTextEdit, QCheckBox,
-                               QDialogButtonBox, QFileDialog, QMessageBox)
+                               QDialogButtonBox, QFileDialog, QMessageBox, QMenu, QHeaderView)
+
+from .workbench_state import TASK_ACTIVE, task_action, task_snapshot
 
 LABELS = {'queued': '排队', 'running': '执行中', 'pausing': '正在暂停', 'cancelling': '正在取消',
           'paused': '已暂停', 'needs_input': '等待补充', 'completed': '完成', 'partial': '部分完成',
           'cancelled': '已取消', 'failed': '失败', 'deferred': '等待云端接入', 'corrupt': '状态损坏',
-          'publishing': '正在交付'}
+          'publishing': '正在交付', 'submitted': '已提交', 'no_answer': '暂无答案'}
 
 
 class TaskCenter(QDialog):
     """轻量列表轮询内存状态，文件解析和模型执行始终在管理器后台线程。"""
 
-    def __init__(self, manager, parent=None):
-        """绑定任务管理器并创建可恢复任务控制界面。"""
+    operation_returned = Signal(str, bool)
+
+    def __init__(self, manager, parent=None, *, compose=None, reports=None):
+        """按任务编号展示进度和结果，次要操作收进菜单，不占用对话区。"""
         super().__init__(parent)
         self.manager = manager
-        self.setWindowTitle('J.A.C. 任务中心')
-        self.resize(960, 650)
+        self.records = {}
+        self.pending = False
+        self.operation_returned.connect(self.operation_finished, Qt.QueuedConnection)
+        self.setWindowTitle('J.A.C. · 后台任务')
+        self.resize(980, 600)
         layout = QVBoxLayout(self)
-        layout.addWidget(QLabel('停止语音后任务继续；关闭程序时保存进度，下次打开恢复。'))
+        layout.setContentsMargins(22, 20, 22, 20)
+        layout.setSpacing(14)
+        header = QHBoxLayout()
+        title = QLabel('后台任务')
+        title.setObjectName('heading')
+        header.addWidget(title)
+        header.addStretch()
+        if reports is not None:
+            latest = QPushButton('最近报告')
+            latest.setMenu(reports)
+            header.addWidget(latest)
+        self.emergency = QPushButton('停止电脑操作')
+        self.emergency.clicked.connect(lambda: self.dispatch_action('', 'stopActions'))
+        header.addWidget(self.emergency)
+        if compose is not None:
+            new = QPushButton('任务与资料')
+            new.setObjectName('primary')
+            new.clicked.connect(compose)
+            header.addWidget(new)
+        layout.addLayout(header)
+        self.counts = QLabel()
+        self.counts.setObjectName('hint')
+        layout.addWidget(self.counts)
+        body = QHBoxLayout()
+        body.setSpacing(16)
         self.items = QTreeWidget()
-        self.items.setHeaderLabels(['任务', '状态', '工具调用', '执行时间'])
-        self.items.setColumnWidth(0, 430)
+        self.items.setHeaderLabels(['任务', '状态'])
+        self.items.setRootIsDecorated(False)
+        self.items.header().setStretchLastSection(False)
+        self.items.header().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.items.header().setSectionResizeMode(1, QHeaderView.ResizeToContents)
         self.items.itemSelectionChanged.connect(self.show_detail)
-        layout.addWidget(self.items)
+        body.addWidget(self.items, 2)
+        column = QVBoxLayout()
+        column.setSpacing(10)
+        self.stage = QLabel('选择任务以查看进度')
+        self.stage.setObjectName('sectionTitle')
+        self.metrics = QLabel()
+        self.metrics.setObjectName('hint')
+        column.addWidget(self.stage)
+        column.addWidget(self.metrics)
         self.detail = QPlainTextEdit()
         self.detail.setReadOnly(True)
-        self.detail.setMaximumHeight(180)
-        layout.addWidget(self.detail)
+        self.detail.setPlaceholderText('结果、当前步骤和需要你确认的操作会显示在这里。')
+        column.addWidget(self.detail, 1)
         row = QHBoxLayout()
-        for index, (title, action) in enumerate([('暂停', 'pause'), ('继续', 'resume'), ('取消', 'cancel'),
-                              ('移到队首', 'prioritize'), ('补充资料', 'supplement'),
-                              ('增加30分钟/120次', 'extend'), ('打开结果', 'open'), ('确认操作', 'approve'), ('删除记录', 'delete')]):
-            if index == 5:
-                layout.addLayout(row)
-                row = QHBoxLayout()
+        self.actions = {}
+        for title, action in [('暂停', 'pause'), ('继续', 'resume'), ('取消任务', 'cancel'),
+                              ('补充资料', 'supplement'), ('核对操作', 'approve'), ('打开报告', 'report')]:
             button = QPushButton(title)
             button.clicked.connect(lambda checked=False, value=action: self.act(value))
+            self.actions[action] = button
             row.addWidget(button)
-        layout.addLayout(row)
-        export = QPushButton('另存 Word')
-        export.clicked.connect(self.save_word)
-        layout.addWidget(export)
-        emergency = QPushButton('停止电脑操作')
-        emergency.clicked.connect(self.manager.stop_computer_actions)
-        layout.addWidget(emergency)
-        self.message = QLabel('删除记录会移除本地恢复资料，已交付文件保留在结果目录。')
+        row.addStretch()
+        self.more = QPushButton('更多')
+        menu = QMenu(self)
+        for title, action in [('打开结果文件夹', 'open'), ('移到队首', 'prioritize'),
+                              ('增加 30 分钟 / 120 次', 'extend'), ('删除记录', 'delete')]:
+            self.actions[action] = menu.addAction(title, lambda checked=False, value=action: self.act(value))
+        self.actions['export'] = menu.addAction('另存 Word…', self.save_word)
+        self.more.setMenu(menu)
+        row.addWidget(self.more)
+        column.addLayout(row)
+        body.addLayout(column, 3)
+        layout.addLayout(body, 1)
+        self.message = QLabel('插话、停止语音或关闭此面板都不会暂停任务。退出程序时保存进度。')
+        self.message.setTextFormat(Qt.PlainText)
+        self.message.setObjectName('hint')
         self.message.setWordWrap(True)
         layout.addWidget(self.message)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh)
-        self.timer.start(500)
+        self.show_detail()
         self.refresh()
+
+    def showEvent(self, event):
+        """恢复任务视图时读取新状态，随后只在可见期间刷新。"""
+        super().showEvent(event)
+        self.refresh()
+        self.timer.start(500)
+
+    def hideEvent(self, event):
+        """最小化或隐藏任务视图后不再轮询完整快照，后台任务仍在执行。"""
+        self.timer.stop()
+        super().hideEvent(event)
 
     def selected(self):
         """读取所选稳定任务编号，不把界面行号当执行标识。"""
@@ -101,35 +159,82 @@ class TaskCenter(QDialog):
             self.message.setText(str(error))
 
     def refresh(self):
-        """更新轻量状态并保持选择，不读取任何资料文件正文。"""
+        """仅在快照变化时重排，始终保持用户选中的任务和结果阅读位置。"""
+        records = task_snapshot(self.manager)
+        if records is None:
+            return
+        if self.counts.text() and records == list(self.records.values()):
+            return
+        self.records = {r['task_id']: r for r in records}
+        active = sum(r['status'] in TASK_ACTIVE for r in records)
+        queued = sum(r['status'] == 'queued' for r in records)
+        waiting = sum(r['status'] == 'needs_input' for r in records)
+        paused = sum(r['status'] == 'paused' for r in records)
+        self.counts.setText(f'正在执行 {active}　 排队 {queued}　 待补充 {waiting}　 已暂停 {paused}　 全部 {len(records)}'
+                            if records else '还没有任务。可以通过「任务与资料」或已授权的手机语音下达任务。')
         selected = self.selected()
+        bar = self.items.verticalScrollBar()
+        previous = bar.value()
         self.items.blockSignals(True)
         self.items.clear()
-        for record in self.manager.list():
-            budget = record.get('budget', {})
-            item = QTreeWidgetItem([record.get('request', '')[:75], LABELS.get(record['status'], record['status']),
-                                   f"{budget.get('used_calls', 0)}/{budget.get('calls', 0)}",
-                                   f"{budget.get('used_seconds', 0):.0f}/{budget.get('seconds', 0)} 秒"])
+        for record in records:
+            item = QTreeWidgetItem([' '.join(record.get('request', '').split())[:100],
+                                    LABELS.get(record['status'], record['status'])])
             item.setData(0, Qt.UserRole, record['task_id'])
             self.items.addTopLevelItem(item)
             if record['task_id'] == selected:
                 self.items.setCurrentItem(item)
+        if self.items.currentItem() is None and records:
+            self.items.setCurrentItem(self.items.topLevelItem(0))
+        elif selected:
+            bar.setValue(previous)
         self.items.blockSignals(False)
         self.show_detail()
 
     def show_detail(self):
-        """显示目标、计划与当前障碍，不编造完成百分比。"""
-        record = next((r for r in self.manager.list() if r['task_id'] == self.selected()), None)
-        if record:
-            brain = BRAIN_LABELS.get(record.get('brain_model', MODEL), '未知型号')
-            lines = [record['request'], 'Qwen4 · ' + brain, record['task_id'], record.get('message', ''),
-                     '阶段：' + str(record.get('stage', 0))]
-            lines += [f'{i}. {step}' for i, step in enumerate(record.get('plan', []), 1)]
-            if record.get('action_request'):
-                lines.append('待确认：' + record['action_request']['detail'])
-            if record.get('report'):
-                lines.append('结果：' + record['report'])
-            self.detail.setPlainText('\n'.join(filter(None, lines)))
+        """只呈现实际调用、检查点与交付结果，停用当前状态下不可执行的操作。"""
+        record = self.records.get(self.selected(), {})
+        status = record.get('status', '')
+        active = status in {'running', 'queued', 'publishing'}
+        resumable = status in {'paused', 'needs_input', 'failed'}
+        report = bool(record.get('report'))
+        visible = dict(pause=active, resume=resumable, cancel=active, supplement=resumable,
+                       approve=bool(record.get('action_request')), report=report)
+        for key, show in visible.items():
+            self.actions[key].setVisible(show)
+            self.actions[key].setEnabled(not self.pending)
+        self.more.setEnabled(bool(record) and not self.pending)
+        self.actions['prioritize'].setEnabled(status == 'queued')
+        self.actions['extend'].setEnabled(resumable)
+        self.actions['delete'].setEnabled(status not in TASK_ACTIVE | {'queued'})
+        self.actions['open'].setEnabled(report)
+        self.actions['export'].setEnabled(report and status in {'completed', 'partial'})
+        if not record:
+            self.detail.clear()
+            self.metrics.clear()
+            self.stage.setText('选择任务以查看进度')
+            return
+        brain = BRAIN_LABELS.get(record.get('brain_model', MODEL), '未知型号')
+        self.stage.setText(LABELS.get(status, status) + ' · ' + brain)
+        budget = record.get('budget', {})
+        self.metrics.setText(f"阶段 {record.get('stage', 0)}　工具调用 {budget.get('used_calls', 0)}"
+                             f"/{budget.get('calls', 0)}　已执行 {budget.get('used_seconds', 0):.0f} 秒")
+        lines = [record['request']]
+        if record.get('message') and record.get('message') != record.get('answer'):
+            lines += ['', record['message']]
+        if record.get('action_request'):
+            lines += ['', '待确认', record['action_request']['detail']]
+        if record.get('answer'):
+            lines += ['', '任务结果' if report else '任务反馈', record['answer']]
+        if report:
+            lines += ['', '报告文件', record['report']]
+        if record.get('plan'):
+            lines += ['', '执行计划']
+            lines += [f'{i}. {step}' for i, step in enumerate(record['plan'], 1)]
+        lines += ['', record['task_id']]
+        text = '\n'.join(lines)
+        if text != self.detail.toPlainText():
+            self.detail.setPlainText(text)
 
     def supplement(self, identifier):
         """一次补充说明和明确选择的文件，刷新旧资料须由用户勾选。"""
@@ -154,7 +259,7 @@ class TaskCenter(QDialog):
         layout.addWidget(refresh)
         reviewed = QCheckBox('已核对上次结果不明的操作；上方填写实际结果，继续时重新观察')
         layout.addWidget(reviewed)
-        record = next(r for r in self.manager.list() if r['task_id'] == identifier)
+        record = self.records[identifier]
         if record.get('brain_model') in CLOUD_MODELS:
             label.setText('补充文字将交给原百炼模型，文件和电脑操作仅限本地任务。')
             for widget in (choose, refresh, reviewed):
@@ -164,52 +269,100 @@ class TaskCenter(QDialog):
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
         if dialog.exec() == QDialog.Accepted:
-            self.manager.resume(identifier, inputs={'files': files}, note=note.toPlainText(), refresh=refresh.isChecked(), reviewed=reviewed.isChecked())
+            self.dispatch_action(identifier, 'supplement', files=files, note=note.toPlainText(),
+                                 refresh=refresh.isChecked(), reviewed=reviewed.isChecked())
+
+    def dispatch_action(self, identifier, action, **values):
+        """用确定的任务编号和本次核对的内容提交操作，不在界面线程等待文件落盘。"""
+        urgent = action == 'stopActions'
+        if urgent:
+            if not self.emergency.isEnabled():
+                return
+            self.emergency.setEnabled(False)
+            self.message.setText('已请求停止电脑操作，正在等待任务确认…')
+        else:
+            if self.pending:
+                return
+            self.pending = True
+            self.message.setText('正在处理任务操作…')
+        self.show_detail()
+        manager = self.manager
+
+        def execute():
+            """与 SwiftUI 共用任务指令校验，面板关闭后不再给已释放窗口发送回执。"""
+            try:
+                task_action(manager, dict(id=identifier, action=action, **values))
+                result = '已向有电脑操作权限的任务请求暂停。' if urgent else '操作已处理。'
+            except Exception as error:
+                result = str(error)
+            try:
+                self.operation_returned.emit(result, urgent)
+            except RuntimeError:
+                pass
+
+        QThreadPool.globalInstance().start(execute)
+
+    @Slot(str, bool)
+    def operation_finished(self, result, urgent):
+        """控制回执只更新当前快照，用户在执行期间选择的其他任务保持不变。"""
+        if urgent:
+            self.emergency.setEnabled(True)
+        else:
+            self.pending = False
+        self.message.setText(result)
+        if self.isVisible():
+            self.refresh()
+        self.show_detail()
 
     def act(self, action):
         """向管理器提交精确控制，失败原因留在界面，不影响其他任务。"""
         identifier = self.selected()
         if not identifier:
-            self.message.setText('bo s s，请先选择任务。')
+            self.message.setText('请先选择任务。')
             return
         try:
-            if action in {'pause', 'cancel'}:
-                self.manager.control(identifier, action)
-            elif action == 'resume':
-                self.manager.resume(identifier)
-            elif action == 'extend':
-                self.manager.resume(identifier, extra_seconds=1800, extra_calls=120)
-            elif action == 'supplement':
-                self.supplement(identifier)
-            elif action == 'prioritize':
-                self.manager.prioritize(identifier)
-            elif action == 'approve':
-                record = next(r for r in self.manager.list() if r['task_id'] == identifier)
+            record = self.records[identifier]
+            if action == 'supplement':
+                return self.supplement(identifier)
+            if action == 'approve':
                 request = record.get('action_request')
                 if not request:
                     raise ValueError('没有待确认操作')
                 if self.confirm_action(request):
-                    self.manager.approve_action(identifier)
+                    self.dispatch_action(identifier, action, digest=request['digest'])
+                return
             elif action == 'delete':
-                self.manager.delete(identifier)
-            elif action == 'open':
-                record = next(r for r in self.manager.list() if r['task_id'] == identifier)
+                if QMessageBox.question(self, '删除所选任务记录？', '删除恢复资料，已交付文件仍会保留。',
+                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return
+            elif action == 'extend':
+                if QMessageBox.question(self, '延长任务预算？', '增加 30 分钟和 120 次工具调用，可能增加模型用量。',
+                                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return
+            elif action in {'open', 'report'}:
                 if not record.get('report') or not Path(record['report']).is_file():
                     raise ValueError('该任务尚未交付结果文件')
-                QDesktopServices.openUrl(QUrl.fromLocalFile(str(Path(record['report']).parent)))
-            self.message.setText('操作已处理。')
+                path = Path(record['report'])
+                if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.parent if action == 'open' else path))):
+                    raise ValueError('未能打开结果文件')
+                return
+            self.dispatch_action(identifier, action)
         except Exception as error:
-            self.message.setText('bo s s，' + str(error))
-        self.refresh()
+            self.message.setText(str(error))
 
     def confirm_action(self, request):
         """显示精确动作及窗口截图标记，避免用户只能凭坐标批准视觉候选。"""
         if not request.get('preview'):
-            return QMessageBox.question(self, '确认本次具体操作', request['detail']) == QMessageBox.Yes
+            box = QMessageBox(QMessageBox.Question, '确认本次具体操作', request['detail'],
+                              QMessageBox.Yes | QMessageBox.No, self)
+            box.setTextFormat(Qt.PlainText)
+            box.setDefaultButton(QMessageBox.No)
+            return box.exec() == QMessageBox.Yes
         dialog = QDialog(self)
         dialog.setWindowTitle('确认截图中的操作目标')
         layout = QVBoxLayout(dialog)
         description = QLabel(request['detail'])
+        description.setTextFormat(Qt.PlainText)
         description.setWordWrap(True)
         layout.addWidget(description)
         preview = request['preview']

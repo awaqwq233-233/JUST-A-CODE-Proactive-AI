@@ -1,5 +1,6 @@
 """轻量桌面运行时；Gateway 路径不导入旧 Whisper/YOLO/PyAudio 栈。"""
 
+from contextlib import contextmanager
 from pathlib import Path
 import sys
 import threading
@@ -14,19 +15,27 @@ from src.brain.model_config import MODEL, CLOUD_MODELS
 
 
 def phone_notices():
-    """共享两端的检索菜单与授权说明，区分网页核对、外发图片和实时音画。"""
+    """两端共用本机复核与外部检索说明，各项授权互相独立。"""
     from .phone_search import CONSENT
     from .phone_web import REVERSE_CONSENT, WEB_CONSENT
     return {
-        "cloud": "手机画面仅在本机和百炼都检测到这次开口时尝试发送一张。旁人讲话也可能触发。"
-                 "为保持音色一致，续播提示、算式和型号等短句的文字可能另发给百炼合成并计费。",
+        "review": dict(label="本次用 9B 复核画面",
+                       hint="需在本机 LM Studio 预先加载 qwen3.5-9b，回答可能稍慢。",
+                       body="只复核你开口时的同一张图。沿用本机 LM Studio 地址，只用已加载的 qwen3.5-9b。"
+                            "未加载、忙碌或超时保留原答。不自动加载，不切换任务大脑，不增加联网权限。"),
+        "cloud": "语音问答在本机和百炼都检测到开口时尝试发送一张手机画面，旁人讲话也可能触发。"
+                 "手动测试画面也可能单独向百炼发送当前一张图。"
+                 "为保持音色一致，续播提示、算式、品牌、型号和已授权的任务短答可能另发给百炼合成并计费。",
         "reverse": dict(label="百度识图＋必应", title="本次允许向百度发送图片并用必应核对？", body=REVERSE_CONSENT,
-                        hint="问型号时向百度识图发送一张去除元数据的中央裁剪图。必应只收产品词，公开图片在 Mac 比对。"),
+                        brand="单问品牌且本机难辨时，也向百度传图、用必应核对",
+                        hint="语音或手动测试查型号时向百度识图发送一张去除元数据的中央裁剪图。必应只收产品词，公开图片在 Mac 比对。"),
         "web": dict(label="仅必应", title="本次允许免费网页搜索？", body=WEB_CONSENT,
+                    brand="单问品牌且本机难辨时，也向必应发送产品词",
                     hint="仅向必应发送受限产品词，不向必应传图。公开图片在 Mac 比对。"),
         "image": dict(label="百炼图搜图（另计费）", title="本次允许百炼图搜图？", body=CONSENT,
-                      hint="问型号时额外向百炼发送开口画面的中央区域，按用量另计费。"),
-        "off": dict(label="关闭联网搜索", hint="问型号时不调用联网搜索。"),
+                      brand="单问品牌且本机难辨时，也向百炼传图搜索（另计费）",
+                      hint="语音或手动测试问型号时，额外向百炼发送所选画面的中央区域，按用量另计费。"),
+        "off": dict(label="关闭联网搜索", hint="语音和手动测试问型号时均不额外联网搜图。"),
     }
 
 
@@ -88,7 +97,9 @@ class DesktopCallbacks(GatewayCallbacks):
 
     def on_task_event(self, state, detail):
         """同步大脑进度和真实报告；错误不宣称任务已完成。"""
-        if state == "running":
+        if detail.get("managed") and getattr(self.runtime.omni_client, "phone_usb", False):
+            pass  # 后台进度不能盖住当前的聆听、思考与播报状态。
+        elif state == "running":
             self.runtime.context.is_thinking = True
         elif state in ("completed", "submitted", "partial", "failed", "no_answer", "needs_input", "deferred", "error", "cancelled", "paused"):
             self.runtime.context.is_thinking = False
@@ -118,9 +129,9 @@ class GatewayRuntime:
         self.tasks = None
         self.brain_url = "http://127.0.0.1:12345"
         self.brain_model = MODEL
-        self._assistant_thread = None
-        self._assistant_cancel = threading.Event()
         self._assistant_lock = threading.RLock()
+        self._inputs_lock = threading.Lock()
+        self._phone_desk, self._overview = None, {}
         self.memory = None
 
     def start_memory(self):
@@ -158,7 +169,7 @@ class GatewayRuntime:
             self.on_state_change(running)
 
     def start(self, config):
-        """按本次授权只构造一个语音客户端，百炼不接收本地任务和记忆回调。"""
+        """按本次授权只构造一个语音客户端；手机工具与摄像、付费音画及搜图分别授权。"""
         if config.omni_backend not in {"gateway", "bailian"}:
             raise ValueError("旧 MiniCPM 后端已移除，请选择本地 Gateway 或百炼")
         if self.omni_client is not None:
@@ -174,17 +185,24 @@ class GatewayRuntime:
         if cloud and not config.bailian_consent:
             raise ValueError("请先明确同意向百炼发送本次会话的音画")
         config.validate_phone_search()
+        config.validate_phone_tools()
+        config.validate_phone_vision_review()
         if config.brain_model != self.brain_model:
             raise ValueError("大脑选择已变化，请在工作台重新确认")
         self.voice_name = "百炼" if cloud else "Gateway"
         media = dict(callbacks=DesktopCallbacks(self), phone_usb=config.gateway_phone_usb,
                      consent_web_search=config.phone_web_search, consent_reverse_search=config.phone_reverse_search,
+                     consent_brand_search=config.brand_search_consent,
                      consent_devices=True, input_device=config.gateway_input_device,
                      output_device=config.gateway_output_device, camera=config.gateway_camera,
                      video_fps=config.omni_fps, video_enabled=config.omni_video_enabled,
                      mic_gain=config.omni_mic_gain, session_seconds=config.gateway_session_seconds,
                      retry_limit=config.gateway_retry_limit)
         try:
+            if config.phone_tools:
+                from .phone_work import PhoneDesk
+                self._phone_desk = PhoneDesk(self, cloud_voice=cloud)
+                media["phone_work_factory"] = self._phone_desk.open
             if cloud:
                 self.omni_client = BailianClient(settings=BailianConfig.load(), consent_cloud=True,
                                                  consent_image_search=config.phone_image_search, **media)
@@ -194,6 +212,7 @@ class GatewayRuntime:
                     url=config.gateway_url, ref_audio_path=ROOT / Path(config.omni_ref_audio),
                     context_provider=None if config.gateway_phone_usb else self._memory_context,
                     transcription_enabled=config.gateway_transcription_enabled,
+                    consent_vision_review=config.phone_vision_review,
                     whisper_model_dir=config.whisper_model_dir, brain_url=config.gateway_brain_url,
                     brain_model=self.brain_model,
                     task_submitter=None if config.gateway_phone_usb else self.accept_voice_task,
@@ -214,6 +233,9 @@ class GatewayRuntime:
     def stop(self):
         """关闭客户端和设备，保留外部 Gateway/Worker/Metal 后端。"""
         self.running = self.omni_mode = False
+        desk, self._phone_desk = self._phone_desk, None
+        if desk:
+            desk.close()
         self.finish_reply()
         client = self.omni_client
         if client:
@@ -243,7 +265,7 @@ class GatewayRuntime:
             self.reply_finished_callback()
 
     def _desktop_pipeline(self):
-        """保留桌面待用资料。手机对话不接收电脑任务、文件或其他窗口的任务播报。"""
+        """隔离桌面直接派发与手机工具会话。手机资料只能由已授权任务入口按需领取。"""
         client = self.omni_client
         return None if getattr(client, "phone_usb", False) else getattr(client, "_pipeline", None)
 
@@ -263,7 +285,43 @@ class GatewayRuntime:
         if pipeline:
             pipeline.set_task_inputs(inputs)
         else:
-            self.task_inputs = inputs
+            with self._inputs_lock:
+                self.task_inputs = inputs
+
+    @contextmanager
+    def reserve_phone_inputs(self):
+        """领取后受理失败才原样归还。用户已重新选择、清空或切换大脑时不得覆盖新选择。"""
+        empty = {}
+        with self._inputs_lock:
+            inputs, model = self.task_inputs, self.brain_model
+            if inputs:
+                self.task_inputs = empty
+        try:
+            yield inputs
+        except BaseException:
+            with self._inputs_lock:
+                if inputs and self.task_inputs is empty and model == self.brain_model:
+                    self.task_inputs = inputs
+            raise
+
+    def test_phone_view(self, kind):
+        """二级测试菜单不创建新设备，只向同一在听会话提交两种固定请求。"""
+        client = self.omni_client
+        test = getattr(client, "test_phone_view", None)
+        return bool(kind in ("scene", "model") and self.running and getattr(client, "phone_usb", False)
+                    and callable(test) and test(kind))
+
+    def task_overview(self):
+        """展示现有后台任务，不因一次 UI 刷新启动模型或等待任务落盘。"""
+        if self.tasks:
+            overview = self.tasks.overview()
+            if overview is not None:
+                self._overview = overview
+        return dict(self._overview)
+
+    def phone_event(self, state, detail):
+        """即时工具和记忆结果仅展示在本机，语音由签发的短回执统一提供。"""
+        DesktopCallbacks(self).on_task_event(state, detail)
 
     def select_brain(self, model):
         """GUI 确认后立即切换新任务的模型，已提交任务仍绑定原模型。"""
@@ -294,6 +352,12 @@ class GatewayRuntime:
 
     def _managed_event(self, state, detail):
         """完成通知始终到GUI；原生播报只交给当前仍有效的语音管线。"""
+        desk = self._phone_desk
+        if desk is not None:
+            desk.event(state, detail)
+        if state == "stage_status":
+            return
+        detail = {key: value for key, value in detail.items() if key not in ('phone_session', 'phone_summary')}
         DesktopCallbacks(self).on_task_event(state, detail)
         pipeline = self._desktop_pipeline()
         if pipeline:

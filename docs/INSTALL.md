@@ -6,25 +6,27 @@
 
 ## English
 
-Long-term memory v2 is available through the production GUI/voice path. Gateway setup includes a separate CPU Chroma/BGE environment; existing machines can run `setup_new_computer.py --only memory`. Models and dependencies are pinned, runtime is offline, and private memory stays local. See section 23 for management and isolated validation.
+Long-term memory v2 is available through the production GUI/voice path. Gateway setup includes a separate CPU Chroma/BGE environment; existing machines can run `python3.11 new_computer_download/setup_new_computer.py --only memory`. Models and dependencies are pinned, runtime is offline, and private memory stays local. See section 23 for management and isolated validation.
 
 **Independent Agent prototype verified on 2026-10-18:** optional `--only agent` installs the pinned official Harness SDK/runtime and J.A.C. plugin into `.cache/agent/venv` on macOS 14+ arm64 / Python 3.11. Hash-checked wheels, mirror fallback and offline startup checks are included. Production voice now uses the unified JACBrain/Harness interface, and `--only gateway` also installs this separate environment. Existing machines can run `--only agent`; startup checks it before capture. See section 17.
 
-Option B was approved on 2026-10-06. M0 has been accepted by the user with the 30-minute soak explicitly waived. This guide provisions the isolated M0/M1 backend, probes and production Gateway CLI/GUI. `setup_new_computer.py --only gateway` (compatible alias: `--only m0`) installs Python 3.11 dependencies including PySide6 and verifies client/GUI imports without opening devices. The installer defaults to Gateway; all/pip/verify also use this current dependency set. Old MiniCPM runtime modes are removed.
+Option B was approved on 2026-10-06. M0 has been accepted by the user with the 30-minute soak explicitly waived. This guide provisions the isolated M0/M1 backend, probes and production Gateway CLI/GUI. `python3.11 new_computer_download/setup_new_computer.py --only gateway` (compatible alias: `--only m0`) installs Python 3.11 dependencies including PySide6 and verifies client/GUI imports without opening devices. The installer defaults to Gateway; all/pip/verify also use this current dependency set. Old MiniCPM runtime modes are removed.
 
 M0 requires Python 3.11, CMake, Xcode Command Line Tools, an external GGUF model directory and the two repositories pinned in [backend.lock.json](../backend.lock.json). It uses C++ Metal for inference and a Python Gateway / Worker for orchestration. No NVIDIA machine or speaker-embedding extraction is needed.
 
 The Chinese section below contains the same commands, one per block. Run environment commands from the J.A.C. root. Use persistent backend/model directories outside J.A.C.; replace placeholder paths with absolute paths. Do not install into `/tmp` or another OS temporary directory: cleanup can remove Git metadata, binaries and voice frontend resources while leaving empty folders and symlinks.
 
-Create `.cache/m0/venv` and install `requirements-m0.txt`. Use `start_m0_backend.py --preflight --verify-sha` before launching. The launcher binds all ports to loopback, disables upstream session recording, rejects occupied ports and terminates only its own children on Ctrl+C.
+Create `.cache/m0/venv` and install `new_computer_download/requirements-m0.txt`. For local speech, run the [preflight command](#gateway-preflight) with your Demo, engine and model directories. The launcher binds all ports to loopback, disables upstream session recording, rejects occupied ports and terminates only its own children on Ctrl+C.
 
-The Gateway URL is `ws://127.0.0.1:8006/v1/realtime?mode=video`. Inputs are 16 kHz mono float32 PCM Base64; outputs are 24 kHz mono float32 PCM Base64. The combined engine patch applies the TTS reference using two pinned CPU ONNX frontend models in the external GGUF directory's `voice-frontend/`. Install them with `prepare_native_voice.py --model-dir <GGUF-directory>/voice-frontend --download-models --self-test`; the installer verifies the frontend dependencies and the backend launcher verifies resource hashes. Derived conditions remain in ignored `.cache/voices/`. The client requires an applied-reference hash before opening devices. `--require-audio` checks native output presence; it does not establish perceptual voice similarity. The client supplies the version-specific audio/system prompt suffix; do not reuse it with another backend without checking its template.
+The Gateway URL is `ws://127.0.0.1:8006/v1/realtime?mode=video`. Inputs are 16 kHz mono float32 PCM Base64; outputs are 24 kHz mono float32 PCM Base64. The combined engine patch applies the TTS reference using two pinned CPU ONNX frontend models in the external GGUF directory's `voice-frontend/`. Install them with `.cache/m0/venv/bin/python new_computer_download/prepare_native_voice.py --model-dir <GGUF-directory>/voice-frontend --download-models --self-test`; the installer verifies the frontend dependencies and the backend launcher verifies resource hashes. Derived conditions remain in ignored `.cache/voices/`. The client requires an applied-reference hash before opening devices. `--require-audio` checks native output presence; it does not establish perceptual voice similarity. The client supplies the version-specific audio/system prompt suffix; do not reuse it with another backend without checking its template.
 
 The file probe proves protocol and native-audio transport only. The pinned Gateway limits video sessions to 300 seconds and audio sessions to 600 seconds. The M1 production client now rotates video sessions after 240 input seconds, with visible capture pauses and re-injection of the reference voice, supplied confirmed context and bounded assistant history. Untranscribed user speech is not reconstructed.
 
 The 40-second live run, ten rapid lifecycle cycles and two 225-second live sessions passed. The user confirmed satisfactory interaction and accepted M0 without the remaining soak. Original reports retain `soak_30min_verified=false` because that duration was not measured; it no longer blocks migration.
 
 For local voice, run `main.py` without arguments (or `main.py --gateway --gui`), click Start Backend and wait for readiness, then start voice. The main script selects the installed project Python 3.11 environment before dependency imports. Use headphones. Console device runs require `--consent-devices`. The optional [Bailian voice client](#bailian) runs independently of the local inference backend. It requires a workspace-specific API Host, an API Key and explicit approval for cloud transmission.
+
+Both workbenches show a live USB phone preview. Ask about the scene or product directly. The optional test menu uses the current frame and the same [image search settings](#phone-search). [Phone voice tasks](#phone-tools) are off by default and require separate approval each time voice starts. Choose the local task model for private files, memory and scoped Mac actions. Cloud task inference has its own billing and data sharing prompt.
 
 `verify_soak_duplex.py --consent-devices` measures 1,800 input seconds across eight 225-second video sessions while keeping the same backend running. It samples local health endpoints and process RSS, and saves aggregate/per-session counts even on failure. Devices restart between sessions; cross-session context restoration is not tested.
 
@@ -57,8 +59,10 @@ xcrun --sdk macosx --show-sdk-version
 | 操作 | 原生工作台 |
 |---|---|
 | 选择模型 | 「语音对话」顶部的两个滑块支持点按、拖动、方向键和辅助功能调节。放开后才确认所选档位。运行时先停止语音。 |
-| 切换页面 | ⌘1 至 ⌘5 依次打开语音对话、任务中心、长期记忆、设置和连接日志。⌘, 也可打开设置。 |
+| 切换页面 | ⌘1 至 ⌘5 依次打开语音对话、后台任务、长期记忆、设置和连接日志。⌘, 也可打开设置。 |
 | 新建任务 | ⌘N 打开「任务与资料」。可从对话区直接发文字任务。本地大脑可额外选文件或授权本次操作范围。 |
+| 检查手机输入 | 「语音对话」显示实时后摄画面和输入电平。需要排查时展开「测试工具」，按需选择「识别当前画面」或「识别物品型号」。 |
+| 查看任务 | 「后台任务」显示各项进度、状态、结果和可用操作。「任务与资料」可发布或预留资料。两路手机语音均可[单独开启任务](#phone-tools)。 |
 | 设备与后端 | 「设置 → 输入与输出」可刷新列表、调整设备与增益。「设置 → 语音服务」可配置本地后端目录、转写和参考音频。「大脑与百炼」可修改本地大脑地址及百炼凭据。 |
 | 开始或停止语音 | ⇧⌘V 或工具栏麦克风按钮。百炼语音每次启动单独确认传输。本地语音需先等后端就绪。 |
 
@@ -86,21 +90,23 @@ brew install python@3.11 cmake
 
 ### 2 建立独立环境
 
-可以用以下命令一键建立独立 M0/M1 环境并安装依赖；加 --dry-run 可预览且不产生修改。
+以下命令建立独立 M0/M1 环境并安装依赖。`--only m0`、`--only all`、`--only pip` 和 `--only verify` 兼容旧命令，都执行完整的 Gateway 安装与校验。仅查看计划时请用 `--dry-run`。
 
 ```bash
 python3.11 new_computer_download/setup_new_computer.py --only gateway
 ```
 
-macOS/Linux 也可从项目根目录使用包装脚本；它会原样转发安装参数：
+macOS 也可从项目根目录使用包装脚本，它会原样转发安装参数。
 
 ```bash
 bash new_computer_download/run.sh --only gateway
 ```
 
-Windows 可使用 `new_computer_download\run.bat --only gateway`，先确保 Python 3.11 可用；脚本采用 UTF-8 控制台编码。当前 Metal 后端仍以 macOS Apple Silicon 为开发和验收平台，Windows 后端运行未验收。
+完整 Gateway 安装包含固定的 Agent 组件，由安装脚本检查 macOS 14 及以上系统和 Apple Silicon 架构。Linux 的 `run.sh` 和 Windows 的 `new_computer_download\run.bat` 仍可转发独立维护阶段参数，Windows 包装脚本采用 UTF-8 控制台编码。这两个平台无法通过当前 Agent 安装阶段。
 
-以下是同等的手动步骤。
+安装器还会准备锁定的 CPU Whisper、独立 Agent 和长期记忆环境。在 macOS 26 及以上系统上会尝试构建原生工作台。手机组件另按[手机安装步骤](#phone-usb)准备，授权桌面控制前按第 22 节准备操作组件。运行时以仓库根目录各组件的 `*.lock.json` 和对应安装脚本为准。`--only memory` 用于当前长期记忆，`--only embed` 只供维护旧版 fastembed 环境。
+
+下列手动步骤只安装 M0/M1 的 Python 依赖。需要完整功能时，继续安装第 12、17、23 节对应组件，或直接用上面的 Gateway 安装命令。
 
 以下命令在 J.A.C. 根目录运行。现有 `.venv` 保留，M0 环境位于已忽略的 `.cache/`。
 
@@ -198,6 +204,8 @@ hf download openbmb/MiniCPM-o-4_5-gguf --revision db25077c33951fe163b42986fba013
 
 已安装旧 loopback 补丁的后端，应在确认源码只有该旧补丁时撤销它，再应用新的完整组合补丁并重新构建；不同时叠加两份补丁、不重置未知源码修改。启动器会核对最终完整 diff，不能只更新 Python 客户端。新资源安装完成后再执行第 6 节预检。官方 GGUF 文件与哈希保持不变。
 
+<a id="gateway-preflight"></a>
+
 ### 6 预检与启动
 
 回到 J.A.C. 根目录，替换以下三个目录参数。预检验证固定 commit、模型哈希和端口，不启动服务。
@@ -216,7 +224,7 @@ hf download openbmb/MiniCPM-o-4_5-gguf --revision db25077c33951fe163b42986fba013
 
 ### 7 协议与原生语音探针
 
-在第二个终端、J.A.C. 根目录运行。参考 WAV 通过 voice 字段转换成 16k float32 PCM；不需要 .pt、NVIDIA GPU 或 Voicebox。以下探针只发送仓库已有音频文件，不打开麦克风、摄像头或扬声器。
+在第二个终端、J.A.C. 根目录运行。参考 WAV 通过 voice 字段转换成 16k float32 PCM；不需要 .pt、NVIDIA GPU 或系统语音引擎。以下探针只发送仓库已有音频文件，不打开麦克风、摄像头或扬声器。
 
 客户端在开启设备前验证 `session.created.voice_conditioning` 中的参考 PCM 哈希；旧二进制未提供确认时明确拒绝。生产 Gateway URL 仍为 video 模式，文件回放验证该路径时应附测试 JPEG。`--require-audio` 只检查原生语音存在，听感相似度需另外试听；技术验证记录见 HISTORY.md 附 A4。
 
@@ -295,6 +303,19 @@ M1 采集层、原生播放、GUI 预览与手动启停已于 2026-10-07 获 bos
 
 ### 故障排查
 
+**单独检查 Mac 麦克风或摄像头。** 先停止语音，以下两条命令分别需要授权，均不保存媒体或联网。麦克风按 Gateway 的 48 kHz 单声道输入参数检查四秒电平和溢出，可加 `--input-device` 指定编号。
+
+```bash
+.cache/m0/venv/bin/python mic_check.py --consent-devices
+```
+
+摄像头只预览指定编号，按 Q 或 Esc 退出。USB 手机后摄请在工作台检查。
+
+```bash
+.cache/m0/venv/bin/python src/capture/camera.py --consent-devices --camera 0
+```
+
+- 在 macOS 上同时导入 OpenCV 和 PyAV 时，可能看到 `AVFFrameReceiver`、`AVFAudioReceiver` 重名警告。分别检查安装自检的退出码和实际音画。请保留完整错误日志，避免手动删除包内动态库。
 - `git rev-parse HEAD` 返回 128 /「后端源码目录缺失或 Git 仓库不完整」：核对「后端路径设置」中的 Demo/引擎目录。目录存在不代表源码完整；如果是临时目录，按第 3–5 节在长期目录重新克隆锁定 commit、应用完整组合补丁并编译，补齐音色前端；保留并核验现有大模型，不跳过 Git/SHA 校验。第 6 节预检通过后，再保存 GUI 路径并重开窗口。此错误属于本机安装损坏，不撤销已有 M0 用户验收。
 
 - 停止后画面两侧残留、第二次启动报 RuntimeError / session_failed：2026-10-07 已完善整控件清屏与关闭握手，boss 已确认真实 GUI 恢复正常。旧客户端会过早断链；固定版本上游还会在 C++ 清理完成前报告关闭。手动停止现先停采集、保留 8 秒接收尾窗，等待关闭确认与连接关闭，再冷却 1 秒；GUI 显示「停止中…」并禁用启动，约 9 秒后恢复，超时则提供「重试停止」。退出窗口同样等待清理，不强制结束进程。旧版本升级时须先重启已受影响的后端，再按第 9 节重开 GUI；无需重装依赖或模型。该收尾窗口是固定版本兼容处理，不代表上游竞争或长期稳定性已验证。
@@ -302,7 +323,7 @@ M1 采集层、原生播放、GUI 预览与手动启停已于 2026-10-07 获 bos
 - queue_done 超时：检查 Worker 已注册、三个健康接口正常，以及 output/m0 下的日志。
 - 无 audio 增量：原生 TTS 验收尚未通过，检查全部 Token2Wav / TTS 模块和参考音。
 - 中文字体异常：DOCX 使用显式东亚字体；如 Windows 缺少字体，安装对应字体后再检查页面渲染。Python 和 Markdown 文件统一 UTF-8。
-- 依赖冲突：当前运行环境为 Python 3.11 `.cache/m0/venv`；根 `requirements.txt` 直接引用 `requirements-m0.txt`，`requirements_fixed.txt` 是历史组件快照。原生音色前端新增 onnxruntime / kaldi-native-fbank；已有机器须更新当前清单并安装 voice-frontend 资源、重新应用组合补丁和构建后端。安装器默认 Gateway，原 `.venv` 保留但不作为主程序环境。
+- 依赖冲突：当前运行环境为 Python 3.11 `.cache/m0/venv`；根 `requirements.txt` 直接引用 `requirements-m0.txt`。旧依赖快照和根目录 ffmpeg 已退出安装清单。兼容选项 `--only ffmpeg` 只检查 Gateway 中的 PyAV，`--only embed` 使用与 `--only memory` 相同的固定资源。原生音色前端新增 onnxruntime / kaldi-native-fbank；已有机器须更新当前清单并安装 voice-frontend 资源、重新应用组合补丁和构建后端。安装器默认 Gateway，原 `.venv` 保留但不作为主程序环境。
 
 ### 11 M2a：独立 Qwen 只读任务与文件验证
 
@@ -382,7 +403,7 @@ GUI 内先启动后端再启动语音，戴耳机。第一轮使用明确短句�
 
 2026-10-08 电池抢答修复只修改客户端，不需要再次编译后端：关闭并重新打开 GUI。启用“本地转写与电脑任务”，戴耳机，等正在播放的语音结束后说“查一下电池电量”。界面应先显示确认的用户原话，再显示“大脑 · 工具已返回实际结果”、`get_system_info`、查询时间及真实百分比，随后生成报告并播报证据。只出现 J.A.C. 自称“正在查询”或一个数字不能证明工具已调用。
 
-开启本地转写时，常规回复等待 VAD/Whisper 判定。系统请求丢弃感知模型的抢答，只有明确匹配且通过校验的指令能派发。桌面指令与实际播放重叠时仅出现语音提醒，等说完再重说。问候、普通回采和手机问答不会显示查询失败。若转写服务异常，音画上行保留，未核验的播报暂停，停止语音后重新启动。已交给声卡的音频块无法撤回。实际工具回执、参数和时间可在「最新报告」或「任务中心」核对。
+开启本地转写时，常规回复等待 VAD/Whisper 判定。系统请求丢弃感知模型的抢答，只有明确匹配且通过校验的指令能派发。桌面指令与实际播放重叠时仅出现语音提醒，等说完再重说。问候、普通回采和手机问答不会显示查询失败。若转写服务异常，音画上行保留，未核验的播报暂停，停止语音后重新启动。已交给声卡的音频块无法撤回。实际工具回执、参数和时间可在「后台任务」里的对应报告中核对。
 
 VAD 累计有声不足 300 ms 的短候选、重复片尾套话和人声不足片段静默丢弃。部分完整句的低置信度原因只记入「连接日志」，连续失败十秒内最多一次，成功转写重置。它们属于独立的语音片段，不会覆盖已确认的对话。工具白名单和置信度门槛不变。
 
@@ -589,11 +610,13 @@ python3.11 new_computer_download/setup_new_computer.py --only agent
 
 ### 20 开放任务与微信直读
 
-GUI「任务与资料」支持任务文字、文件选择、目录首层及粘贴正文。点击发布即可后台执行，不要求启动语音；留空任务则把资料范围交给下一项语音开放任务，使用后清除。语音任务仍受转写质量、重叠、15秒时效、忙碌和会话代次保护；旧单步重连取消；开放长任务按第21节独立恢复。取消任务按钮撤销后续读取和交付，已发生的界面导航不能撤回。
+「后台任务 → 任务与资料」支持任务文字、文件选择、目录首层及粘贴正文。直接发布文字任务无需启动语音。留空任务可将资料预留给下一项明确引用它的语音任务。[手机语音任务](#phone-tools)须在工作台另行启用。Mac 本地语音单步指令仍受转写质量、播放重叠、时效、忙碌状态和会话代次保护，重连会取消尚未派发的指令。已受理的长任务按第 21 节独立恢复。取消只阻止后续读取或交付，已发生的界面导航无法撤回。
 
 资料格式：TXT、Markdown、CSV、TSV、JSON、日志、Python、DOCX、XLSX。单文件最多8 MiB，目录只取首层支持文件，最多40份；不追随符号链接，UTF-8/BOM/GB18030严格解码。分页读取的节选不会标成全量总结。基础探针XLSX生成文字单元格，长任务XLSX保留数字/布尔类型，不执行输入公式、宏或外链；公式来源只读缓存值并标注未经重算。文字PDF已支持，旧版DOC/XLS及扫描图片OCR尚不支持。
 
-基础探针单次180秒/12次调用；生产长任务分阶段并保留累计预算，见第21节。结果目录为 `output/m2/qwen/<task_id>/`，包含 `report.txt`、`evidence.json` 和实际新产物；用「打开最新报告」或「打开结果文件夹」查看。长回复只提示看文件；短答复可经既有MiniCPM原生链路播报。模型归纳仍可能出错，证据可检查不等于结论自动正确。
+明确要求 CSV 时，表格工具输出带 UTF-8 BOM 的中文 CSV，处理可能触发公式的文字并回读校验。Excel 仍用 XLSX，Word 使用 DOCX。手机任务按要求逐一核对交付格式，例如“汇总我选的两个 CSV，以 Word 文档的形式输出”只要求交付 DOCX。只要求口答时可直接答复。可以读取文字 PDF，手机任务暂不生成 PDF。
+
+基础探针单次180秒/12次调用；生产长任务分阶段并保留累计预算，见第21节。结果目录为 `output/m2/qwen/<task_id>/`，包含 `report.txt`、`evidence.json` 和实际新产物；可在「后台任务」中打开报告。长回复只提示看文件；短答复可经既有MiniCPM原生链路播报。模型归纳仍可能出错，证据可检查不等于结论自动正确。
 
 微信直读只支持macOS。安装阶段使用已有Apple Command Line Tools构建并本地签名 `.cache/agent/native/JACWeChatReader.app`，不新增Python依赖或下载模型。已有机器执行以下完整命令更新Agent组件；不需重编译MiniCPM后端。
 
@@ -617,14 +640,14 @@ GUI「任务与资料」支持任务文字、文件选择、目录首层及粘�
 .cache/m0/venv/bin/python verify_assistant.py --task "总结资料并生成任务表格" --text "任务：检查设计；负责人：小王；截止：10月28日。"
 ```
 
-需要云端的任务只生成 `handoff.json`，状态 `deferred`，明确未提交、手机未发送；无自动重试或后台补交。`src/brain/agent/cloud.py` 的 `OpenClawAdapter` 是J.A.C.适配协议，提供submit/status/cancel及独立交付回执。未来绑定实际OpenClaw部署版本、认证、幂等/取消、明确获准附件与手机接收方后再联调；不能把该接口当成已经接好的服务器，也不能假定官方提供同名HTTP端点。当前实现不自动上传私有资料，不把全历史或模型口头完成当成执行证据。
+需要转交外部 OpenClaw 的任务只生成 `handoff.json`，状态 `deferred`，没有提交、自动重试或手机发送。`src/brain/agent/cloud.py` 的 `OpenClawAdapter` 仍是预留协议。工作台目前可选的两个[百炼任务大脑](#bailian)使用独立的模型接口和授权流程。
 
 
 ### 21 可恢复长任务与扩展工具
 
-生产GUI启动后恢复 `data/tasks/` 的任务。任务中心可暂停、继续、取消、移到队首、补充文件/说明、确认刷新已变文件、延长预算和删除停止的恢复记录。删除记录不删除已交付文件；实际资料、聊天、运行时历史与产物均不可提交Git。停止语音继续任务，关闭窗口保存并停止，未安装系统后台服务。
+启动工作台后从 `data/tasks/` 恢复任务。打开「后台任务」查看进度与结果，选中具体任务可暂停、继续、取消、移到队首、补充资料或说明、确认刷新已变文件、延长预算和删除已停止的记录。删除记录保留已交付文件。实际资料、聊天、运行时历史和产物均不要提交到 Git。插话、停止语音、重连和关闭任务面板均不暂停已受理的后台任务。退出工作台时保存并停止，未安装系统后台服务。
 
-一项运行，最多五项等待。每阶段180秒/12次调用，全任务默认30分钟有效执行时间/120次调用，预算到达暂停；“增加30分钟/120次”明确延长。异常退出未核销阶段最多按180秒保守计费；不将等待用户计入执行时间。恢复复用已保存微信快照，输入文件变化须在补充资料中确认刷新，不自动覆盖原文件或重放结果不明的外部动作。
+模型任务和电脑操作串行执行。手机发起的简单天气或本机状态查询可以同时处理，队列最多五项等待。侧栏汇总待处理数量，并行时另列正在处理和排队的数量。每阶段 180 秒、12 次调用，全任务默认 30 分钟有效执行时间、120 次调用。预算到达时暂停，可明确延长。异常退出未核销的阶段最多按 180 秒保守计入，等待用户的时间除外。恢复时复用已保存的微信快照。输入文件改变后须在补充资料中确认刷新，程序不会自动覆盖原文件或重放结果不明的外部动作。
 
 本轮新增固定 `pypdf==6.21.2` 到Gateway依赖及安装自检；原Agent七包、模型和MiniCPM补丁未变。PDF解析为有界子进程，最多8 MiB、150页、100万字、20秒；macOS以父进程内存采样和CPU限额保护，不能声称瞬时内存硬隔离。扫描页明确标注未OCR。Office解压上限16 MiB，表格最多10000行/40列，数值转换失败不会当零；不执行公式或宏。安装器国内镜像失败按已有机制回退官方源。
 
@@ -646,7 +669,7 @@ GUI「任务与资料」支持任务文字、文件选择、目录首层及粘�
 .cache/m0/venv/bin/python verify_long_tasks.py --list
 ```
 
-开发验证可指定 `--store` 和 `--output` 隔离目录；`--resume` 使用实际列表中的原任务号，`--refresh`确认重新读取变化输入，`--extend`延长一次预算。通常直接使用GUI任务中心，无须复制任务号。程序检查不证明主观内容完全正确；当前自动附件下载、可靠逐消息时间范围、完整微信历史及真实OpenClaw/手机交付均未开放。
+开发验证可指定 `--store` 和 `--output` 隔离目录；`--resume` 使用实际列表中的原任务号，`--refresh`确认重新读取变化输入，`--extend`延长一次预算。平时在工作台的「后台任务」中操作即可。内容准确性还需核对。微信附件自动下载、逐消息时间筛选、完整微信历史、OpenClaw 实际接单和跨设备文件发送仍未开放。
 
 
 ### 22 电脑操作、文件编辑与隔离执行
@@ -679,9 +702,9 @@ brew install colima docker
 
 首次桌面操作须在macOS系统设置给项目 `.cache/actions/native/JACDesktopController.app` 开启「辅助功能」；截图定位另外需要「屏幕与系统音频录制」。本机boss已授予两项权限，新机器需重新授予。权限缺失不会默默改用其他组件。
 
-使用本地大脑时，打开「任务与资料」，开启「允许指定范围内的电脑操作」（Qt 为「设置本次电脑操作范围」），选择具体目录并勾选编辑/运行权限，或填写网站完整网址、选择应用；输入任务再发布。只授权文件资料不会自动取得编辑权限。示例任务：“修复工作目录check.py中的加法错误，保留函数注释，提交后运行验证并交付报告。”目录应是小型专用工作区，不能直接授权整个磁盘/主目录。原文件同时作为资料附件时，自身编辑也会触发附件版本变化，按任务中心提示刷新资料再继续。
+使用本地大脑时，打开「任务与资料」，开启「允许指定范围内的电脑操作」（Qt 为「设置本次电脑操作范围」），选择具体目录并勾选编辑/运行权限，或填写网站完整网址、选择应用；输入任务再发布。只授权文件资料不会自动取得编辑权限。示例任务：“修复工作目录check.py中的加法错误，保留函数注释，提交后运行验证并交付报告。”目录应是小型专用工作区，不能直接授权整个磁盘/主目录。原文件同时作为资料附件时，自身编辑也会触发附件版本变化，按「后台任务」提示刷新资料再继续。
 
-任务中心显示待确认具体动作；截图确认同时显示标记预览。普通控件操作后必须核验实际结果。密码由用户手动输入；不确定结果先检查应用实际状态，在「补充资料」填写结果并勾选已核对。暂停/取消只能阻止后续动作，已发出的事件不能撤回。重启后UI任务需手动继续；“停止电脑操作”暂停所有具备操作权限的任务。
+「后台任务」显示待确认的具体动作。截图确认同时显示标记预览。普通控件操作后必须核验实际结果。密码由用户手动输入；不确定结果先检查应用实际状态，在「补充资料」填写结果并勾选已核对。暂停/取消只能阻止后续动作，已发出的事件不能撤回。重启后UI任务需手动继续；“停止电脑操作”暂停所有具备操作权限的任务。
 
 边界：编辑UTF-8文本/代码（256 KiB/文件），保留BOM与CRLF；单事务20文件/2 MiB；代码副本200文件/8 MiB、60秒、禁网，未预装业务第三方依赖，容器产物不回写原目录。浏览器观察最多80个控件/3500字，桌面最多100个控件；模型每次接收12控件和1200字页面文字，可按next_offset分页，复杂任务仍受上下文预算约束；固定导航键不等于任意快捷键。暂不提供网页上传/下载、任意宿主shell、密码代填、OCR产物或所有应用兼容保证。状态、截图、浏览器资料及备份均不进Git。
 
@@ -708,7 +731,7 @@ Python 3.11，macOS Apple Silicon为当前验证平台。Gateway安装默认准�
 .cache/m0/venv/bin/python verify_memory.py --model
 ```
 
-GUI现有启动命令保持不变，“长期记忆”窗口提供查看来源、更正、删除、清空、自动记忆开关、本次暂停和索引重建。真实语音需要原有转写开启；关闭转写不能自动记住麦克风内容。2026-12-01 的视觉问答需要更新既有引擎，请先停止后端，再从项目根目录执行 `.cache/m0/venv/bin/python new_computer_download/update_native_backend.py --build`。新装使用已登记的完整组合补丁。启动后，旧二进制缺少视觉扩展时 GUI 会显示升级提示。新建 GUI 天气任务原话明确要求桌面时，程序将已核验 Word 增建到系统桌面。目录不可用或目标冲突时请在任务中心选择“另存 Word”。隔离验证不写实际桌面。文件回放的默认任务库按运行隔离在 `.cache/agent/replays/`。CLI `--no-memory`只关闭该次CLI；文件回放默认不写实际记忆，显式`--memory-dir`才接隔离存储。
+GUI现有启动命令保持不变，“长期记忆”窗口提供查看来源、更正、删除、清空、自动记忆开关、本次暂停和索引重建。真实语音需要原有转写开启；关闭转写不能自动记住麦克风内容。2026-12-01 的视觉问答需要更新既有引擎，请先停止后端，再从项目根目录执行 `.cache/m0/venv/bin/python new_computer_download/update_native_backend.py --build`。新装使用已登记的完整组合补丁。启动后，旧二进制缺少视觉扩展时 GUI 会显示升级提示。新建 GUI 天气任务原话明确要求桌面时，程序将已核验 Word 增建到系统桌面。目录不可用或目标冲突时请在「后台任务」选择“另存 Word”。隔离验证不写实际桌面。文件回放的默认任务库按运行隔离在 `.cache/agent/replays/`。CLI `--no-memory`只关闭该次CLI；文件回放默认不写实际记忆，显式`--memory-dir`才接隔离存储。
 
 默认真源`~/.jac/memory/memory-v2/state.json`，Windows默认`%APPDATA%/jac/memory/memory-v2/state.json`。`JAC_MEMORY_DIR`指定父目录。不要将实际记忆放到公开目录；项目内`data/memory/`、`memory-private/`、`memory-data/`、`.jac/`和所有`memory-v2/`均已忽略。模型在`.cache/memory/models/`，独立依赖在`.cache/memory/venv/`。`MEMORY.md`与`daily/*.md`只是视图，应通过GUI更正事实。
 
@@ -717,6 +740,14 @@ GUI现有启动命令保持不变，“长期记忆”窗口提供查看来源�
 <a id="phone-usb"></a>
 
 ## MIX 2S 有线输入与 Mac 耳机输出
+
+**升级顺序。** 先停止服务并退出工作台。后端补丁决定本地预制缓存的版本，旧补丁会使新版预制检查失败。先升级引擎，再运行下面的手机安装命令。
+
+已有本地后端且工作台保存过目录时，更新固定引擎补丁并重编译。当前补丁新装的后端和只用百炼的机器可跳过。更新程序只接受登记过的旧补丁或干净的固定版本，发现未知修改先保留现场。
+
+```bash
+.cache/m0/venv/bin/python new_computer_download/update_native_backend.py --build
+```
 
 在 Apple Silicon Mac 完成 Gateway 环境安装后，执行可选的手机阶段。版本、来源、大小和 SHA256 见[手机组件清单](../phone.lock.json)。安装器核对 scrcpy、手机端服务、ADB 和 `PhoneLabels.swift`，编译 Vision 工具，验证合成型号卡与同图比对。已配置本地后端时，先停止后端并退出工作台，安装器会按需暂时启动已锁定的 MiniCPM 生成原声。安装不打开摄像头、麦克风或声卡。旧机器也需更新，成功后重启工作台。
 
@@ -735,7 +766,7 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 **查图浏览器。** 手机阶段按 [actions.lock.json](../actions.lock.json) 使用独立 Playwright 环境与本机 Chrome，缺 Chrome 时准备配套 Chromium。不会启用桌面操作、读取个人浏览器资料或申请控制权限。仅安装必应或百炼图搜图可加 `--skip-phone-reverse`。跳过只影响安装，已有组件不会被删除。网页改版、验证或网络不可用时，百度可能没有可用来源。
 
-**本地复刻原声。** 已保存本地 Demo、引擎和模型目录时，按 `OMNI_REF_AUDIO` 或默认的 `voices/silverwalf_voice.wav` 准备 0 至 99、算式前缀及 9 条常用句。模板、模型锁和复听版本一同决定缓存目录，私有文件留在 `.cache/phone/native/`。首次约需几分钟。未配置本地后端会跳过预制，配置完成后可单独执行下面的命令。首次生成或切换参考音前先停止后端。若工作台另选本地参考音，将其路径作为 `--reference` 参数传入，仅使用已获授权的音频。
+**本地复刻原声。** 已保存本地 Demo、引擎和模型目录时，按 `OMNI_REF_AUDIO` 或默认的 `voices/silverwalf_voice.wav` 准备 0 至 99、算式前缀及 9 条常用句。模板、模型锁和复听版本一同决定缓存目录，私有文件留在 `.cache/phone/native/`。首次约需几分钟。未配置本地后端会跳过预制，配置完成后可单独执行下面的命令。首次生成或切换参考音前先停止后端。可先设置 `JAC_DEMO_DIR`、`JAC_ENGINE_DIR`、`JAC_MODEL_DIR`，或在工作台保存三个目录。终端 `--voice` 相对调用目录，`OMNI_REF_AUDIO` 相对仓库根。显式选项优先，未指定时使用环境设置。若工作台另选本地参考音，将其路径作为 `--reference` 参数传入，仅使用已获授权的音频。
 
 ```bash
 .cache/m0/venv/bin/python new_computer_download/prepare_phone_voice.py
@@ -765,21 +796,83 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 .cache/m0/venv/bin/python main.py --phone-usb --consent-devices --transcription
 ```
 
-转写开启时，视觉问句按语音起点取帧，随身入口只处理对话与感知。关闭转写后，模型直接接收每秒配对的音画。连接中断会结束本次采集，按配置的重试次数重新建会话。若重试用尽，重新插线、解锁并确认授权，再启动语音。
+上面的终端命令仅启用手机对话与感知。开启转写后按语音起点取帧，关闭本地转写后模型直接接收每秒配对的音画。重连时采集暂停，按配置的重试次数重新建会话。若重试用尽，重新插线、解锁并确认授权，再启动语音。
+
+**检查取景。** 两个工作台都在「语音对话」显示实时后摄。重连或约 1.5 秒收不到新画面时会清除旧预览。默认直接提问。排障时展开「测试工具」，选择「识别当前画面」或「识别物品型号」。这两个入口只在当前手机语音就绪、有新画面且满足转写条件时可用。若提示尚未提交，请等当前回答结束再试。测试使用点击时的画面，语音提问使用开口时的画面。结果出现在对话里。
+
+**测试费用与传输。** 测试沿用本次[型号检索授权](#phone-search)，不能额外开启联网识图。选「关闭联网搜索」时，仍可按当前语音线路识别画面和可见标识。百炼语音的每次手动测试可能单独向百炼发送一张图并按量计费。百度识图或百炼图搜图收到的额外裁图取决于当次检索授权。
 
 更新手机组件后重启工作台，无需重下 MiniCPM 或 Whisper。新机的 Gateway 安装自检用合成图、静音与模拟转写检查 JPEG 编码、取帧、连续取景、发图筛选、草稿改写、有声判断、手机词表及短句判定。安装自检还会用模拟网页标题和空回执验证两路搜索，全程不向搜索服务发送请求。手机安装阶段还用内置几何图和合成音离线检查两个新增模型。默认的 Whisper 自检依次启动桌面和手机子进程，各转写一秒静音并显示配置的线程数。手机端在 8–15 个逻辑核时使用 4 个 CPU 线程，至少 16 核时使用 8 个。更少或未知核数及桌面端使用 2 个。两条路径都在手机解码线程比较开口前的相邻帧，预览仍显示当前画面。终端报告的 `stats.onset_frames` 统计命中 15 fps 短时缓存的次数，`onset_sharper_frames` 统计其中改选较清晰画面的次数，`onset_max_age_ms` 是这些缓存命中里画面与开口的最大时间差。百炼实际发图数另看 `stats.images_sent`。
 
-已有本地后端且工作台保存过目录时，更新固定引擎补丁并重编译。当前补丁新装的后端和只用百炼的机器可跳过。更新程序只接受登记过的旧补丁或干净的固定版本，发现未知修改先保留现场。
+**独立解码检查**
+
+手机的 H.264 与 Opus 在单独的 Python 进程里解码，避免 macOS 在同一进程载入两个版本的 FFmpeg。程序通过管道传递画面、音频和原始时间戳，解码不创建媒体文件。依赖沿用 Gateway 的 PyAV。更新后可以先运行离线自检。
 
 ```bash
-.cache/m0/venv/bin/python new_computer_download/update_native_backend.py --build
+python3.11 new_computer_download/setup_new_computer.py --only ffmpeg
 ```
+
+<a id="phone-vision"></a>
+
+**可选的本机视觉复核**
+
+只在本地语音、USB 手机、本地转写和视频同时启用时使用。默认关闭。用户问数量、材质、对比、读数或同图多问时，程序可用已加载的 9B 对开口图再看一次。查型号时还能提供外观检索线索，型号仍由查图证据核对。它不能调用工具或读取任务、历史和长期记忆。问答不需要开启「用手机语音下达任务」。搜图传输另按检索开关和本次授权执行。
+
+首次准备时单独执行下列可选步骤，普通安装不下载这两份模型。安装器按 [phone-vision.lock.json](../phone-vision.lock.json) 校验 Q4_K_M 与 BF16 投影两份文件，共约 6.55 GB。先用固定镜像，失败回退源站。已有同名权重可在命令后加 `--reuse-from` 和所在目录，跳过镜像可用 `--no-mirror`。
+
+```bash
+python3.11 new_computer_download/setup_new_computer.py --only phone-vision
+```
+
+离线复查已安装文件，不下载、不启动模型。
+
+```bash
+python3.11 new_computer_download/setup_new_computer.py --only phone-vision --check
+```
+
+请先在工作台把本地语音后端启动到就绪，并按第 11 节打开 LM Studio 回环服务。只加载下列一个复核实例，保留模型的默认实例名。
+
+```bash
+lms load qwen3.5-9b --parallel 1 -c 4096 --yes
+```
+
+在「设置 → 语音服务」或 Qt「设置 → 语音」选择「本次用 9B 复核画面」，再启动语音。终端运行 Gateway 时可在已明确指定 `--phone-usb --transcription --consent-devices` 的命令后增加 `--consent-vision-review`。停止语音后本次许可失效。模型未运行、忙碌或超时则保留首答，应用不会替你装载、卸载或改用其他模型。结束后如不再使用此实例，可以单独卸载。
+
+```bash
+lms unload qwen3.5-9b
+```
+
+本机 48 GiB 测试中，8192 上下文的 9B 与 MiniCPM 在会话重建时触发过内存警告。先启动语音、再以 4096 上下文加载复核模型，随后连续处理 80 张静态图未触发警告。仅做耳机基线测试可先关闭复核。注意观察内存压力，避免同时常驻本机 35B、9B 和 MiniCPM。复核仅为可选项，百炼实时语音不需要本机复刻声或本机视觉模型。
+
+<a id="phone-tools"></a>
+
+**在手机对话中使用任务工具**
+
+此功能默认关闭。使用现有 Gateway 和 Agent 环境，已安装当前组件的机器更新源码并重启工作台即可。安装自检用模拟转写核对授权、读数、画面转清单和 CSV 回读，不会执行真实任务。需要分析文件、生成报告等多步推理时，先按第 11 节加载本地 35B，或配置[百炼任务模型](#bailian)。
+
+1. 停止语音，在首页选择「USB 手机后摄与麦克风」，分别选好语音线路和任务大脑。本地语音开启「本地转写与视觉问答」。百炼实时语音自带转写。
+2. 原生工作台打开「设置 → 语音服务」，Qt 打开「设置 → 语音」，勾选「用手机语音下达任务」。每次启动都需单独确认本次任务授权。设备、百炼实时语音、查图和云端任务模型分别授权。取消其中一项会停止本次启动，可关闭不需要的功能后重试。
+3. 先问“现在电脑电量是多少”，再试“查一下上海明天的天气”。简单本机读数直接答复。联网查询、生成文件等任务受理后，可在「后台任务」查看请求、进度、结果与报告。插话会打断当前播报，已受理的后台任务继续运行。要暂停指定工作可说“暂停刚才的任务”。目标不唯一时，在列表里选中对应任务后操作。
+   在同次连接的 45 秒内，再问“那后天呢”“下午三点呢”“换成杭州呢”。地点没说全时，25 秒内可以直接补地名。问本机电池时长只有系统已给出估计值才读出。换话题或断线后请重新指定要查的对象。
+
+4. 使用本地任务大脑时，可在「后台任务 → 任务与资料」选择文件、粘贴文字或指定本次操作范围，留空任务后点「留给下一项任务」，Qt 点「发布任务 / 保存本次资料」。再说“汇总我选的两个 CSV，生成一份 Word 文档”。资料只供明确引用它并成功受理的任务使用。闲聊、天气查询和未受理的请求都不会消耗资料。切换任务大脑会清除待用资料。
+
+| 范围 | 数据与权限 |
+|---|---|
+| 本地 35B | 只使用为任务选定的资料。读取微信需点名会话并有第 20 节所述的系统授权。受限电脑操作仍需第 22 节的范围和确认。记忆沿用第 23 节的本机规则。两路手机语音均可选择本地任务大脑。未选 9B 时，仅当本地语音和本地任务同时启用、模型已加载且空闲时，部分视觉提问可交给本机 35B 复核同一帧。测试工具中的按钮不调用这次复核。 |
+| 云端 35B 或 Max | 任务转写、主动粘贴的文字和必要工具结果可能发给百炼并计费，多步任务可能多次调用。此档不读取本机文件、微信或长期记忆，不执行电脑操作。 |
+| 画面与联网任务 | 可以问“请查一下这个杯子的材质和保养方法”。问价格、规格等信息时可能自动联网。公开搜索可使用你提出的检索词，画面提供的关键词限物名、材质、品牌和已核对的型号。原图按语音与查图授权处理。请将本机私有资料处理与公开搜索分开提出。 |
+| 百炼语音播报 | 在本次任务授权内，公开查询简答、已核对的公开表格行数和合计，以及你询问的时间、电量、CPU、内存、数据盘容量、开机时间和时长可能另发给百炼，以所选音色播报并计费。本机私有资料的结果只播报状态，正文在 Mac 上查看。麦克风本身仍按实时语音授权持续上传，请勿口述秘密。 |
+
+工具执行依据核实后的用户语音转写。图片文字、网页或模型回复不能授权新操作。任务请求和交付结果保存在 Mac，位置见第 20、21 节。关闭「问型号时」的联网搜索只影响额外搜图，已经授权的公开查询任务仍可能联网。
 
 <a id="phone-search"></a>
 
-**语音问型号。** 选择「USB 手机后摄与麦克风」，在设置的「问型号时」选一种方式。默认选中「百度识图＋必应」，启动语音前须确认当次授权。取消后可改为「仅必应」或「关闭联网搜索」再启动。本地需要开启「本地转写与视觉问答」。云端仍须单独同意实时音画传输。切换任务大脑不会替手机语音授权。
+**内存与设备选择。** 48 GiB 的 M5 Pro 在本机 MiniCPM 与本地 35B 同时初始化时出现过内存压力警告。进行本地耳机测试时先使用单独的 MiniCPM。本机时间、电量、天气和常规查图无需常驻 35B。要同时处理需要大脑的工作，可以选百炼语音和本地任务，或在同意云端任务授权及费用后选择本地语音和云端任务。应用不会因本地模型缺失自动改用云端。
 
-把**一件物品**放在预览中央，直接问“这是什么型号”“这是什么手柄”或“这台手机是哪一款”。没有拍照按钮。只取本句开口画面，无须展示文字或 Logo。手柄尽量露出方向键、摇杆、功能键和面键。手机尽量保留相机台两端、镜头和边框。画面过旧、断流时不会拿后面的画面冒充原照片。
+**语音问型号。** 直接询问型号无需启用手机任务。选择「USB 手机后摄与麦克风」，在设置的「问型号时」选一种方式。默认选中「百度识图＋必应」，启动语音前须确认当次授权。取消后可改为「仅必应」或「关闭联网搜索」再启动。本地需要开启「本地转写与视觉问答」。云端仍须单独同意实时音画传输。切换任务大脑不会替手机语音授权。
+
+把**一件物品**放在预览中央，直接问“这是什么型号”“这是什么手柄”或“这台手机是哪一款”。语音提问直接取本句开口画面，无须点击按钮或展示文字、Logo。手柄尽量露出方向键、摇杆、功能键和面键。手机尽量保留相机台两端、镜头和边框。画面过旧、断流时不会拿后面的画面冒充原照片。
 
 | 模式 | 行为和费用 |
 |---|---|
@@ -812,9 +905,11 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 .cache/m0/venv/bin/python main.py --backend bailian --phone-usb --consent-devices --consent-cloud --consent-image-search
 ```
 
+**单独问品牌。** 选择一种检索方式并在工作台启动时额外勾选“单问品牌且本机难辨时”。未勾选时不额外查询，终端常规型号开关也不包含品牌用途。勾选后仍优先读清晰商标。只对完整的单件品牌问题，复用当时筛查过的开口图，按对应模式给百度发图、给必应发产品词或给百炼另传图片并付费。明确拒绝联网、口述转引、多个目标和手动测试都不触发这条补查。问方位时原图先做敏感内容筛查，再检查目标区域。检索结果只取同类别、单一厂牌，不将检索页原文交给合成。停止语音后下次仍需勾选。已发送的请求无法撤回。
+
 **怎样判断结果可信度**
 
-- 单问“这是什么”、品牌或配色不触发额外检索。型号已明确、标识冲突、隐私检查失败、画面空白或检测到人脸、二维码、敏感行和密集文字时跳过额外检索。检查不能保证识别所有隐私，也不影响已授权的百炼实时音画上行。请主动避开私人文件、旁人和序列号。
+- 普通的“这是什么”和配色问答不额外搜图。型号已明确、标识冲突、隐私检查失败、画面空白或检测到人脸、二维码、敏感行和密集文字时跳过额外检索。检查不能保证识别所有隐私，也不影响已授权的百炼实时音画上行。请主动避开私人文件、旁人和序列号。
 - “标识上写着”来自明确字段，“画面上读到”只报告印字。相似款或系列至少有两个不同主域的标题支持，图片仍可能转载或标错。外形接近的版本可能只能报系列或提示换角度。请用已知真值的物品对照，优先补拍有区别的接口、按键或镜头，不必找型号字样。
 - 搜索慢时可播一次“我查一下相似款”。可以随时插话，先听新回答。原查询若已发出，会在后台接收，确认继续后再播结果。明确喊停会丢弃旧结果。已发送的关键词或照片无法撤回。界面和终端需分别授权。
 
@@ -825,6 +920,10 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 | 核对项 | 操作和判据 |
 |---|---|
 | 一张无标识照片 | 手柄和手机各俯拍一次，遮住字样和 Logo。分别只问“这是什么型号”，不先说出品类。对照实物检查具体版本、相似系列和查不到的提示。普通“这是什么”不应额外检索。 |
+| 场景与细节 | 换不同光照、角度和品类，分别问“左边有什么”“这是什么牌子”“表面像什么材质”。核对回答是否只说所问对象，外观推断和已核实信息应有区别。 |
+| 排查画面 | 展开「测试工具」使用两种检查。对照语音直接提问，核对取景时间、实际授权和检索次数。手机断开后旧画面应清除，不能再提交测试。 |
+| 手机任务 | 未授权时确认不会下达任务。启用后，分别说“不要打开计算器”“他说打开计算器”，应无实际操作。请用虚构资料发布一项长任务，期间另查天气。检查两项可并行、插话不暂停任务、点击暂停或取消只影响选中项。 |
+| 文件与播报 | 用两份虚构 CSV 复测[语音生成文件](#phone-tools)，打开结果核对格式、中文和内容。若还要求导出 CSV，确认另有 CSV。使用百炼语音时，本机私有资料只应听到状态提醒。 |
 | 数数中插话 | 先完整听一次一到二十，留意十、十七、二十和音色。再数一次，出声后问“三加五等于多少”。应先停住，回答八，再询问是否接着数。说“继续”或“接着从一数到二十”应从断点接回，另一次说“不用了”应保持安静，随后可独立提问。 |
 | 普通问答和背景话 | 讲解中问“天空为什么是蓝色的”，答完再决定是否接着讲。也试一次插话后再提问，确认只恢复最初任务。旁白或“请不要停，继续讲”可能短暂停顿，随后应自行恢复。 |
 | 停播与换题 | 在声音实际播出时单独说“别说了”或“停一下”。确认旧声及等待中的回复都停止，随后再问仍有声音。另测“请你别停，继续讲”和“停一下，这是什么型号”，区分继续、停播和明确换题。 |
@@ -832,7 +931,7 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 | 检索等待 | 语音查询期间插话，听到回答后说“继续查”。只应收到最初那张图的结果。另一次改为“别查了”，旧结果不得重响。 |
 | 轮换 | 观察自然轮换前已开始的声音能否播完。点击“停止语音”应撤销排队内容。连接重建时采集暂停，未形成完整句的问题可能需要重问。 |
 
-**断点和音色。** 手机语音每次保留一组尚未交付的声音或未完成的查询。明确问过后再说“好”“可以”可确认续播。复述数列时需与原来起止数字一致。45 秒内没有答复就放弃。说“停一下”或“别说了”会彻底停播。蓝牙耳机已经收到的声音无法撤回。断线与重连不会恢复旧工作。该询问只在用户打断时出现，未启用日常主动提问。
+**断点和音色。** 手机语音每次保留一组尚未交付的声音或未完成的前台查询。明确问过后再说“好”“可以”可确认续播。复述数列时需与原来起止数字一致。45 秒内没有答复就放弃。说“停一下”或“别说了”会彻底停播。蓝牙耳机已经收到的声音无法撤回。重连不会恢复旧播报，已受理的后台任务继续执行。续播确认只在用户打断时出现，未启用日常主动提问。
 
 本地短数列与算式由程序计算，优先使用同一参考音预制并复听过的音片。若正好把“十七”打断，确认继续后会从“十七”这个数的开头接起。已播完的数不重复。`phone_count_replayed_samples` 记录这段补读。云端和临时合成没有逐个数字的起点，按原音频位置继续，可能在字中间接回。没有匹配缓存时，由本次 MiniCPM 分组合成并复听，长数列可能需要几十秒。查图结果也由本次原声朗读。纯字母加数字的代号做分读，复合型号保留原拼写，界面保留完整文字。播放重叠时增加人声复核，不能完全排除背景说话。
 
@@ -850,7 +949,7 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 看到桌面和手机均通过表示锁定资源与两种子进程可用。在原回答仍有未播放的声音时，少数疑似停词会在 CPU 复核一次，歧义较大的候选还需另加前导静音再确认。后一句开口、旧答播完或换代即放弃改判。明确整句停词生效后不等更远的上下文，后接否定仍可能来不及。优先单独说“别说了”。
 
-终端报告中，`task_phone_stop_reviews` 表示尝试复核的候选数，`task_phone_stop_ambiguous_reviews` 为其中需要双重核对的候选数。`task_phone_stop_review_confirmed`、`task_phone_stop_review_rejected` 记录改判与放弃。首轮已命中的停词另计。计数无法确认说话人和真实意图。[本轮证据](PLAN.md#phone-polish) · [旧版对照](PLAN.md#phone-stop-review)
+终端报告中，`task_phone_stop_reviews` 表示尝试复核的候选数，`task_phone_stop_ambiguous_reviews` 为其中需要双重核对的候选数。`task_phone_stop_review_confirmed`、`task_phone_stop_review_rejected` 记录改判与放弃。首轮已命中的停词另计。计数无法确认说话人和真实意图。[手机打磨记录](PLAN.md#phone-polish) · [旧版对照](PLAN.md#phone-stop-review)
 
 <a id="phone-image-preview"></a>
 
@@ -918,18 +1017,18 @@ python3.11 new_computer_download/setup_new_computer.py --only separation
 | 云端 35B | `qwen4-35b-a3b` | 百炼按量计费，任务推理无需启动 LM Studio |
 | 云端 Max | `qwen4-max` | 同一空间独立授权，按所选型号计费 |
 
-已安装三档大脑的机器更新源码后，重启工作台即可启用百炼请求检查，自动排除 Harness 附加的工作目录。无需重新安装 Agent、下载模型或重编译语音后端。首次验证可在关闭语音的情况下提交一条虚构的短通知改写任务，检查任务中心的完成状态和正文。
+已安装三档大脑的机器更新源码后，重启工作台即可启用百炼请求检查，自动排除 Harness 附加的工作目录。无需重新安装 Agent、下载模型或重编译语音后端。首次验证可在关闭语音的情况下提交一条虚构的短通知改写任务，在「后台任务」检查完成状态和正文。
 
-两个云端档位使用[百炼 Chat Completions](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope)。[官方模型能力](https://help.aliyun.com/zh/model-studio/text-generation-model)包含工具调用。保留安装器的独立 Harness 环境。选择云端大脑并确认后，通过「任务与资料」直接发布文字任务，或使用 Mac 本地语音的任务通道。多步任务可能产生多次调用。新任务只传任务原文、主动粘贴或补充的文字和必要工具结果，包括允许的系统状态或公开搜索结果。本地文件、目录、微信、持续记忆和电脑操作范围请用本地档。切换会清除待用资料，已提交的任务绑定原型号；重启后需选回同一个云端档，在「任务中心」手动继续。模型故障时不会自动换档。
+两个云端档位使用[百炼 Chat Completions](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope)。[官方模型能力](https://help.aliyun.com/zh/model-studio/text-generation-model)包含工具调用。保留安装器的独立 Harness 环境。选择云端大脑并确认后，可直接发布文字任务，使用 Mac 本地语音的任务通道，或另行启用[手机语音任务](#phone-tools)。多步任务可能产生多次调用。新任务只传任务原文、主动粘贴或补充的文字和必要工具结果，包括允许的系统状态或公开搜索结果。本地文件、目录、微信、持续记忆和电脑操作范围请用本地档。切换会清除待用资料，已提交的任务绑定原型号。重启后需选回同一个云端档，在「后台任务」手动继续。模型故障时不会自动换档。
 
-云端语音及手机输入只承担对话和感知，另选大脑仍可从工作台独立提交任务。以下步骤适用于实时语音。
+百炼实时语音默认用于对话与感知。USB 手机输入可另外授权向选定的大脑下达任务，Mac 输入仍可从工作台独立提交文字任务。以下步骤适用于实时语音。
 
-**需要准备的内容**。已有 Gateway 客户端环境可直接使用。新电脑完成[首页前两步](../README.md#install)，手机输入另装 `--only phone` 并完成 [USB 调试授权](#phone-usb)。复用已固定的 `websockets==16.0` 等依赖。选择百炼时无需构建本地 Metal 后端、准备参考音或运行 LM Studio。
+**需要准备的内容**。已有 Gateway 客户端环境可直接使用。新电脑完成[首页前两步](../README.md#install)，手机输入另装 `--only phone` 并完成 [USB 调试授权](#phone-usb)。复用已固定的 `websockets==16.0` 等依赖。仅使用百炼语音时，无需构建本地 Metal 后端、准备参考音或运行 LM Studio。若另选本地任务大脑处理多步工作，仍需运行 LM Studio。
 
 1. 在百炼控制台选择已开通 [qwen3.8-omni-flash-realtime](https://help.aliyun.com/zh/model-studio/qwen3-8-omni-flash-realtime) 的北京或新加坡业务空间，复制该空间的 **API Host** 和对应 **API Key**。请填写专属域名，例如 `llm-xxx.cn-beijing.maas.aliyuncs.com`，其中 `llm-xxx` 换成自己的业务空间 ID。新加坡域名以 `.ap-southeast-1.maas.aliyuncs.com` 结尾。不要带 `https://`、端口或路径。[官方接入地址和鉴权](https://help.aliyun.com/zh/model-studio/omni-realtime-websocket-access) · [业务空间 ID](https://help.aliyun.com/zh/model-studio/obtain-the-app-id-and-workspace-id)
 2. 打开工作台，将「语音」滑至「云端 百炼」，点击「百炼配置」，填写以上两项并保存。保存只检查格式，不联网。密钥输入框再次打开时留空可保留原值。也可直接编辑项目根目录下的 `secrets/bailian.json`，两个 JSON 字符串字段分别为 `api_host` 和 `api_key`。该文件是本机明文凭据，Git 已忽略整个 `secrets/` 目录，切勿分享或提交。GUI 在 macOS 新建文件的权限为 `0600`。移除配置可在停止语音后将两个字段值清空。
-3. 选择 Mac 或 USB 手机输入，选定耳机作为输出。只发声音时用 Mac 输入并关闭「设置 → 输入与输出 → 启用摄像头」（Qt 在「设备」页）。手机模式同时使用后摄和手机麦克风。点击「启动语音」并同意云传输后开始连接。**麦克风音频会持续上传，包括静音和环境声。** 视频开启时，每次开口最多上传一帧 JPEG。手机仅在本机和百炼均检测到这次开口时尝试上传，旁人说话也可能触发。百炼可能按用量计费。客户端不保存原始音视频，不把本地记忆、参考音、任务或资料作为上下文发送。
-4. 「停止语音」后可切回本地，重新启动百炼须再次确认。默认启动仍选本地。百炼默认使用 Tina 音色和云端转写，语音只用于对话与画面问答。断线时暂停采集、有限次重连，不向另一模型转发，不恢复上一连接的聊天记录。
+3. 选择 Mac 或 USB 手机输入，选定耳机作为输出。只发声音时用 Mac 输入并关闭「设置 → 输入与输出 → 启用摄像头」（Qt 在「设备」页）。手机模式同时使用后摄和手机麦克风。点击「启动语音」，分别确认所选功能后连接。**麦克风音频会持续上传，包括静音和环境声。** 视频开启时，每次开口最多上传一帧 JPEG。手机仅在本机和百炼均检测到开口时尝试上传，旁人说话也可能触发。手动测试还可能单独发送一张画面，按用量计费。日常工作台不保存原始音视频。实时语音不附加本地记忆、参考音或私有任务正文。
+4. 「停止语音」后可切回本地，重新启动百炼须再次确认。默认启动仍选本地。百炼默认使用 Tina 音色和云端转写。断线时暂停采集并有限次重连，不自动切换语音模型，也不恢复上一连接的聊天记录。已受理的后台任务按第 21 节继续执行。
 
 **核对物品细节**。按[室内复测](#phone-retest)用无字实物与有标识照片对照。手机每次开口最多尝试向实时会话发送一张完整画面。只有另行同意[百度识图或百炼图搜图](#phone-search)才会向对应服务额外发一张裁图。补读提示可另计实时用量，详见[断点和音色](#phone-retest)。
 

@@ -3,8 +3,8 @@
 import re
 import unicodedata
 
-from .phone_evidence import ACCESSORY, mentions
-from .phone_products import BRANDS, TYPES, matches, title_codes
+from .phone_evidence import ACCESSORY
+from .phone_equipment_titles import CatalogItem, equipment_family, equipment_item
 
 _BAD = re.compile(
     r"适配|通用|配对|外壳|保护|支架|贴膜|摇杆帽|充电座|维修|拆解|硅胶套|耳垫|替代|平替|仿制|"
@@ -107,23 +107,27 @@ def _controllers(title):
 
 def named_model(title, kind=""):
     """只返回可复核的单款规范名。常见无数字产品用受限别名，其余依靠精确产品代号。"""
+    return catalog_item(title, kind).name
+
+
+def catalog_item(title, kind="", *, infer=False):
+    """用同一套规范核对反搜标题和图库，保留品牌与品类以发现跨站同号冲突。"""
     if not isinstance(title, str) or not 0 < len(title) <= 512:
-        return ""
+        return CatalogItem()
     title = unicodedata.normalize("NFKC", title)
     if _BAD.search(title) or ACCESSORY.search(title):
-        return ""
+        return CatalogItem()
     controllers, phones = _controllers(title), set(_phones(title))
     if (controllers and kind and kind != "手柄") or (phones and kind and kind != "手机"):
-        return ""
+        return CatalogItem()
     if phones and re.search(r"耳机|耳塞|充电器|电池|数据线|皮套|镜头膜|手机套|防摔|钢化膜|"
                             r"\b(?:earbuds|headphones|power bank|battery|screen protector)\b", title, re.I):
-        return ""
+        return CatalogItem()
     models = controllers | phones
     # 中英文同类目可以互证新代号，跨品牌、套装或没有明确类目的标题不用于推断。
-    if (not models and kind and kind not in {"手机", "手柄"}
-            and matches(TYPES, title) == {kind} and len(matches(BRANDS, title)) <= 1):
-        models = {code for code in title_codes(title) if mentions(code, title)}
-    return next(iter(models)) if len(models) == 1 else ""
+    if not models and (kind or infer) and kind not in {"手机", "手柄"}:
+        return equipment_item(title, kind, infer=infer)
+    return CatalogItem(next(iter(models))) if len(models) == 1 else CatalogItem()
 
 
 _CONTROLLER_FAMILIES = {
@@ -134,7 +138,7 @@ _CONTROLLER_FAMILIES = {
 
 
 def model_family(name):
-    """只为已规范的同代手机和相似手柄提供系列名，不能凭外观推断具体版本。"""
+    """只从已规范的手机、手柄或设备名取共同系列，不从外观补写具体版本。"""
     if name in _CONTROLLER_FAMILIES:
         return _CONTROLLER_FAMILIES[name]
     if name in _CONTROLLER_FAMILIES.values():
@@ -143,13 +147,13 @@ def model_family(name):
         while name.rsplit(" ", 1)[-1].casefold() in _EDITION:
             name = name.rsplit(" ", 1)[0]
         return name
-    return ""
+    return equipment_family(name)
 
 
 def series_message(name):
     """说明哪一处差异仍缺证据，避免把标准款和同名系列混在一起。"""
     detail = {"Sony DualSense": "标准版和 Edge 版还分不清", "Xbox 手柄": "标准版和精英版还分不清",
-              "Nintendo Switch 手柄": "两代 Pro 手柄还分不清"}
+              "Nintendo Switch 手柄": "两代 Pro 手柄还分不清", "iPhone Pro": "外形相近的几代还分不清"}
     if re.fullmatch(r"iPhone [0-9]{2} Pro", name):
         return f"相似图指向{name}系列，Pro 和 Pro Max 还分不清。"
     return f"相似图指向{name}系列，{detail.get(name, '具体型号还不能确认')}。"

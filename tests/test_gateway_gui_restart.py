@@ -132,6 +132,7 @@ def wait_gui(predicate, timeout=3):
 
 def test_preview_returns_after_stop_and_restart(window):
     """连续三次启停：停止必须停绘制，重新 ready 必须恢复定时拉帧和新图像。"""
+    window.show()
     for index in range(3):
         window._stop_requested = False
         window.runtime.start()
@@ -143,7 +144,7 @@ def test_preview_returns_after_stop_and_restart(window):
         assert pixmap is not None and not pixmap.isNull()
         assert pixmap.toImage().pixelColor(0, 0).blue() == (index + 1) * 50
         previous_reads = client.frame_reads
-        QTest.qWait(80)
+        wait_gui(lambda: client.frame_reads > previous_reads)
         assert client.frame_reads > previous_reads, "画面只刷新一次，没有持续更新"
         window._safe_stop_runtime()
         wait_gui(lambda: not window._stopping)
@@ -153,6 +154,7 @@ def test_preview_returns_after_stop_and_restart(window):
 
 def test_worker_ready_notification_updates_preview_on_qt_thread(window):
     """工作线程只排队通知，真正恢复 Qt 定时器和新画面必须发生在主线程。"""
+    window.show()
     window.frame_timer.stop()
     window.runtime.running = window.runtime.omni_mode = True
     window.runtime.omni_client = FakeClient(80)
@@ -169,6 +171,7 @@ def test_worker_ready_notification_updates_preview_on_qt_thread(window):
 
 def test_stale_stop_notification_does_not_hide_new_session(window):
     """迟到的上一轮停止通知不能停止当前会话预览或解锁启动按钮。"""
+    window.show()
     window.runtime.start()
     QTest.qWait(80)
     window._on_state_change(False)
@@ -607,11 +610,14 @@ def test_phone_source_keeps_independent_output_and_restores_desktop_controls(win
     """选择手机时禁用桌面输入，保留独立输出，切回后恢复原视频设置。"""
     instance = window
     instance.video_enabled_chk.setChecked(False)
+    instance.input_device_combo.addItem("测试麦克风", 8)
+    instance.input_device_combo.setCurrentIndex(instance.input_device_combo.findData(8))
     instance.source_combo.setCurrentIndex(instance.source_combo.findData(True))
     instance.output_device_combo.addItem("测试耳机", 12)
     instance.output_device_combo.setCurrentIndex(instance.output_device_combo.findData(12))
     config = instance._collect_config()
     assert config.gateway_phone_usb and config.omni_video_enabled
+    assert config.gateway_input_device is None and instance.clear_websites_btn.isHidden()
     assert config.gateway_output_device == 12 and instance.output_device_combo.isEnabled()
     assert not instance.input_device_combo.isEnabled() and not instance.camera_spin.isEnabled()
     instance._set_options_enabled(False)
@@ -620,6 +626,8 @@ def test_phone_source_keeps_independent_output_and_restores_desktop_controls(win
     assert not instance.input_device_combo.isEnabled()
     instance.source_combo.setCurrentIndex(instance.source_combo.findData(False))
     assert instance.input_device_combo.isEnabled() and not instance._collect_config().omni_video_enabled
+    assert instance._collect_config().gateway_input_device == 8
+    assert not instance.clear_websites_btn.isHidden() and not instance.clear_websites_btn.isEnabled()
 
 
 def test_bailian_switch_and_consent(window, monkeypatch, tmp_path):
@@ -637,6 +645,7 @@ def test_bailian_switch_and_consent(window, monkeypatch, tmp_path):
     assert "开口帧" in window.privacy_label.text()
     window.search_combo.setCurrentIndex(window.search_combo.findData("off"))
     monkeypatch.setattr(gui.QMessageBox, "question", lambda *_: pytest.fail("关闭检索后不应要求授权"))
+    monkeypatch.setattr(gui.QMessageBox, "exec", lambda *_: pytest.fail("关闭检索后不显示品牌选项"))
     window._toggle_run()
     assert not window.runtime.starts and "API Key" in window.console.toPlainText()
     gui.BailianConfig("llm-test.cn-beijing.maas.aliyuncs.com", "masked").save()
@@ -813,30 +822,42 @@ def test_phone_search_is_a_separate_per_launch_decision(window, monkeypatch, tmp
     assert ("开口画面" in window.search_hint.text()) == cloud
     if mode == "web":
         assert "不向必应传图" in window.search_hint.text()
-    choices = iter([gui.QMessageBox.No, gui.QMessageBox.Yes, gui.QMessageBox.No])
+    choices = iter([False, True, False])
     calls = []
 
-    def confirm(parent, title, body, buttons, default):
+    def confirm(box):
         """检查弹窗只解释当前的传输、费用并默认拒绝。"""
-        assert default == gui.QMessageBox.No
+        title, body = box.text(), box.informativeText()
+        assert box.defaultButton().text() == "取消"
+        assert box.checkBox() is not None and not box.checkBox().isChecked()
+        brand = box.checkBox().text()
+        assert "单问品牌" in brand and "本机难辨" in brand
         if mode == "image":
             assert "图搜图" in title and "百炼" in body and "计费" in body and "必应" not in body
+            assert "百炼" in brand and "计费" in brand and "传图" in brand
         elif mode == "web":
             assert "免费" in title and "必应" in body and "Mac" in body and "百度" not in body
+            assert "必应" in brand and "产品词" in brand and "传图" not in brand
         else:
             assert "百度" in title and "必应" in title
             assert all(word in body for word in ("百度", "必应", "中央", "元数据", "Mac"))
+            assert all(word in brand for word in ("百度", "传图", "必应"))
         assert "拍照查同款" not in body
         calls.append(title)
-        return next(choices)
+        allow = next(choices)
+        if not allow:
+            box.checkBox().setChecked(True)
+        label = "允许本次检索" if allow else "取消"
+        next(button for button in box.buttons() if button.text() == label).click()
 
     monkeypatch.setattr(window, "_confirm_cloud", lambda video: True)
-    monkeypatch.setattr(gui.QMessageBox, "question", confirm)
+    monkeypatch.setattr(gui.QMessageBox, "exec", confirm)
     window._toggle_run()
     assert not window.runtime.starts and "已取消启动" in window.notice.text()
     window._toggle_run()
     wait_gui(lambda: window.start_btn.text() == "停止语音")
     assert window.notice.isHidden()
+    assert not window.config.brand_search_consent
     for name in ("reverse", "web", "image"):
         assert getattr(window.config, f"{name}_search_consent") is (name == mode)
     assert not combo.isEnabled()
@@ -890,7 +911,7 @@ def test_phone_voice_notices_describe_the_actual_condition(window, state, code, 
 
 
 def test_phone_preview_has_no_capture_control(window):
-    """即使接入兼容旧协议的客户端，预览只显示画面，查型号必须通过提问触发。"""
+    """首屏只展示取景与语音提示，测试须显式展开，旧拍照指令不恢复。"""
     runtime = window.runtime
     window.source_combo.setCurrentIndex(window.source_combo.findData(True))
     runtime.start()
@@ -901,5 +922,6 @@ def test_phone_preview_has_no_capture_control(window):
         window._update_status()
         assert not window.camera_hint.isHidden()
         assert ("这是什么型号" in window.console.hint) == (state == "ready")
+        assert window.test_panel.isHidden() and not window.tests_btn.isChecked()
         assert all("拍照" not in button.text() for button in window.findChildren(QtWidgets.QAbstractButton))
     runtime.stop()

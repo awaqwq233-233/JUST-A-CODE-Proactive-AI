@@ -1,0 +1,132 @@
+"""单问品牌时的可选补查。型号授权不自动包含此用途，任何路径都先核验当前目标和同帧隐私筛查。"""
+
+import asyncio
+import re
+
+from .dialogue import request_body, visual_key
+from .phone_context import reported_speech
+from .phone_dialogue import label_fields
+from .phone_fallback import competing_brand_hint, similar_brand
+from .phone_evidence import searchable
+from .phone_labels import LabelReading
+from .phone_products import BRANDS, TYPES, product_code
+
+_ASK = re.compile(r"(?:什么|啥|哪(?:种|家|一?个)?)(?:牌子|品牌|商标|牌(?=的|$))|"
+                  r"(?:品牌|牌子|商标|logo)(?:是|叫|为|看得出是)?(?:什么|啥|哪家|哪一个)", re.I)
+_REJECT = re.compile(r"[\x00-\x1f…⋯\ufffd]|[.。]{2}|[。！？!?].*\w|(?<![识辨分鉴])别|不要|不用|不会|没让|不许|不能(?!帮我|告诉我|看|认|查)|算了|拒绝|只看|仅凭|不联网|不要联网|"
+                     r"并且|然后|接着|顺便|多个|几个|哪些|这些|那些|[二两三四五六七八九2-9][个只台件款把部]|"
+                     r"各自|分别|对比|一起|和|与|或|比较|型号|机型|[“”「」‘’<>]|http|序列|验证码|地址|姓名|密码|证件", re.I)
+_SUBJECT = re.compile(r"^(?:搜到的相似款是|相似图指向|网页资料指向)([^，。？！？!?；;]{1,68})(?:，[^。]{1,40})?。$")
+_ADDRESS = re.compile(r"^(?:请问|想问(?:一下)?|我想问(?:一下)?|问一下|告诉我|我想知道)?"
+                      r"(?:你|您|你们|这个助手|这个系统|这个软件)(?:自己|本身)?(?:是|叫|属于|用的|用)?(?:的)?(?=什么|啥|哪|品牌|商标|牌子)")
+_REAL_ITEM = re.compile(
+    r"(?:眼前|镜头(?:里|前|中)|我手上|我手里|桌上|画面中)?(?:的)?"
+    r"[这那](?:一?[只个瓶罐双支盒包台袋杯件顶根张条块片套辆副把款本])?([a-z\u4e00-\u9fff]{1,12}?)"
+    r"(?:的)?(?:是)?什么型号(?:的)?[呢啊呀吗]?$")
+_GOODS = re.compile(r"logo|标志|商标|东西|商品|物品|产品|衣服|衣裳|裙子|裙|鞋子?|裤子|口红|唇膏|粉底|面霜|防晒霜|"
+                    r"面膜|包包|皮包|挎包|手袋|香水|水|矿泉水|苏打水|饮料|汽水|果汁|咖啡|茶|饼干|零食|洗面奶|洗洁精|牛奶|纸巾")
+
+
+def brand_question(text):
+    """完整验证单目标品牌问句。仅复用型号语法作边界判断，替换后的内容从不派发或传到检索服务。"""
+    if not isinstance(text, str) or not 3 <= len(text) <= 90 or reported_speech(text) or _REJECT.search(text):
+        return False
+    key = re.sub(r"logo(?=是(?:什么|啥|哪个)(?:品牌|牌子))", "标志", visual_key(text))
+    if len(_ASK.findall(key)) != 1 or _REJECT.search(key) or _ADDRESS.match(key):
+        return False
+    query = _ASK.sub("什么型号", key)
+    query = re.sub(r"的什么型号(?=[呢啊呀吗]?$)", "是什么型号", query)
+    query = re.sub(r"什么型号的(?=[呢啊呀吗]?$)", "什么型号", query)
+    if label_fields(query) == ("model",):
+        return True
+    body = request_body(query)
+    body = re.sub(r"^(?:请你?|你能不能|你能|你可以|你能帮我|麻烦你?|帮我|给我|看图|看一下|看看){0,4}"
+                  r"(?:识别|认|判断|辨认|分辨)(?:一下|下|一认)?", "", body)
+    if body.startswith("是什么型号") and re.search("看图|看这张图", key):
+        body = "这" + body
+    body = re.sub(r"^(?:我想看|看看|看一下|看下|认一下|请问|麻烦你|你看){1,2}(?=[这那]|眼前|镜头|我手)", "", body)
+    if label_fields(body) == ("model",):
+        return True
+    if goods := _REAL_ITEM.fullmatch(body):
+        from .phone_receipt import everyday_object
+        return bool(_GOODS.fullmatch(goods[1]) or everyday_object(goods[1]))
+    return False
+
+
+def _shared_brand(value, kind):
+    """多个外形近似的候选只能投影出确实共有的厂商。两个裸码不够，绝不凭字母猜品牌。"""
+    options = value.split("或")
+    if not 1 <= len(options) <= 2:
+        return ""
+    if all(re.fullmatch(r"iPhone \d{1,2} Pro(?: Max)?(?:系列)?", candidate) for candidate in options):
+        return similar_brand("iPhone", kind=kind)
+    if len(options) != 2:
+        return ""
+    first, second = options
+    brand, _, code = first.partition(" ")
+    if (brand in BRANDS[0].values() and all(product_code(candidate)
+            and product_code(candidate.partition(" ")[0]) for candidate in (code, second))):
+        return similar_brand(brand, kind=kind)
+    result = similar_brand(first, kind=kind)
+    return result if result and result == similar_brand(second, kind=kind) else ""
+
+
+def _subject(evidence, kind):
+    """只接收已有查图器签发的相似商品结果，不把无依据的识别、印字或推断当作联网证据。"""
+    if evidence.search not in {"photo", "photo_brand", "photo_series", "photo_options", "model", "series", "appearance"}:
+        return ""
+    match = _SUBJECT.fullmatch(evidence.text)
+    if not match:
+        return ""
+    if evidence.search == "photo_options":
+        return _shared_brand(match[1], kind)
+    return similar_brand(match[1], kind=kind)
+
+
+async def lookup_brand(jpeg, reading, *, enabled, count, cancelled, web=False, reverse=False,
+                       settings=None, kind="", progress=None, visual_hint=None):
+    """只在品牌专属授权和恰好一项可用检索方式下补查。复用同一张裁图、原筛查和所有原有查询限制。"""
+    if (enabled is not True or type(web) is not bool or type(reverse) is not bool
+            or sum((web, reverse, settings is not None)) != 1 or cancelled()
+            or not isinstance(jpeg, bytes) or not 4 < len(jpeg) <= 512 * 1024 or not jpeg.startswith(b"\xff\xd8")
+            or not jpeg.endswith(b"\xff\xd9") or not searchable(reading) or reading.brand or reading.product.brand):
+        return ""
+    kinds = (kind, reading.category, getattr(reading.product, "kind", ""))
+    if any(type(value) is not str for value in kinds):
+        return ""
+    observed = set(kinds) - {""}
+    if len(observed) > 1 or not observed <= set(TYPES[0].values()):
+        return ""
+
+    def checked_frame(frame):
+        """只准复用调用者已审核的原帧。换图必须重新开始一次独立话轮。"""
+        return reading if frame is jpeg else LabelReading("invalid")
+
+    def notify():
+        """有可用的同音色提示时才提示，取消后不得重新唤起旧轮。"""
+        if progress and not cancelled():
+            progress()
+
+    try:
+        if cancelled():
+            return ""
+        count(phone_brand_searches=1)
+        async with asyncio.timeout(20):
+            if settings is None:
+                from .phone_web import identify_local
+                result = await identify_local(("model",), jpeg, True, count, cancelled, notify, reader=checked_frame,
+                                              kind_hint=kind, reverse=reverse, visual_hint=visual_hint)
+            else:
+                from .phone_search import identify
+                result = await identify(("model",), jpeg, settings, count, cancelled, notify, reader=checked_frame)
+        if not cancelled() and (answer := _subject(result, next(iter(observed), ""))):
+            count(phone_brand_matches=1)
+            return answer
+        if not cancelled() and result.search in {"ambiguous", "conflict", "photo_options"}:
+            # 没有搜到与搜到互斥的结果必须区分，否则第一轮随口猜的厂商可能覆盖后续反证。
+            count(phone_brand_disputes=1)
+            return competing_brand_hint(result.labels, kind=kind)
+    except (OSError, ValueError, TypeError, RuntimeError, AttributeError):
+        # 补查不可用时原线索仍应播出。任务取消由上层统一处理，不转成失败答复。
+        count(phone_brand_search_errors=1)
+    return ""

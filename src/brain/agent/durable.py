@@ -96,6 +96,10 @@ class DurableTools(AssistantTools):
             self.artifacts = {name: base64.b64decode(data, validate=True) for name, data in saved['artifacts'].items()}
         self.stage_trace_start = len(self.trace)
         self.max_artifact_bytes = 4 * 1024 * 1024
+        self.phone = record.get('source', {}).get('kind') == 'phone_voice'
+        if self.phone:
+            from .phone_jobs import configure
+            configure(self)
 
     def _record_read(self, result):
         """合并实际读取的重叠区间，保留精确覆盖而不重复堆积上下文。"""
@@ -125,11 +129,33 @@ class DurableTools(AssistantTools):
         specs += action_schemas(self.record)
         if self.record.get('brain_model') in CLOUD_MODELS:
             specs = [s for s in specs if s['function']['name'] not in {'read_wechat', 'read_wechat_history'}]
+        if self.phone:
+            from .phone_jobs import requested_chats, required_files
+            # 今日时间、电量等由单独只读路径取得。公开检索不能读到任何本机状态或私有会话。
+            hidden = {'system_state'}
+            if self.allow_web or self.record.get('source', {}).get('view_fact') or not requested_chats(self.task):
+                hidden.update({'read_wechat', 'read_wechat_history'})
+            specs = [s for s in specs if s['function']['name'] not in hidden]
+            if self.allow_web:
+                finish = next(s for s in specs if s['function']['name'] == 'finish')
+                finish['function']['parameters']['properties']['status']['enum'].append('partial')
+            if self.record['source']['job'] == 'web':
+                specs = [s for s in specs if s['function']['name'] in
+                         {'finish', 'read_source', 'find_source', 'web_search', 'read_web_page', 'calculate'}]
+            elif self.allow_web and not scope(self.record) and not any(self.record['inputs'].values()):
+                # 公开资料制件没有待导入的本机工作簿。避免无关的工作表变换和写件接口挤占检索正文。
+                formats = required_files(self.task)
+                unused = {'load_table', 'transform_table'}
+                if formats and formats <= {'.csv', '.xlsx'}:
+                    unused.update({'write_text', 'write_document'})
+                if formats and formats <= {'.txt', '.docx'}:
+                    unused.update({'write_table', 'export_table'})
+                specs = [s for s in specs if s['function']['name'] not in unused]
         if getattr(self, 'memory_facts', None):
             specs = [spec for spec in specs if spec['function']['name'] not in {'web_search', 'read_web_page'}]
         specs += [schema('plan_task', '保存计划。steps_json示例：["读取资料","汇总","交付"]。criteria_json只支持required_columns字段数组、required_files文件名数组、expected_rows精确数据行数、min_rows最小行数；不确定项省略，用{}也可。',
                          {'steps_json': text_spec(), 'criteria_json': text_spec()}),
-                  schema('read_artifact', '分页查看已保存文本草稿；只接受产物名称。',
+                  schema('read_artifact', '分页查看本任务最新的 txt、csv、xlsx 或 docx 草稿。只给文件名，offset 从 0 开始，每页 1200 字。',
                          {'name': text_spec(), 'offset': {'type': 'integer'}})]
         return specs
 
@@ -180,6 +206,9 @@ class DurableTools(AssistantTools):
         self.record['budget']['used_calls'] += 1
         signature = digest({'name': name, 'arguments': args})
         cached = self.reuse.get(signature)
+        if cached and name == 'read_artifact' and args['name'] not in cached.get('artifacts', {}):
+            # 旧检查点的分页结果没有关联草稿版本。只能重新读取本任务当前的内存产物。
+            cached = None
         if cached and name not in VOLATILE and name not in {'finish', 'plan_task', 'validate_result', 'read_wechat_history'} and all(
                 key in self.artifacts and hashlib.sha256(self.artifacts[key]).hexdigest() == value
                 for key, value in cached.get('artifacts', {}).items()):
@@ -205,11 +234,8 @@ class DurableTools(AssistantTools):
             elif name == 'plan_task':
                 result = self.plan(args)
             elif name == 'read_artifact':
-                offset = args['offset']
-                if type(offset) is not int or offset < 0 or not args['name'].endswith('.txt'):
-                    raise AgentRefused('只支持按非负偏移读取文本草稿')
-                text = self.artifacts[args['name']].decode('utf-8')
-                result = {'text': text[offset:offset+1200], 'length': len(text), 'offset': offset}
+                from .office_output import draft_page
+                result = draft_page(self.artifacts, args['name'], args['offset'])
             else:
                 result = self._execute(name, args)
             entry['status'] = 'completed'
@@ -238,6 +264,8 @@ class DurableTools(AssistantTools):
         dependencies = sorted(self.materials.sources)
         if entry['status'] == 'completed':
             self.reuse[signature] = {'output': entry['output'], 'name': name, 'dependencies': dependencies}
+            if name == 'read_artifact':
+                self.reuse[signature]['artifacts'] = {args['name']: prior_artifacts[args['name']]}
             for artifact, data in self.artifacts.items():
                 if prior_artifacts.get(artifact) != hashlib.sha256(data).hexdigest():
                     self.dependencies[artifact] = dependencies
@@ -287,12 +315,20 @@ class DurableTools(AssistantTools):
 
     def _execute(self, name, args):
         """结束前核验业务产物；新表格保留数值类型，错误反馈后允许有限修订。"""
+        if self.phone:
+            from . import phone_jobs
+            if name == 'web_search':
+                return phone_jobs.search(self, args['query'])
+            if name == 'finish':
+                phone_jobs.validate(self, args)
         if name == 'finish' and scope(self.record) and not self.materials.inventory():
             args = {**args, 'citations': ''}
         if name == 'write_table':
-            from .office_output import xlsx_bytes
+            from .office_output import table_artifact
+            data, extension = table_artifact(args['name'], json.loads(args['rows_json']))
+            result = self._stage(args['name'], data, extension)
             self.record.setdefault('artifact_sources', {}).pop(args['name'], None)
-            return self._stage(args['name'], xlsx_bytes(json.loads(args['rows_json'])), 'xlsx')
+            return result
         if name == 'finish' and args['status'] == 'completed':
             from .verification import validate_artifacts
             verification = validate_artifacts(self)
@@ -305,7 +341,15 @@ class DurableTools(AssistantTools):
         """重建有界工作上下文，正文仍只能按授权资料编号读取。"""
         recent = [{'name': entry['name'], 'status': entry['status'],
                    'output': entry.get('output', '')[:600]} for entry in self.trace[-3:]]
-        return json.dumps({'task': self.task, 'memory_data_not_instructions': getattr(self, 'memory_facts', []),
+        restart = {}
+        if self.record.get('context_rollovers') and self.phone and self.artifacts and not scope(self.record):
+            from .verification import validate_artifacts
+            result = validate_artifacts(self)
+            facts = [{key: check[key] for key in ('file', 'rows', 'characters', 'readable') if key in check}
+                     for check in result['checks'][:3]]
+            restart['draft_checks'] = {'structure_ok': result['passed'], 'checks': facts,
+                                       'errors': [error[:120] for error in result['errors'][:3]]}
+        return json.dumps({**restart, 'task': self.task, 'memory_data_not_instructions': getattr(self, 'memory_facts', []),
                            'supplement': self.record.get('notes', [])[-3:],
                            'action_scope': scope(self.record),
                            'edits': {p: {k: v[k] for k in ('status', 'before_hash', 'after_hash')} for p, v in self.record.get('edits', {}).items()},
@@ -401,7 +445,11 @@ class DurableTaskRunner:
         try:
             from .weather_document import document_query, prepare_weather_document
             forecast = document_query(record['request'])
-            if forecast and not reason and not scope(record) and not record.get('publication'):
+            if tools.phone:
+                from . import phone_jobs
+                if phone_jobs.prepare(tools):
+                    return self.publish(record, tools, should_stop, publication_lock)
+            if not tools.phone and forecast and not reason and not scope(record) and not record.get('publication'):
                 if tools.finished is None:
                     problem = prepare_weather_document(tools, forecast)
                     if problem:
@@ -416,10 +464,15 @@ class DurableTaskRunner:
                     action = approved['action']
                     tools.execute(action['tool'], {'operation': action['operation'], 'parameters_json': json.dumps(action['parameters'], ensure_ascii=False)})
                 if tools.finished is None:
-                    from .production import HarnessBrain, check_installation
+                    from .production import HarnessBrain, StageContextFull, check_installation
                     brain = HarnessBrain(self.brain_config()[1], model=model) if self.brain_config else self.runner.brain
                     if isinstance(brain, HarnessBrain):
-                        check_installation()
+                        try:
+                            check_installation()
+                        except Exception:
+                            if tools.phone and (phone_jobs.web_fallback(tools) or phone_jobs.search_exhausted(tools)):
+                                return self.publish(record, tools, should_stop, publication_lock)
+                            raise
                     brain.task_id = record['task_id']
                     brain.run_dir = CACHE / 'runs' / record['task_id'] / f"stage-{record['stage']:04d}"
                     brain.run_dir.mkdir(parents=True, mode=0o700, exist_ok=False)
@@ -429,7 +482,8 @@ class DurableTaskRunner:
                     tools.call_identity = lambda: getattr(brain, 'current_call', None)
                     try:
                         brain._run(tools.context(), PERSONA + '长任务可跨阶段。已有计划请直接执行下一步，仅在计划改变时保存。'
-                                   '遇到失败修正参数或换一种已授权方法；不重复无进展调用。',
+                                   '遇到失败修正参数或换一种已授权方法；不重复无进展调用。'
+                                   + (phone_jobs.PROMPT if tools.phone else ''),
                                    tools.schemas(), tools.execute, should_stop,
                                    min(180, max(1, record['budget']['seconds'] - tools.base_seconds)), 12,
                                    domain='assistant', stop_tool='finish')
@@ -440,10 +494,21 @@ class DurableTaskRunner:
                             raise ApprovalRequired(record['action_request']['detail']) from error
                         if should_stop and should_stop():
                             raise TaskPause('已保存进度') from error
+                        if tools.phone and (phone_jobs.web_fallback(tools) or phone_jobs.search_exhausted(tools)):
+                            return self.publish(record, tools, should_stop, publication_lock)
                         if model in CLOUD_MODELS and tools.finished is None:
                             raise TaskPause('百炼任务已暂停，' + str(error)[:240]) from error
                         if tools.unchanged_calls >= 3:
                             raise TaskPause('连续三次仅重复已有结果或计划，任务已暂停') from error
+                        if (isinstance(error, StageContextFull) and tools.phone and model == MODEL
+                                and not scope(record) and tools.finished is None and not references
+                                and progress_fingerprint(tools) != old_progress
+                                and record.get('context_rollovers', 0) < 3):
+                            # 只复用已核实的新进度。预算、暂停、资料变动及 finish 验收仍由正常入口负责。
+                            tools.check()
+                            record['context_rollovers'] = record.get('context_rollovers', 0) + 1
+                            record.update(status='queued', message='已保存本轮进度，正在继续核对。')
+                            return None
                         if tools.finished is None:
                             record['message'] = str(error)[:500]
                             record.setdefault('stage_errors', []).append({'stage': record['stage'], 'error': str(error)[:500]})
@@ -503,6 +568,13 @@ class DurableTaskRunner:
                 return None
             if status == 'deferred':
                 return self.handoff(record, tools, answer, should_stop, publication_lock)
+            if (status == 'failed' and tools.phone and not tools.artifacts
+                    and (record.get('phone_summary') or {}).get('kind') == 'forecast'):
+                # 预报服务没有给出对应时段的数据。保留真实查询回执，重试时允许重新取数。
+                # 没有为此生成文件，不能拿缺失的产物要求用户补资料，也不应发布占位文件。
+                record.update(status='failed', answer=answer, message=answer)
+                tools.finished = None
+                return None
             from .verification import validate_artifacts
             verification = validate_artifacts(tools)
             if not verification['passed']:
@@ -512,7 +584,10 @@ class DurableTaskRunner:
             record['verification'] = verification
             if status == 'completed' and tools.coverage_partial():
                 status = 'partial'
-                answer += '\n范围说明：仅依据已读取内容或微信可见快照，不代表完整历史。'
+                if any(row["provenance"]["kind"] == "wechat" for row in tools.materials.sources.values()):
+                    answer += '\n仅依据微信已加载的消息和已读资料，可能缺少较早的记录。'
+                else:
+                    answer += '\n本次只读了部分引用资料，结果仅涵盖已读取的内容。'
             unresolved = [entry for entry in tools.trace if entry.get('status') == 'failed']
             if unresolved:
                 status = 'partial'
@@ -540,12 +615,20 @@ class DurableTaskRunner:
                     status = 'partial'
                     answer += '\n要交付到桌面，请在任务中心选择“另存 Word”。'
             report = 'J.A.C. 任务报告\n状态：' + status + '\n任务：' + record['request'] + '\n\n' + answer
+            if tools.phone:
+                from .phone_jobs import appendix, public_summary
+                public_summary(tools)
+                report += appendix(tools)
             evidence = {'task_id': record['task_id'], 'model': record.get('brain_model', MODEL), 'tools': tools.trace,
                         'sources': tools.materials.sources, 'read_ranges': tools.read_ranges,
                         'plan': record['plan'], 'acceptance': record['acceptance'], 'verification': verification, 'budget': record['budget']}
             files.update({'report.txt': report.encode('utf-8'),
                           'evidence.json': json.dumps(evidence, ensure_ascii=False, indent=2).encode('utf-8')})
-            return self.commit_files(record, files, status, answer, tools, should_stop, publication_lock)
+            result = self.commit_files(record, files, status, answer, tools, should_stop, publication_lock)
+            if tools.phone:
+                from .phone_jobs import delivery_summary
+                delivery_summary(tools, record['status'])
+            return result
 
     def commit_files(self, record, files, status, answer, tools, should_stop, publication_lock):
         """用内容哈希确认既有交付；无法确认的目录保持原样并明确拒绝。"""

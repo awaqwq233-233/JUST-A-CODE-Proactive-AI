@@ -25,21 +25,34 @@ struct Tasks: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Text("停止语音后，已发布的任务继续独立运行。").foregroundStyle(.secondary)
+                Text("插话和停止语音都不会暂停任务。").foregroundStyle(.secondary)
                 Spacer()
+                if model.busy && model.pendingTasks == 0 {
+                    Button("取消当前操作", systemImage: "xmark.circle") { model.send("cancel") }
+                }
+                if let path = model.lastReport {
+                    Button("最近报告", systemImage: "doc.text") { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
+                }
                 Button("停止电脑操作", systemImage: "stop.circle", role: .destructive) {
                     control("stopActions")
                 }.buttonStyle(.glass)
-            }
+                Button("任务与资料", systemImage: "square.and.pencil") { model.panel = .task }
+                    .buttonStyle(.glassProminent).disabled(!model.connected).help("任务与资料 ⌘N")
+            }.labelStyle(.titleAndIcon)
             if model.tasks.isEmpty {
                 ContentUnavailableView {
                     Label("还没有任务", systemImage: "checklist")
                 } description: {
-                    Text("发布文字任务，或在本地语音中下达明确指令。")
-                } actions: {
-                    Button("新建任务") { model.panel = .task }.buttonStyle(.glassProminent)
+                    Text("可以通过「任务与资料」或已授权的手机语音下达任务。")
                 }.frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
+                HStack(spacing: 22) {
+                    Text("正在执行 \(model.overview["active"] as? Int ?? 0)")
+                    Text("排队 \(model.overview["queued"] as? Int ?? 0)")
+                    Text("待补充 \(model.overview["needs_input"] as? Int ?? 0)")
+                    Text("已暂停 \(model.overview["paused"] as? Int ?? 0)")
+                    Text("全部 \(model.tasks.count)")
+                }.monospacedDigit().foregroundStyle(.secondary)
                 HStack(alignment: .top, spacing: 0) {
                     List(selection: $selected) {
                         ForEach(model.tasks, id: \.taskID) { item in
@@ -48,6 +61,9 @@ struct Tasks: View {
                                 Text(item.text("request", "任务记录")).lineLimit(2).fontWeight(.medium)
                                 Text((Workbench.taskLabels[state] ?? state) + " · " + item.modelLabel)
                                     .font(.caption).foregroundStyle(.secondary)
+                                if state == "running" && !item.text("message").isEmpty {
+                                    Text(item.text("message")).font(.caption).lineLimit(1)
+                                }
                             }.padding(.vertical, 6).tag(item.taskID)
                         }
                     }.listStyle(.inset).frame(width: 269)
@@ -84,19 +100,23 @@ struct Tasks: View {
                     Text("工具调用 \(budget["used_calls"] as? Int ?? 0)/\(budget["calls"] as? Int ?? 0)")
                     Text("执行 \(Int(budget["used_seconds"] as? Double ?? 0)) 秒")
                 }.monospacedDigit().foregroundStyle(.secondary)
-                if !item.text("message").isEmpty { Text(item.text("message")).textSelection(.enabled) }
-                ForEach(Array((item["plan"] as? [String] ?? []).enumerated()), id: \.offset) { index, step in
-                    Text("\(index + 1). \(step)")
+                if !item.text("message").isEmpty && item.text("message") != item.text("answer") {
+                    Text(item.text("message")).textSelection(.enabled)
                 }
                 if let request = item["action_request"] as? Fields {
                     Text(request.text("detail")).textSelection(.enabled)
                     Button("核对并确认操作") { approve(request) }.buttonStyle(.glassProminent)
                 }
+                if !item.text("answer").isEmpty {
+                    Text(item.text("report").isEmpty ? "任务反馈" : "任务结果").font(.headline)
+                    Text(item.text("answer")).lineSpacing(4).textSelection(.enabled)
+                }
                 if !item.text("report").isEmpty {
                     ReportLinks(path: item.text("report"))
-                    Button("另存 Word…") { model.send("docs", ["id":item.taskID]) }
+                    if ["completed","partial"].contains(status) {
+                        Button("另存 Word…") { model.send("docs", ["id":item.taskID]) }
+                    }
                 }
-                Divider()
                 HStack {
                     if active {
                         Button("暂停") { control("pause") }
@@ -111,9 +131,17 @@ struct Tasks: View {
                         }
                     }
                 }
+                if let plan = item["plan"] as? [String], !plan.isEmpty {
+                    Divider()
+                    Text("执行计划").font(.headline)
+                    ForEach(Array(plan.enumerated()), id: \.offset) { index, step in
+                        Text("\(index + 1). \(step)")
+                    }
+                }
+                Divider()
                 Button("删除记录", role: .destructive) {
                     if confirm("删除这个任务的恢复记录？", "已交付的文件仍保留在结果目录。", "删除") { control("delete") }
-                }.disabled(active)
+                }.disabled(active || ["pausing", "cancelling"].contains(status))
                 Text(item.taskID).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
             }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
         }

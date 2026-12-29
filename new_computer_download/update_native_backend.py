@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""将已登记的旧音色补丁升级为含原生任务播报的组合补丁，可选重新编译。"""
+"""将已登记版本升级为原生音色、视觉和连接交接的组合补丁，可选重新编译。"""
 
 import argparse
 import hashlib
@@ -32,6 +32,9 @@ def update_engine(directory, lock):
     expected = patch.read_text(encoding='utf-8')
     if current.strip() == expected.strip():
         return False
+    # 用户暂存后可能只撤回了工作树中的修改，此时与 HEAD 对比看不到暂存内容。
+    if git(directory, 'diff', '--cached', '--name-only', '--no-ext-diff').strip():
+        raise ValueError('引擎含已暂存修改，未覆盖或重置')
     digest = hashlib.sha256(current.strip().encode('utf-8')).hexdigest()
     if current.strip() and digest not in engine.get('previous_patch_sha256', []):
         raise ValueError('源码包含未登记修改，未覆盖或重置')
@@ -88,7 +91,7 @@ def main(argv=None):
         if args.build:
             ensure_free_ports(lock['ports'])
         changed = update_engine(directory, lock)
-        print('原生任务播报补丁已更新' if changed else '原生任务播报补丁已是当前版本')
+        print('原生后端组合补丁已更新' if changed else '原生后端组合补丁已是当前版本')
         if args.build:
             build_engine(directory)
             print('固定原生后端已重新编译；请重新启动后端后再启动语音')

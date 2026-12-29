@@ -169,10 +169,13 @@ class FactStore:
             if path.stat().st_size > MAX_BYTES:
                 raise ValueError('旧记忆超过迁移上限')
             old = json.loads(path.read_text(encoding='utf-8'))
-            if str(old.get('version', '')).split('.')[0] != '1':
+            if (not isinstance(old, dict) or str(old.get('version', '')).split('.')[0] != '1'
+                    or not isinstance(old.get('facts'), list)):
                 raise ValueError('旧记忆格式不兼容，未自动迁移')
-            for item in old.get('facts', [])[:MAX_FACTS]:
+            for item in old['facts'][:MAX_FACTS]:
                 if not isinstance(item, dict) or str(item.get('id', '')).startswith('base_'):
+                    continue
+                if not isinstance(item.get('source', ''), str):
                     continue
                 content = item.get('content')
                 if not isinstance(content, str) or not 1 <= len(content) <= 1000:

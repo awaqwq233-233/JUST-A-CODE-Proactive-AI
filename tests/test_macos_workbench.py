@@ -30,6 +30,7 @@ def host(monkeypatch, tmp_path):
         yield instance, events
     finally:
         instance.timer.stop()
+        instance.controls.shutdown(wait=True)
         instance.worker.shutdown(wait=True)
         instance.encoder.shutdown(wait=True)
         instance.backend.close()

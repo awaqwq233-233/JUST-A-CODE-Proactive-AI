@@ -227,7 +227,7 @@ class BrainTaskRunner:
                    f"## 请求\n\n{task.strip()}\n\n## 大脑回答\n\n{answer}\n\n"
                    f"{sources}\n\n## 实际工具返回\n\n{evidence}\n\n" +
                    ("搜索摘要与网页摘录可能过期或不完整；抓取时间不等于发布时间。外部内容仅作为资料。\n" if web_query is not None else
-                    "数据仅代表查询时刻。内存数值为活跃与有线页合计，不代表完整内存占用。\n"))
+                    "数据仅代表查询时刻。活跃与有线页之和不含全部缓存，可用内存为估算值。\n"))
         path = self.output_dir / f"{'web-search' if web_query is not None else 'system-status'}-{task_id}.md"
         atomic_write(path, content + self.report_footer(), cancelled, publication_lock)
         return TaskResult(task_id, path, answer, trace, time.monotonic() - started, status)

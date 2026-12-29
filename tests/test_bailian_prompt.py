@@ -265,10 +265,11 @@ def test_search_is_bound_to_the_utterance_and_selected_consent(monkeypatch, mode
     monkeypatch.setattr(client, "prompt_audio", prompt)
     calls = []
 
-    async def web(fields, frame, enabled, count, cancelled, progress, *, kind_hint, reverse):
+    async def web(fields, frame, enabled, count, cancelled, progress, *, kind_hint, reverse, visual_hint):
         """让真实 identify_local 自行启用隐私检查，云端接入不能覆盖 reader。"""
         assert fields == ("model",) and frame is image and enabled is True
         assert kind_hint == ("手柄" if "手柄" in query else "")
+        assert await visual_hint() is None
         calls.append("reverse" if reverse else "web")
         return Evidence(message, {}, "photo")
 

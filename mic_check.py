@@ -1,72 +1,61 @@
-"""麦克风采集诊断脚本（一次性排障用，可随时删除）。
+"""独立麦克风排障。沿用 Gateway 的输入参数，在本机计算四秒电平，不保存或发送声音。"""
 
-用途：用与 omni 客户端完全相同的参数（16k / float32 / mono）录制默认输入设备
-约 4 秒，实时打印每段 RMS 与峰值，并给出「能否采到真实语音」的结论。
+import argparse
 
-读取为全 0（RMS≈0）即证明：macOS 未授权麦克风 / 默认输入设备选错，
-这正是「omni 全双工说话没反应」的根因。
-"""
-import numpy as np
-import pyaudio
-
-RATE = 16000       # 与 omni 客户端一致的采样率
-CHUNK = 1024       # 与 omni 客户端一致的帧缓冲
+RATE = 48_000
+CHUNK = 4_800
 
 
-def list_input_devices(p: pyaudio.PyAudio):
-    """列出所有可用输入设备（名称/通道/默认采样率），便于排查默认设备选错。"""
-    print("=== 可用输入设备 ===")
-    for i in range(p.get_device_count()):
-        d = p.get_device_info_by_index(i)
-        if d.get("maxInputChannels", 0) > 0:
-            print(f"  idx={i}  name={d['name']!r}  ch={d['maxInputChannels']}  "
-                  f"sr={int(d['defaultSampleRate'])}")
-    di = p.get_default_input_device_info()
-    print(f"=== 系统默认输入设备: idx={di['index']}  name={di['name']!r} ===")
-    return di["index"]
+def diagnose(input_device: int | None) -> int:
+    """显示输入设备，检查选定设备的电平及溢出，不据此推断转写或网络可用性。"""
+    import numpy as np
+    import sounddevice as sd
 
-
-def main():
-    """录制默认设备 4 秒，逐块打印 RMS/峰值，最后给结论。"""
-    p = pyaudio.PyAudio()
-    dev_idx = list_input_devices(p)
-    try:
-        stream = p.open(format=pyaudio.paFloat32, channels=1, rate=RATE,
-                        input=True, input_device_index=dev_idx,
-                        frames_per_buffer=CHUNK)
-        stream.start_stream()
-    except Exception as e:  # noqa: BLE001
-        print(f"[错误] 打开麦克风失败: {e}")
-        p.terminate()
-        return
-
-    print("\n录音 4 秒，请对着麦克风正常说话…\n")
-    n_blocks = int(RATE / CHUNK * 4)   # 4 秒对应的块数
+    for index, info in enumerate(sd.query_devices()):
+        if info["max_input_channels"]:
+            print(f"输入 {index}  {info['name']}  {int(info['default_samplerate'])} Hz")
+    selected = sd.query_devices(input_device, kind="input")
+    print(f"正在检测 {selected['name']}。请正常说话四秒。")
     peak_rms = 0.0
-    for i in range(n_blocks):
-        data = stream.read(CHUNK, exception_on_overflow=False)
-        arr = np.frombuffer(data, dtype=np.float32)
-        rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
-        peak = float(np.max(np.abs(arr))) if arr.size else 0.0
-        peak_rms = max(peak_rms, rms)
-        bar = "#" * int(min(rms * 200, 40))
-        print(f"  t={i * CHUNK / RATE:5.2f}s  RMS={rms:.5f}  peak={peak:.5f}  {bar}",
-              flush=True)
-
-    stream.stop_stream()
-    stream.close()
-    p.terminate()
-
-    print("\n=== 结论 ===")
+    overflow_count = 0
+    with sd.InputStream(device=input_device, samplerate=RATE, channels=1,
+                        dtype="float32", blocksize=CHUNK) as stream:
+        for block in range(4 * RATE // CHUNK):
+            samples, overflowed = stream.read(CHUNK)
+            overflow_count += int(overflowed)
+            if samples.shape != (CHUNK, 1) or not np.isfinite(samples).all():
+                print("输入帧缺失或采样值异常。请检查设备与采样率。")
+                return 1
+            rms = float(np.sqrt(np.mean(samples ** 2, dtype=np.float64)))
+            peak_rms = max(peak_rms, rms)
+            print(f"{(block + 1) * CHUNK / RATE:4.1f}s  RMS={rms:.5f}  "
+                  f"峰值={np.abs(samples).max():.5f}", flush=True)
+    if overflow_count:
+        print(f"检测到 {overflow_count} 次缓冲溢出，可能丢失部分声音。")
     if peak_rms < 1e-4:
-        print("  ❌ 几乎全程静音（RMS≈0）：麦克风没有采到任何声音。")
-        print("     请检查：① 系统设置→隐私与安全性→麦克风，给运行 python 的终端/IDE 授权；")
-        print("            ② 系统设置→声音→输入，确认默认输入是「MacBook Pro 麦克风」而非聚集设备/外部设备；")
-        print("            ③ 输入音量滑块是否拉到了最低。")
-    else:
-        print(f"  ✅ 麦克风能采到声音（峰值 RMS≈{peak_rms:.4f}），输入侧正常，")
-        print("     若 omni 仍无反应，问题在 omni 推流/服务端，需进一步查 WS 链路。")
+        print("输入接近静音。请检查麦克风权限、输入音量和设备选择。")
+        return 1
+    print(f"本机采集到声音，最大 RMS 为 {peak_rms:.5f}。")
+    return int(overflow_count > 0)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """先确认本次本机采集授权，仅在用户明确要求时加载设备库。"""
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--consent-devices", action="store_true", required=True,
+                        help="同意本次麦克风电平检测")
+    parser.add_argument("--input-device", type=int, help="输入设备编号，省略时使用系统默认输入")
+    args = parser.parse_args(argv)
+    if args.input_device is not None and args.input_device < 0:
+        parser.error("输入设备编号必须为非负整数")
+    try:
+        return diagnose(args.input_device)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        print(f"麦克风检测失败，请检查设备与系统权限。{exc}")
+        return 1
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

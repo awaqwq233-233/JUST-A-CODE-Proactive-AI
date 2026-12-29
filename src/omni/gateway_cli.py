@@ -12,6 +12,7 @@ import threading
 
 import numpy as np
 
+from src.utils.config import Config
 from .gateway_client import GatewayClient, GatewayCallbacks, ROOT
 from .bailian_client import BailianClient
 from .bailian_config import BailianConfig
@@ -106,21 +107,62 @@ class ReplayDevices:
         """文件探针校验任务音频归属，不打开扬声器或冒充实际播放。"""
 
 
+def _session_config(args, parser) -> Config:
+    """只继承采集和连接偏好。显式参数优先，本次设备、云端、工具和检索授权均须重取。"""
+    if args.phone_usb and (args.no_video or args.input_file or args.input_device is not None):
+        parser.error("--phone-usb 使用手机后摄与麦克风，请移除冲突的输入选项")
+    options = dict(
+        omni_backend=args.backend, gateway_url=args.url,
+        gateway_session_seconds=args.session_seconds, gateway_retry_limit=args.retry_limit,
+        gateway_input_device=args.input_device, gateway_output_device=args.output_device,
+        gateway_camera=args.camera, omni_fps=args.fps, omni_mic_gain=args.mic_gain,
+        omni_ref_audio=args.voice.absolute() if args.voice else None,
+        gateway_transcription_enabled=args.transcription,
+        whisper_model_dir=args.whisper_model_dir, gateway_brain_url=args.brain_url,
+    )
+    overrides = {key: value for key, value in options.items() if value is not None}
+    if args.phone_usb:
+        overrides.update(gateway_input_device=None, omni_video_enabled=True)
+    elif args.no_video:
+        overrides["omni_video_enabled"] = False
+    if args.input_file and args.transcription is None:
+        overrides["gateway_transcription_enabled"] = False
+    try:
+        config = Config.load(overrides=overrides)
+    except ValueError as error:
+        parser.error(str(error))
+    config.gateway_consent_devices = False
+    config.gateway_phone_usb = args.phone_usb
+    # 预制工具按项目根目录解析环境路径，显式路径则从启动命令所在目录解析。
+    config.omni_ref_audio = str(ROOT / config.omni_ref_audio)
+    if config.omni_backend not in ("gateway", "bailian"):
+        parser.error("语音服务须为 gateway 或 bailian，请检查 OMNI_BACKEND 或指定 --backend")
+    if not 5 <= config.gateway_session_seconds <= 240 or not 0 <= config.gateway_retry_limit <= 10:
+        parser.error("会话须为 5–240 秒，重连次数须为 0–10")
+    if config.omni_fps not in range(5, 11):
+        parser.error("相机预览帧率须为 5–10")
+    if not np.isfinite(config.omni_mic_gain) or not .1 <= config.omni_mic_gain <= 8:
+        parser.error("麦克风增益须为 0.1–8")
+    return config
+
+
 def main(argv=None) -> int:
     """解析独立 Gateway 参数，保存无原始媒体的 M1 运行报告。"""
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--backend", choices=("gateway", "bailian"), default="gateway",
+    parser.add_argument("--backend", choices=("gateway", "bailian"),
                         help="语音服务，默认本地 Gateway，百炼配置在 secrets/bailian.json")
     parser.add_argument("--bailian-vad", choices=VAD_MODES,
                         help=f"仅供百炼终端会话对照开口检测方式，默认 {DEFAULT_VAD}")
     parser.add_argument("--consent-devices", action="store_true", help="同意使用设备且已戴耳机")
     parser.add_argument("--consent-cloud", action="store_true",
-                        help="同意百炼接收持续音频和开启视频时的开口帧。手机续播、算式和型号等短句可能另发给百炼合成并计费")
+                        help="同意百炼接收持续音频和开启视频时的开口帧。手机续播、算式、品牌和型号等短句可能另发给百炼合成并计费")
     parser.add_argument("--gui", action="store_true", help="打开工作台，点击启动语音才开启设备")
-    parser.add_argument("--url", default="ws://127.0.0.1:8006")
+    parser.add_argument("--url")
     parser.add_argument("--input-device", type=int)
     parser.add_argument("--output-device", type=int)
     parser.add_argument("--phone-usb", action="store_true", help="使用 USB 手机后摄和麦克风，播放设备独立选择")
+    parser.add_argument("--consent-vision-review", action="store_true",
+                        help="本地手机语音可把同一提问帧交给本机已加载的 qwen3.5-9b 复核，不授予联网或工具权限")
     search = parser.add_mutually_exclusive_group()
     search.add_argument("--consent-web-search", action="store_true",
                         help="手机语音问型号或查同款时，允许向必应发送受限产品词取图并在 Mac 比对，不向必应上传照片或语音")
@@ -128,16 +170,16 @@ def main(argv=None) -> int:
                         help="手机语音问型号或查同款时，允许把开口帧中央区域发给百度识图，并向必应发送受限产品词核对")
     search.add_argument("--consent-image-search", action="store_true",
                         help="百炼手机语音问型号或查同款时，允许额外上传一张开口画面中央区域给百炼图搜图，可能计费")
-    parser.add_argument("--camera", type=int, default=0)
+    parser.add_argument("--camera", type=int)
     parser.add_argument("--no-video", action="store_true")
-    parser.add_argument("--fps", type=int, default=5, choices=range(5, 11), help="相机预览帧率")
-    parser.add_argument("--mic-gain", type=float, default=1.0)
-    parser.add_argument("--retry-limit", type=int, default=3)
-    parser.add_argument("--session-seconds", type=int, default=240)
+    parser.add_argument("--fps", type=int, choices=range(5, 11), help="相机预览帧率")
+    parser.add_argument("--mic-gain", type=float)
+    parser.add_argument("--retry-limit", type=int)
+    parser.add_argument("--session-seconds", type=int)
     parser.add_argument("--sessions", type=int, help="限制会话数；默认持续运行，Ctrl+C 停止")
     parser.add_argument("--input-file", type=Path, help="文件验证，不打开真实设备，不播放")
     parser.add_argument("--image-file", type=Path)
-    parser.add_argument("--voice", type=Path, default=ROOT / "voices/silverwalf_voice.wav")
+    parser.add_argument("--voice", type=Path, help="本地参考音，未指定时沿用与预制语音相同的 OMNI_REF_AUDIO")
     parser.add_argument("--report", type=Path, help="本地运行统计文件，默认按语音服务区分")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--transcription", dest="transcription", action="store_true",
@@ -145,14 +187,21 @@ def main(argv=None) -> int:
     group.add_argument("--no-transcription", dest="transcription", action="store_false",
                        help="关闭本地转写，停用本地手机追问判断、标识核对和网页搜索")
     parser.set_defaults(transcription=None)
-    from .transcription_worker import DEFAULT_MODEL_DIR
-    import os
-    parser.add_argument("--whisper-model-dir", type=Path, default=Path(os.environ.get("JAC_WHISPER_MODEL_DIR", str(DEFAULT_MODEL_DIR))))
-    parser.add_argument("--brain-url", default=os.environ.get("JAC_BRAIN_URL", "http://127.0.0.1:12345"))
+    parser.add_argument("--whisper-model-dir", type=Path)
+    parser.add_argument("--brain-url")
     parser.add_argument('--no-memory', action='store_true', help='关闭本次CLI长期记忆；文件回放默认不写记忆')
     parser.add_argument('--memory-dir', type=Path, help='显式隔离记忆目录；文件回放仅指定此项才接入记忆')
     args = parser.parse_args(argv)
-    cloud = args.backend == "bailian"
+    config = _session_config(args, parser)
+    cloud = config.omni_backend == "bailian"
+    if args.consent_vision_review:
+        if args.gui or cloud or not args.phone_usb or not args.consent_devices or args.transcription is not True:
+            parser.error("本机 9B 复核仅限 Gateway 终端会话，请明确指定 --phone-usb --consent-devices --transcription")
+        config.gateway_consent_devices = config.phone_vision_review = True
+        try:
+            config.validate_phone_vision_review()
+        except ValueError as error:
+            parser.error(str(error))
     if (args.consent_web_search or args.consent_reverse_search) and (
             args.gui or not args.phone_usb or (not cloud and args.transcription is not True)):
         parser.error("网页查型号仅限 --phone-usb 终端会话，本地还需指定 --transcription")
@@ -165,39 +214,13 @@ def main(argv=None) -> int:
         parser.error("--consent-cloud 仅用于 --backend bailian")
     if args.bailian_vad and (not cloud or args.gui):
         parser.error("--bailian-vad 仅用于 --backend bailian 的终端会话")
-    args.report = args.report or ROOT / f"output/m1/{args.backend}.json"
+    args.report = args.report or ROOT / f"output/m1/{config.omni_backend}.json"
     if sys.version_info[:2] != (3, 11):
         parser.error("方案 B Gateway 入口必须使用 Python 3.11")
-    if not 5 <= args.session_seconds <= 240 or not 0 <= args.retry_limit <= 10:
-        parser.error("会话须为 5–240 秒，重连次数须为 0–10")
-    if not np.isfinite(args.mic_gain) or not .1 <= args.mic_gain <= 8:
-        parser.error("麦克风增益须为 0.1–8")
-    if args.phone_usb and (args.no_video or args.input_file or args.input_device is not None):
-        parser.error("--phone-usb 使用手机后摄与麦克风，请移除冲突的输入选项")
     if args.gui:
         if args.input_file or args.image_file:
             parser.error("GUI 模式不接受文件回放参数")
         from gui import run_gui
-        from src.utils.config import Config
-        config = Config.load()
-        config.omni_backend = args.backend
-        config.omni_enabled = True
-        config.omni_fps = args.fps
-        config.omni_mic_gain = args.mic_gain
-        config.gateway_retry_limit = args.retry_limit
-        config.gateway_url = args.url
-        config.gateway_session_seconds = args.session_seconds
-        config.gateway_consent_devices = args.consent_devices
-        config.gateway_input_device = args.input_device
-        config.gateway_output_device = args.output_device
-        config.gateway_phone_usb = args.phone_usb
-        config.gateway_camera = args.camera
-        config.omni_video_enabled = not args.no_video
-        config.omni_ref_audio = str(args.voice)
-        if args.transcription is not None:
-            config.gateway_transcription_enabled = args.transcription
-        config.whisper_model_dir = str(args.whisper_model_dir)
-        config.gateway_brain_url = args.brain_url
         run_gui(config)
         return 0
     if args.sessions is not None and args.sessions <= 0:
@@ -217,7 +240,7 @@ def main(argv=None) -> int:
     kwargs = {}
     if args.input_file:
         samples = np.concatenate((np.zeros(4 * 16000, dtype="<f4"), protocol.load_audio(args.input_file)))
-        if len(samples) > args.session_seconds * 16000:
+        if len(samples) > config.gateway_session_seconds * 16000:
             parser.error("会话时长不足以包含 4 秒启动保护与完整输入文件")
         jpeg = args.image_file.read_bytes() if args.image_file else None
 
@@ -228,24 +251,25 @@ def main(argv=None) -> int:
         kwargs["device_factory"] = replay_factory
         video_enabled = jpeg is not None
     else:
-        video_enabled = not args.no_video
+        video_enabled = config.omni_video_enabled
         if video_enabled and not args.phone_usb:
-            request_camera_permission(args.camera)
+            request_camera_permission(config.gateway_camera)
     name = "百炼" if cloud else "Gateway"
     kwargs.update(callbacks=ConsoleCallbacks(name), phone_usb=args.phone_usb, consent_devices=True,
                   consent_reverse_search=args.consent_reverse_search,
-                  input_device=args.input_device, output_device=args.output_device, camera=args.camera,
-                  video_enabled=video_enabled, session_seconds=args.session_seconds, video_fps=args.fps,
-                  mic_gain=args.mic_gain, retry_limit=args.retry_limit)
+                  input_device=config.gateway_input_device, output_device=config.gateway_output_device,
+                  camera=config.gateway_camera, video_enabled=video_enabled, session_seconds=config.gateway_session_seconds,
+                  video_fps=config.omni_fps, mic_gain=config.omni_mic_gain, retry_limit=config.gateway_retry_limit)
     if cloud:
         client = BailianClient(settings=settings, consent_cloud=True, consent_image_search=args.consent_image_search,
                                consent_web_search=args.consent_web_search,
                                vad_mode=args.bailian_vad or DEFAULT_VAD, **kwargs)
     else:
-        client = GatewayClient(url=args.url, ref_audio_path=args.voice, consent_web_search=args.consent_web_search,
-                               transcription_enabled=args.transcription if args.transcription is not None else (
-                                   args.input_file is None and os.environ.get("JAC_TRANSCRIPTION_ENABLED", "1").lower() not in {"0", "false", "no", "off"}),
-                               whisper_model_dir=args.whisper_model_dir, brain_url=args.brain_url, **kwargs)
+        client = GatewayClient(url=config.gateway_url, ref_audio_path=Path(config.omni_ref_audio),
+                               consent_web_search=args.consent_web_search,
+                               consent_vision_review=args.consent_vision_review,
+                               transcription_enabled=config.gateway_transcription_enabled,
+                               whisper_model_dir=Path(config.whisper_model_dir), brain_url=config.gateway_brain_url, **kwargs)
     outcome, error_type = "completed", None
     owned_memory = []
     if not cloud and not args.phone_usb and not args.no_memory and (args.input_file is None or args.memory_dir is not None):
@@ -253,7 +277,7 @@ def main(argv=None) -> int:
             """CLI拥有独立记忆服务，测试回放必须显式给出隔离目录。"""
             if not owned_memory:
                 from src.memory.longterm.service import MemoryService
-                owned_memory.append(MemoryService(args.memory_dir, base_url=args.brain_url,
+                owned_memory.append(MemoryService(args.memory_dir, base_url=config.gateway_brain_url,
                     on_event=client.callbacks.on_task_event, on_change=client.memory_changed))
             return owned_memory[0]
         client.memory_provider = memory_provider
@@ -268,7 +292,7 @@ def main(argv=None) -> int:
     finally:
         for memory in owned_memory:
             memory.close()
-    report = {"backend": args.backend, "outcome": outcome, "error_type": error_type, "stats": client.stats(),
+    report = {"backend": config.omni_backend, "outcome": outcome, "error_type": error_type, "stats": client.stats(),
               "input_source": "phone_usb" if args.phone_usb else "file" if args.input_file else "desktop",
               "live_devices": args.input_file is None, "media_recorded": False}
     if cloud:

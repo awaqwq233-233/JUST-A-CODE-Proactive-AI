@@ -2,16 +2,28 @@
 
 from collections import defaultdict
 from dataclasses import dataclass
+from hashlib import sha256
 import math
 import re
 
-from .phone_catalog import model_family, named_model
+from src.tools.web_search import bing_thumbnail_id
+from .phone_catalog import catalog_item, model_family
+from .phone_equipment_titles import CatalogItem
 from .phone_evidence import product_source
 from .phone_handset import pro_family
+from .phone_product_shapes import shape_query
+from .phone_products import BRANDS, matches, product_code
 
 _FINISH = r"(?:冰川蓝|冰蓝|浅蓝|天蓝|深蓝|藏蓝|酒红|樱桃红|[红黄橙绿青蓝紫灰白银金黑])色?"
 _FINISH_PAIR = re.compile(rf"{_FINISH}\s*[和与、]\s*{_FINISH}\s*(?:对比|比较)")
 _SPECULATION = re.compile(r"爆料|猜测|传闻|预测|疑似|试产|网传|或将|有望|rumou?r|leak", re.I)
+
+
+def article_signature(title):
+    """用本轮摘要指纹合并图库和反搜中的同文转载，不保留网页内容。"""
+    main = re.split(r"(?:\s+-\s+|[_|])", title.casefold(), maxsplit=1)[0]
+    text = re.sub(r"[\W_]+", "", main)
+    return sha256(text.encode()).digest() if len(text) >= 16 else b""
 
 
 @dataclass(frozen=True, repr=False)
@@ -20,14 +32,50 @@ class Sources:
 
     hint: str = ""
     rows: tuple = ()
+    products: tuple = ()
+    suggestion: CatalogItem = CatalogItem()
+    categories: tuple = ()
+    articles: tuple = ()
+
+    def inferred_kind(self):
+        """本机没有合适图库时，须由反搜摘要和产品来源共同支持同一品牌、品类。"""
+        identity = self.suggestion.brand, self.suggestion.kind
+        if not all(identity):
+            return ""
+        stated = {(brand, kind) for brand, kind, _ in self.categories}
+        return self.suggestion.kind if stated == {identity} else ""
+
+    def equipment_query(self, pages, kind):
+        """摘要只能挑选另一条公开标题中实际出现的候选，不能单独生成查询或定论。"""
+        if not kind or kind in {"手机", "手柄"}:
+            return ""
+        if not self.hint:
+            # 空型号的通用图不应与空摘要相等，更不能把图库里碰巧出现的厂商当作摘要线索。
+            return CatalogItem("", self.suggestion.brand, kind).lookup() if self.suggestion.kind == kind else ""
+        items = {item for item in self.products if item.name == self.hint}
+        items.update(CatalogItem(row.model, row.brand, kind) for page in pages for row in page or ()
+                     if row.model == self.hint)
+        branded = {item for item in items if item.brand}
+        if not branded and self.suggestion.kind == kind:
+            # 未获另一出处支持时只许补通用的品牌品类词，绝不能把引擎猜测的代号发出去。
+            return CatalogItem("", self.suggestion.brand, kind).lookup()
+        if len(branded) != 1:
+            return ""
+        item, = branded
+        if self.suggestion.brand and item.brand != self.suggestion.brand:
+            return ""
+        if item.kind != kind:
+            return ""
+        return item.lookup() or CatalogItem("", item.brand, kind).lookup()
 
 
 def verify_sources(summary, rows, kind):
     """区分搜索引擎猜测和独立网页，同站重复、无来源卡片、同文转载不能充当多站。"""
-    hint = named_model(summary, kind) if isinstance(summary, str) and len(summary) <= 96 else ""
+    guess = (catalog_item(summary, kind, infer=True)
+             if isinstance(summary, str) and len(summary) <= 96 and not _SPECULATION.search(summary) else CatalogItem())
     if not isinstance(rows, (list, tuple)) or len(rows) > 48:
-        return Sources(hint)
-    result, used = [], set()
+        return Sources(guess.name, suggestion=guess)
+    result, products, categories, articles, used = [], [], [], [], set()
     for row in rows:
         source = product_source(row)
         if not source:
@@ -35,42 +83,108 @@ def verify_sources(summary, rows, kind):
         site, title = source
         # 只讨论一个规范产品的同机型颜色对照，不能用型号间的对比、爆料和机壳顶替实机。
         title = _FINISH_PAIR.sub("配色", title)
-        key = re.sub(r"[\W_]+", "", title.casefold())
+        signature = article_signature(title)
+        key = signature or re.sub(r"[\W_]+", "", title.casefold())
         if key in used or _SPECULATION.search(title):
             continue
-        name = named_model(title, kind)
-        if name:
+        item = catalog_item(title, kind, infer=True)
+        if not item.kind and not item.name and re.search(r"拆解|拆机", title):
+            # 拆机文章可以佐证物品的大类，不能拿零件图去说明设备的确切版本。
+            general = catalog_item(re.sub(r"拆解|拆机", "", title), kind, infer=True)
+            item = CatalogItem("", general.brand, general.kind)
+        if item.name or item.kind and item.brand:
             used.add(key)
-            result.append((name, site))
-    return Sources(hint, tuple(result))
+        if item.kind and item.brand:
+            categories.append((item.brand, item.kind, site))
+        if item.kind and signature:
+            articles.append((signature, site))
+        if item.name:
+            result.append((item.name, site))
+            if item.brand or item.kind:
+                products.append(item)
+    return Sources(guess.name, tuple(result), tuple(products), guess, tuple(categories), tuple(articles))
 
 
-def _similar(pairs):
+def _brand_in_gallery(brand, pages):
+    """至少两个不同站点、不同文章和不同缩略图编号才为新厂商腾出已有图集，不能据此口述。"""
+    references = []
+    for page in pages:
+        for row in page or ():
+            if row.brand != brand or not row.site or not row.signature:
+                continue
+            if not (image := bing_thumbnail_id(row.url)):
+                continue
+            if any(row.site != site and row.signature != article and image != key for site, article, key in references):
+                return True
+            references.append((row.site, row.signature, image))
+    return False
+
+
+def visual_refinement(seed, queries, pages, sources):
+    """本机线索只能选已有的公开商品或受限厂商品类词。反搜与网页版意见冲突时不改搜索。"""
+    if not seed or not seed.brand or seed.kind in {"手柄", "手机"}:
+        return ""
+    if sources and (sources.suggestion.brand and sources.suggestion.brand != seed.brand
+                    or sources.hint and sources.hint != seed.name):
+        return ""
+    # 两张带厂商的图集不能检验本机猜的厂商是否正确。保留唯一可用的不带牌子检索页。
+    if (len(queries) >= 3 and not matches(BRANDS, queries[2])
+            and not any(page and not matches(BRANDS, term) for term, page in zip(queries[:2], pages))):
+        return ""
+    if seed.name:
+        public = [CatalogItem(row.model, row.brand, seed.kind) for page in pages for row in page or ()
+                  if row.model == seed.name and row.site and row.brand]
+        if sources:
+            public.extend(item for item in sources.products if item.name == seed.name and item.brand)
+        if public and set(public) == {seed}:
+            # 严格从已规范化的网页候选重建请求，无任何来自回调的自由字符串。
+            if query := public[0].lookup():
+                return query
+    # 未经网页复核的型号不能外发。原有第三页只是普通图库时，优先寻找同结构的商品。
+    if len(queries) == 3 and seed.shape and not (sources and (sources.hint or sources.rows)):
+        if query := shape_query(seed.kind, seed.brand, seed.shape):
+            return query
+    makers = [matches(BRANDS, query) for query in queries]
+    if any(seed.brand in group for group in makers):
+        return ""
+    # 没有型号或结构证据的猜测可用空位或重复厂商页，不能凭单篇标题挤掉原有竞争厂商。
+    if len(makers) >= 3 and makers[2] - makers[0] - makers[1] and not _brand_in_gallery(seed.brand, pages):
+        return ""
+    return CatalogItem("", seed.brand, seed.kind).lookup()
+
+
+def _similar(pairs, minimum=.75):
     """清除无效分数，跨站弱证据沿用保守的第二近邻下限。"""
     return [(row, score) for row, score in pairs
-            if type(score) in (float, int) and math.isfinite(score) and .75 <= score <= 1.001]
+            if type(score) in (float, int) and math.isfinite(score) and minimum <= score <= 1.001]
 
 
 def _bar_choices(bar, leaders, best, editions):
     """尺寸和两个代际各有多站支持时只列相近两款。不能区分时保留有依据的系列范围。"""
     ranked = sorted(leaders, key=lambda name: (-best[name], name))
-    if len(ranked) == 2 and best[ranked[1]] + .035 >= best[ranked[0]] and bar.edition:
+    if len(ranked) == 2:
         suffix = " Max" if bar.edition == "Pro Max" else ""
         models = [family + suffix for family in ranked]
-        if all(len(editions[model]) >= 2 for model in models):
+        if bar.edition and all(len(editions[model]) >= 2 for model in models):
             return "或".join(models), "photo_options"
+        return "或".join(family + "系列" for family in ranked), "photo_options"
     return "iPhone Pro", "photo_series"
 
 
 def _bar_match(bar, pairs, sources, fallback):
     """先看相机台、配色与跨站图片能否锁定代际，再用间距核对版本，不抄摘要里的 Max。"""
-    sites, shades, direct = defaultdict(set), defaultdict(set), defaultdict(set)
+    sites, shades, direct, strong = (defaultdict(set) for _ in range(4))
+    moderate = set()
     best, editions = {}, defaultdict(set)
     for row, score in pairs:
         family = pro_family(row.model)
         if not family:
             continue
         sites[family].add(row.site)
+        if score >= .84:
+            strong[family].add(row.site)
+        if score >= .80:
+            moderate.add(row.site)
         editions[row.model].add(row.site)
         best[family] = max(best.get(family, 0), score)
         if bar.tone and row.tone == bar.tone:
@@ -101,15 +215,264 @@ def _bar_match(bar, pairs, sources, fallback):
             # 出处较少的竞争款反而最像时，图库的收录数量不足以证明另一个代际。
             if best[family] < peak:
                 return _bar_choices(bar, leaders, best, editions)
-        elif len(leaders) > 1 and not supported and min(best[name] for name in leaders) + .035 >= peak:
+        elif (len(leaders) > 1 and not supported
+              and (min(best[name] for name in leaders) + .035 >= peak
+                   or bar.tone in {"", "银", "黑"} and any(len(strong[name]) >= 3 for name in leaders))):
             return _bar_choices(bar, leaders, best, editions)
+        elif not supported and not leaders and bar.edition and len(moderate) >= 3:
+            # 仅凭镜头间距和三站中等相似的实物无法确定代际，但可说明共同的系列。
+            return "iPhone Pro", "photo_series"
         else:
             return ("", "ambiguous") if leaders or supported else ("", fallback if fallback == "error" else "miss")
     edition = bar.edition
     model = family + (" Max" if edition == "Pro Max" else "")
+    if bar.tone in {"", "银", "黑"} and len(best) == 1 and not supported:
+        # 同色同壳的多代产品，只有一代进入图库时不能把收录数量视为排除其他代的证据。
+        nearest = model if edition and len(editions[model]) >= 2 else family + "系列"
+        return nearest, "photo_options"
     if edition and len(editions[model]) >= 2:
         return model, "photo"
     return family, "photo_series"
+
+
+def _brand_match(photo, sources, pairs, articles):
+    """型号不确定时尝试回答品牌。需要跨站佐证，或反搜、离线外观和强近邻三方一致。"""
+    brand = sources.suggestion.brand
+    if not photo.kind or sources.suggestion.kind not in {"", photo.kind}:
+        return ""
+    claims = {(maker, kind) for maker, kind, _ in sources.categories}
+    if not brand:
+        # 搜索摘要不认识物品时，仅在跨站同品牌强近邻上恢复厂商。图库检索词不算证据。
+        leaders = {row.brand for row, score in pairs if row.brand and score >= .84}
+        best = max((score for _, score in pairs), default=0)
+        if not leaders and best >= .80 and photo.queries:
+            # 纯本机比图时，三站以上一致的厂商、不同型号和本机外形可以共同支撑较粗的品牌答案。
+            local = matches(BRANDS, photo.queries[0])
+            owners = {row.brand for row, _ in pairs if row.brand}
+            sites = {articles.get(row.signature, row.site) for row, _ in pairs if row.brand}
+            models = {row.model for row, _ in pairs if row.brand and row.model}
+            if len(local) == 1 and local == owners and len(sites) >= 3 and len(models) >= 2 and not claims:
+                return next(iter(local)) + photo.kind
+        if len(leaders) != 1 or best < .88:
+            return ""
+        brand, = leaders
+    if claims - {(brand, photo.kind)}:
+        return ""
+    direct = {site for _, _, site in sources.categories}
+    near = {articles.get(row.signature, row.site) for row, score in pairs
+            if row.brand == brand and score >= .84}
+    strong = max((score for row, score in pairs if row.brand == brand), default=0)
+    rival = max((score for row, score in pairs if row.brand and row.brand != brand), default=0)
+    if rival >= .84 and (rival > strong or rival + .035 >= strong and len(direct) < 2):
+        return ""
+    local = matches(BRANDS, photo.queries[0]) if photo.queries else set()
+    if len(direct | near) >= 2 or (near and sources.suggestion.brand == brand
+                                   and local == {brand} and strong >= .88):
+        return brand + photo.kind
+    # 外形不足以判定版本时，要求反搜摘要、品牌标题和不同站点的多张同品牌实物共同支持。
+    related = {articles.get(row.signature, row.site) for row, _ in pairs if row.brand == brand}
+    other = {articles.get(row.signature, row.site) for row, _ in pairs if row.brand and row.brand != brand}
+    if (sources.suggestion.brand == brand and direct and strong > rival
+            and len(related) >= len(other) + 2 and len(related | direct) >= 3):
+        return brand + photo.kind
+    return ""
+
+
+def _competing_brands(photo, pairs, sources):
+    """多品牌图库的前两张来自不同站、同款同牌，且明显领先其他品牌时只说品牌品类。"""
+    if not photo.kind or sources.suggestion.brand or sources.categories or sources.hint:
+        return ""
+    queried = set().union(*(matches(BRANDS, query) for query in photo.queries))
+    if len(queried) < 2:
+        return ""
+    ranked = sorted(_similar(pairs, minimum=.69), key=lambda pair: -pair[1])
+    if len(ranked) < 2 or ranked[0][1] < .75:
+        return ""
+    first, best = ranked[0]
+    if not first.model or first.brand not in queried:
+        return ""
+    sites = set()
+    for row, score in ranked:
+        if row.model == first.model and row.brand == first.brand:
+            sites.add(row.site)
+        elif len(sites) < 2 or score + .07 >= best or row.model == first.model:
+            return ""
+    return first.brand + photo.kind if len(sites) >= 2 else ""
+
+
+def _series_from_views(pairs, sources, articles):
+    """多家近邻给出多个不同版本但同属一条产品线时保留系列，不能让单张高分决定版本。"""
+    if not any(score >= .84 and row.model for row, score in pairs):
+        return ""
+    near = [row for row, score in pairs if score >= .80]
+    sites = {articles.get(row.signature, row.site) for row in near if row.site}
+    if len(sites) < 3 or len({row.model for row in near if row.model}) < 3:
+        return ""
+    makers = {row.brand for row in near} | {maker for maker, _, _ in sources.categories}
+    families = {model_family(row.model) for row in near}
+    families.update(model_family(name) for name, _ in sources.rows)
+    if sources.suggestion.brand:
+        makers.add(sources.suggestion.brand)
+    if sources.hint:
+        families.add(model_family(sources.hint))
+    if len(makers) == 1 and "" not in makers and len(families) == 1:
+        return next(iter(families))
+    return ""
+
+
+def spoken_model(photo, name, pairs, sources):
+    """型号只有一串代号时，补上至少两个独立来源一致标注的品牌和物品类别。"""
+    if not name or not photo.kind or photo.kind in {"手柄", "手机"} or model_family(name):
+        return name
+    owners = defaultdict(set)
+    articles = dict(sources.articles)
+    for row, _ in _similar(pairs):
+        if row.model == name and row.brand:
+            owners[row.brand].add(articles.get(row.signature, row.site))
+    direct = {site for model, site in sources.rows if model == name}
+    for brand, kind, site in sources.categories:
+        if site in direct and kind == photo.kind:
+            owners[brand].add(site)
+    if len(owners) == 1:
+        brand, sites = next(iter(owners.items()))
+        if len(sites) >= 2:
+            return f"{brand}{photo.kind}，型号{name}"
+    return name
+
+
+def _visual_lead(name, pairs, articles, makers):
+    """无原图出处时，两家独立图片都须领先其他型号，避免孤立高分压过同壳异款。"""
+    rival = max((score for row, score in pairs if row.model and row.model != name
+                 or row.brand and makers and row.brand not in makers), default=0)
+    leaders = {articles.get(row.signature, row.site) for row, score in pairs
+               if row.model == name and score > rival + .035}
+    return len(leaders) >= 2
+
+
+def _bare_options(candidates):
+    """只有不含厂商或产品线前缀的独立代号，才能在厂商有分歧时保留两项候选。"""
+    return all(product_code(name) and product_code(name.partition(" ")[0]) for name in candidates)
+
+
+def _disputed_brand(owners, pairs, best):
+    """只标牌子的近邻也可否决厂商。不能因某一方标题写了型号就忽略另一方的同形商品。"""
+    return len(owners) == 1 and any(
+        not row.model and row.brand and row.brand not in owners and score >= .84 and score + .035 >= best
+        for row, score in pairs)
+
+
+def _option_owner(photo, candidates, pairs, sources, articles, near):
+    """两款均有独立的同厂出处才共用品牌。只放宽品牌的证据组合，不改变型号或候选门槛。"""
+    owners = {row.brand for row, score in pairs if row.model in candidates and score >= .84}
+    if len(owners) != 1:
+        return ""
+    owner, = owners
+    # product_code 还接受带厂商语义的产品线全名，不能把它当另一款的裸代号。
+    if (owner not in BRANDS[0].values() or sources.suggestion.brand not in {"", owner}
+            or not _bare_options(candidates)):
+        return ""
+    if all(len(near[name]) >= 2 for name in candidates):
+        return owner
+    # 同厂的第二张实物图可能角度较偏。每一款仍须有两站明确写出厂商，整体再过独立品牌核验。
+    sites = defaultdict(set)
+    for row, _ in pairs:
+        if row.model in candidates and row.brand == owner and row.site:
+            sites[row.model].add(articles.get(row.signature, row.site))
+    if (all(len(sites[name]) >= 2 for name in candidates)
+            and _brand_match(photo, sources, pairs, articles) == owner + photo.kind):
+        return owner
+    return ""
+
+
+def _equipment_match(photo, value, status, pairs, sources):
+    """区分真实反搜图源、相似缩略图和单条摘要。外形相近的跨代产品优先退到共同范围。"""
+    direct, near, visual, brands, kinds = (defaultdict(set) for _ in range(5))
+    articles = dict(sources.articles)
+    peak = {}
+    for name, site in sources.rows:
+        direct[name].add(site)
+    for item in (*sources.products, sources.suggestion):
+        if item.brand:
+            brands[item.name].add(item.brand)
+        if item.kind:
+            kinds[item.name].add(item.kind)
+    for row, score in pairs:
+        if not row.model:
+            continue
+        site = articles.get(row.signature, row.site)
+        visual[row.model].add(site)
+        if row.brand:
+            brands[row.model].add(row.brand)
+        peak[row.model] = max(peak.get(row.model, 0), score)
+        if score >= .84:
+            near[row.model].add(site)
+
+    def consistent(name):
+        """两个品牌、两类商品可以使用同一串短型号，不能让它们相互作证。"""
+        return len(brands[name]) <= 1 and len(kinds[name]) <= 1
+
+    # 多站反搜冲突不能由首页摘要打破平局，即使相似产品中只有一款进入图库。
+    verified = {name for name, sites in direct.items() if len(sites) >= 2}
+    supported = set()
+    for name, sites in direct.items():
+        if not consistent(name) or not (photo.kind or kinds[name]):
+            continue
+        if name == sources.hint:
+            if len(sites | near[name]) >= 2 and (photo.kind or brands[name]):
+                supported.add(name)
+        elif name in verified and near[name]:
+            supported.add(name)
+    # 仅凭大类搜索得到的两张同形产品很可能分属不同代。无反搜证据时提高首张要求。
+    if (status == "photo" and value and consistent(value) and len(visual[value]) >= 2
+            and _visual_lead(value, pairs, articles, brands[value])
+            and (value == sources.hint and near[value] or peak.get(value, 0) >= .90 and len(near[value]) >= 2)):
+        supported.add(value)
+    best = max(peak.values(), default=0)
+    close = {name for name, score in peak.items() if score + .035 >= best} if best >= .84 else set()
+    if len(supported) == 1:
+        name, = supported
+        competitors = close - {name}
+        if name in verified and name == sources.hint and near[name]:
+            # 多个独立图源、反搜与最高分实物相符时，较弱且未获双站支持的邻居不构成跨代冲突。
+            competitors = {other for other in competitors if peak[other] >= .84}
+        disagreement = (sources.hint and sources.hint != name) or (verified - {name})
+        if sources.suggestion.brand and brands[name] and sources.suggestion.brand not in brands[name]:
+            disagreement = True
+        if not competitors and not disagreement and not _disputed_brand(brands[name], pairs, peak.get(name, 0)):
+            return name, "photo"
+    # 引擎摘要不提供额外票数。型号不足时，只保留多个来源共同支持的系列或厂商品类。
+    candidates = close | supported | verified
+    if any(not consistent(name) for name in candidates):
+        return "", "ambiguous" if value or supported else status
+    sites = {site for name in candidates for site in visual[name]}
+    sites.update(site for name, site in sources.rows if name in candidates)
+    if len(sites) >= 2 and best >= .84:
+        families = {model_family(name) for name in candidates}
+        owners = set().union(*(brands[name] for name in candidates))
+        rival = _disputed_brand(owners, pairs, best)
+        if (len(candidates) == 2 and (not sources.hint or sources.hint in candidates)
+                and all(near[name] and len(direct[name] | visual[name]) >= 2 for name in candidates)
+                and len(owners) <= 1 and (not rival or _bare_options(candidates))):
+            # 只列两项均有独立图源、外形接近的选择，不把引擎单独猜测的名字放入候选。
+            options = "或".join(sorted(candidates, key=lambda name: (-len(direct[name]), -peak.get(name, 0), name)))
+            owner = "" if rival else _option_owner(photo, candidates, pairs, sources, articles, near)
+            if owner and len(owner) + len(options) < 52:
+                options = f"{owner} {options}"
+            if len(options) <= 52:
+                return options, "photo_options"
+        if (not rival and len(candidates) > 1 and len(families) == 1 and "" not in families
+                and (not sources.hint or model_family(sources.hint) in families)):
+            return next(iter(families)), "photo_series"
+        makers = {row.brand for row, _ in pairs if row.model in candidates}
+        makers.update(owners)
+        if (not rival and len(makers) == 1 and "" not in makers and photo.kind
+                and (not sources.suggestion.brand or sources.suggestion.brand in makers)):
+            return next(iter(makers)) + photo.kind, "photo_brand"
+    if series := _series_from_views(pairs, sources, articles):
+        return series, "photo_series"
+    if brand := _brand_match(photo, sources, pairs, articles):
+        return brand, "photo_brand"
+    return "", "ambiguous" if value or supported else status
 
 
 def reconcile(photo, value, status, pairs, sources):
@@ -117,6 +480,11 @@ def reconcile(photo, value, status, pairs, sources):
     valid = _similar(pairs)
     if photo.bar:
         return _bar_match(photo.bar, valid, sources, status)
+    if photo.kind not in {"手机", "手柄"} and (photo.kind or sources.products):
+        result = _equipment_match(photo, value, status, valid, sources)
+        if not result[0] and (maker := _competing_brands(photo, pairs, sources)):
+            return maker, "photo_brand"
+        return result
     if not sources.rows:
         return value, status
     if photo.kind == "手柄" and status in ("photo_series", "ambiguous"):

@@ -195,6 +195,8 @@ class LiveDevices:
             offset += count
             self.played_samples += count
             self._playback_last_sample_at = now + offset / 24000
+            if isinstance(guard, PhoneGuard) and count:
+                guard.last_played_at = self._playback_last_sample_at
             self._playback_last_guard = self.pending_output_cancel
             if now >= self.playback_active_until:
                 self.playback_started_at = now

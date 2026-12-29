@@ -2,7 +2,6 @@
 from .open_actions import open_url, open_app
 from .search_files import search_files
 from .system_info import get_system_info
-from .shell import run_command
 from .web_search import search_web
 
 # 每个工具含：name / description / parameters(JSON Schema) / func(接收参数字典返回字符串)
@@ -67,18 +66,6 @@ TOOLS = [
             "required": [],
         },
         "func": get_system_info,
-    },
-    {
-        "name": "run_command",
-        "description": "执行一条受限 shell 命令（仅白名单内的只读/安全命令，如 ls/date/df），拦截 rm/sudo 等危险操作。",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "command": {"type": "string", "description": "要执行的命令，例如 'ls -la ~/Desktop'"}
-            },
-            "required": ["command"],
-        },
-        "func": run_command,
     },
 ]
 

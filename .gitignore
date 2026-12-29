@@ -30,8 +30,7 @@ temp_audio.wav
 
 # Large model / media assets (do not commit to GitHub)
 # 模型保存在项目外：大脑由 LM Studio 管理、MiniCPM-o 由固定 C++ Metal 后端加载，
-# 视觉检测 yolov8n.pt 由 ultralytics 首次运行时自动下载到项目根。下方规则仅作兜底，
-# 防止任何意外的大体积模型/权重被误提交（历史上曾用 models/ 与 models/qwen_tts/）。
+# 下方规则防止本机模型和维护入口下载的可执行程序被误提交。
 models/
 models/qwen_tts/
 GenieData/
@@ -47,6 +46,7 @@ genie_assets/*.wav
 *.ckpt
 *.tflite
 ffmpeg.exe
+/ffmpeg
 # voices/ 下的参考音（silverwalf_voice.wav 为 J.A.C. 唯一音色，体积很小）
 # 是 J.A.C. 音色核心资产，bo s s 已明确允许推送该模板录音。
 # 实际测试录音仍留在 temp/ 或 output/，不可混入模板目录。

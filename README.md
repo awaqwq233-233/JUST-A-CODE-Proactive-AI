@@ -1,6 +1,6 @@
 # J.A.C. · Just A Code
 
-A local-first multimodal assistant that can observe, listen, and decide when to speak. The current release is a Mac desktop prototype. The confirmed roadmap starts with a chest-mounted Xiaomi MIX 2S and two voice paths, followed by wired DIY glasses and field trials. Screen-aware Mac task execution is a later extension. The installation commands below deploy the existing desktop release on Apple Silicon. [Roadmap](docs/PLAN.md) · [Setup guide](docs/INSTALL.md)
+A multimodal assistant for voice conversations, visual questions and user-authorized tasks. The current release is a Mac desktop prototype. The confirmed roadmap starts with a chest-mounted Xiaomi MIX 2S and two voice paths, followed by wired DIY glasses and field trials. Screen-aware Mac task execution is a later extension. The installation commands below deploy the existing desktop release on Apple Silicon. [Roadmap](docs/PLAN.md) · [Setup guide](docs/INSTALL.md)
 
 J.A.C. 的目标是随身主动 AI 管家。你看向一件展品时可以直接问“这是什么”。未来，助手也可以先静默核对，等合适的时机讲一句。当前 **Mac 桌面原型** 默认使用本地 MiniCPM，另有 Qwen4 工具任务和长期记忆。工作台可选[百炼实时语音](docs/INSTALL.md#bailian)。两条路径都完成了 Mac 真人纯语音测试和[手机室内音画首测](docs/PLAN.md#phone-av-live)。
 
@@ -10,7 +10,7 @@ J.A.C. 的目标是随身主动 AI 管家。你看向一件展品时可以直接
 | 二 · DIY 眼镜 | 通过主动发问和 MIX 2S 室内验收后，将镜架摄像头通过镜腿线缆接到 Mac，在景点、博物馆和街道反复实测准确性、速度与开口时机。 |
 | 三 · 长期 DLC | 以后按需扩展看到 Mac 屏幕后定位窗口、读取实际数据和执行任务等能力。前两阶段集中完成视觉与主动交互。 |
 
-接手开发先读[项目计划与当前进度](docs/PLAN.md)和[最近变更](docs/CHANGELOG.md)。旧桌面版的任务工具已有实现；随身输入到活动窗口的自动关联仍在规划中。
+接手开发先读[项目计划与当前进度](docs/PLAN.md)和[最近变更](docs/CHANGELOG.md)。新工作台和两路手机语音已接入[授权任务](docs/INSTALL.md#phone-tools)。根据画面自动关联 Mac 活动窗口仍在规划中。
 
 <a id="install"></a>
 
@@ -50,11 +50,13 @@ python3.11 new_computer_download/setup_new_computer.py --only gateway
 
 **macOS 26 及以上默认使用 SwiftUI 和 AppKit 原生工作台。** 安装器用本机 macOS 26 或更新 SDK 编译并签名，模型滑块和操作按钮使用 Apple Liquid Glass。已有安装沿用原启动命令，首次启动时自动构建。较早系统或本机编译失败时保留 Qt 界面。[原生界面、检查与兼容模式](docs/INSTALL.md#mac-workbench)
 
-使用 MIX 2S 时，从仓库根目录执行[手机安装](docs/INSTALL.md#phone-usb)。已有安装也需更新。安装器验证 USB 桥接、Vision 和查图浏览器，首次另下载约 575 MB 的 SigLIP 2 与 SenseVoiceSmall。已配置本地后端时还会准备同一参考音的数字和常用提示。只用云端声音可加 `--skip-phone-voice`，仍可在 Mac 比对图片。
+使用 MIX 2S 时，从仓库根目录执行[手机安装](docs/INSTALL.md#phone-usb)。**已有本地后端的机器先做[补丁升级](#upgrade-phone)，再安装手机组件。**安装器验证 USB 桥接、Vision 和查图浏览器，首次另下载约 575 MB 的 SigLIP 2 与 SenseVoiceSmall。已配置本地后端时还会准备同一参考音的数字和常用提示。只用云端声音可加 `--skip-phone-voice`，仍可在 Mac 比对图片。
 
 ```bash
 python3.11 new_computer_download/setup_new_computer.py --only phone
 ```
+
+本地语音还可以[按需增加同帧复核](docs/INSTALL.md#phone-vision)。仅当你勾选本次许可且本机已有对应模型时，部分提问才会交给 Qwen3.5 9B 看同一张图。默认播放 MiniCPM 的回答，百炼实时语音无需安装这个模型。手机解码使用同一 Python 环境中的独立进程。已有环境可通过 `--only ffmpeg` 单独检查解码能力。
 
 开发者可另行运行[双人语音离线对照](docs/INSTALL.md#phone-separation)。实验使用系统合成音，单独安装分离模型。日常使用本地和百炼语音均可跳过。
 
@@ -144,11 +146,21 @@ cmake --build "$JAC_ENGINE_DIR/build" --target llama-omni-server llama-omni-cli 
 .cache/m0/venv/bin/python new_computer_download/start_m0_backend.py --demo-dir "$JAC_DEMO_DIR" --engine-dir "$JAC_ENGINE_DIR" --model-dir "$JAC_MODEL_DIR" --verify-sha --preflight
 ```
 
-预检成功后再启动 GUI。端口冲突时先检查占用者；本地链路使用 8006、8007、22400 和 22500。[固定版本和哈希](backend.lock.json)
+端口冲突时先检查占用者。本地链路使用 8006、8007、22400 和 22500。[固定版本和哈希](backend.lock.json)
+
+首次配置 MIX 2S 本地语音时，第 2 步可能因后端尚未安装而跳过预制。预检成功后，在当前终端保留三个后端目录变量，关闭工作台和后端，先生成再检查参考音片。更换参考音也需重做。[自定义参考音说明](docs/INSTALL.md#phone-usb)
+
+```bash
+.cache/m0/venv/bin/python new_computer_download/prepare_phone_voice.py
+```
+
+```bash
+.cache/m0/venv/bin/python new_computer_download/prepare_phone_voice.py --check
+```
 
 ### 5. 运行现有桌面版
 
-需要使用本地大脑和工具任务时，安装支持 Qwen4 的 [LM Studio](https://lmstudio.ai/)，下载并加载 `qwen/qwen4-35b-a3b`，上下文设为 **15000**，启动本地服务并将端口设为 **12345**。以下命令从项目根目录验证模型标识和真实回复。
+需要使用本地 35B 任务大脑时，安装支持 Qwen4 的 [LM Studio](https://lmstudio.ai/)，下载并加载 `qwen/qwen4-35b-a3b`，上下文设为 **15000**，启动本地服务并将端口设为 **12345**。以下命令从项目根目录验证模型标识和真实回复。
 
 ```bash
 .cache/m0/venv/bin/python verify_model.py
@@ -160,9 +172,11 @@ cmake --build "$JAC_ENGINE_DIR/build" --target llama-omni-server llama-omni-cli 
 .cache/m0/venv/bin/python main.py --gateway --gui
 ```
 
-首次使用本地语音时，打开「设置 → 语音服务 → 后端路径设置」，选择第 3 步的 Demo、引擎和模型目录。点击顶部「启动后端」，等后端就绪。首页可切换输入来源和耳机。「设置 → 输入与输出」提供设备刷新、摄像头、Mac 麦克风与增益，「语音服务」提供转写和参考音频。点击「启动语音」后按 macOS 提示授权。历史任务和结果在左侧「任务中心」。Qt 兼容界面和可选桌面控制见[安装指南](docs/INSTALL.md#mac-workbench)。
+首次使用本地语音时，打开「设置 → 语音服务 → 后端路径设置」，选择第 3 步的 Demo、引擎和模型目录。点击顶部「启动后端」，等后端就绪。首页可切换输入来源和耳机。「设置 → 输入与输出」提供设备刷新、摄像头、Mac 麦克风与增益，「语音服务」提供转写和参考音频。点击「启动语音」后按 macOS 提示授权。历史任务和结果在左侧「后台任务」。Qt 兼容界面和可选桌面控制见[安装指南](docs/INSTALL.md#mac-workbench)。
 
 在首页选择「USB 手机后摄与麦克风」，保留本地转写或选择百炼语音。在设置的 **问型号时** 选择[联网方式](docs/INSTALL.md#phone-search)。启动语音时确认本次授权。对准单个物品，直接问“这是什么型号”“这是什么手柄”或“这部手机是哪一款”。系统取开口时的一张照片，不要求物品上有文字、Logo 或包装。
+
+**取景和测试。** 首页显示 MIX 2S 实时画面。展开「测试工具」才会出现「识别当前画面」和「识别物品型号」。手动测试读取点击时的画面，沿用本次会话的授权。百炼每次测试可能另发一张图并产生费用。
 
 | 问型号时 | 搜索服务收到的内容 |
 |---|---|
@@ -171,14 +185,24 @@ cmake --build "$JAC_ENGINE_DIR/build" --target llama-omni-server llama-omni-cli 
 | 百炼图搜图（仅百炼语音可选） | 单独向百炼提交一张裁图，按模型与工具用量另计费。 |
 | 关闭联网搜索 | 只保留普通视觉问答和本机标识核对。 |
 
-上述设置仅决定额外检索。百炼实时语音仍按独立授权接收声音和开口画面。单问“这是什么”、品牌或配色不会触发额外搜索。已有可靠型号时直接读出。检测到人脸、二维码、标识冲突或敏感内容时跳过额外检索。请避开私人环境。相似图只能提供候选，同壳不同版本可能只能认出系列。
+上述设置只决定额外检索。百炼实时语音仍按独立授权接收声音和开口画面。单问“这是什么”和配色不触发额外搜索。**品牌补查默认关闭。** 只在工作台的本次检索确认框中额外勾选“单问品牌且本机难辨时”以后，单独问品牌才可能按所选方式传图或发产品词。已有可靠型号时直接读出。检测到人脸、二维码、标识冲突或敏感内容时跳过额外检索。请避开私人环境。相似图只能提供候选，同壳不同版本可能只能认出系列。
 
-**播报中可以插话。** 例如数到一半问“三加五等于多少”，助手先暂停、回答，再问要不要接着数。说“继续”从断点接回，“不用了”放弃。本地预制数列会把打断时没念完的数字重新说完整。数列、短答和续播确认沿用当前路径的音色。单独说“别说了”或“停一下”会清空余音。背景误触发可能造成短暂停顿。手机模式只处理对话、感知和检索，不派发电脑任务。[室内复测与已知限制](docs/INSTALL.md#phone-retest)
+**播报中可以插话。** 例如数到一半问“三加五等于多少”，助手先暂停、回答，再问要不要接着数。说“继续”从断点接回，“不用了”放弃。本地预制数列会把打断时没念完的数字重新说完整。数列、短答和续播确认沿用当前路径的音色。单独说“别说了”或“停一下”会清空余音。背景误触发可能造成短暂停顿。
 
-**已有安装升级。** 旧版本需先[更新手机组件](docs/INSTALL.md#phone-usb)，准备查图、短句识别和本地复刻原声。2026-12-28 的手机连续短问答需要带 `phone_question=1` 的组合补丁。已在 GUI 保存后端目录的旧机器先停止后端并退出 GUI，在项目根目录运行下方命令。按第 3 步用当前补丁新建的后端可跳过。
+**连续追问。** 查过“上海明天的天气”，可以接着问“后天呢”“晚上要带伞吗”“换成杭州呢”。问完本机内存可以问“跟刚才比呢”。同一次连接中保留最近的查询条件 45 秒，换话题会清除。
+
+**把工作交给后台。** 在「设置 → 语音服务」中开启「用手机语音下达任务」，按[说明](docs/INSTALL.md#phone-tools)确认本次权限。可以问“看看处理器和内存”“本机开了多久”“硬盘还有多少可用空间”“上海明天要不要带伞”，或者说“看看这个杯子是什么材质，联网查保养方法”。生成文件和查网页时可以接着聊天，前台安静后才播报结果。打开「后台任务」查看进度、来源和已生成的文件。问“后台还有几项任务”可以听到当前语音会话的概况。“暂停刚才的任务”单独控制后台工作。关闭语音不会撤销已经受理的任务。
+
+[室内复测与已知限制](docs/INSTALL.md#phone-retest)
+
+<a id="upgrade-phone"></a>
+
+**已有安装升级。** 已经有本地后端的机器，先停止后端并退出工作台。工作台保存过引擎目录时，在项目根目录运行下方命令。已按第 3 步用当前补丁新建后端的机器及只用百炼语音的机器可以跳过。
 
 ```bash
 .cache/m0/venv/bin/python new_computer_download/update_native_backend.py --build
 ```
+
+再[更新手机组件和核对缓存](docs/INSTALL.md#phone-usb)。同一个参考音也可能因补丁版本变化而需要重建缓存。可复用既有 MiniCPM 和 Whisper 权重。
 
 模型、后端检出、运行缓存、实际录音录像、私有任务及密钥保存在 Git 仓库之外或忽略目录中。[安装脚本与依赖清单](new_computer_download/) · [桌面技术契约](docs/ARCHITECTURE.md) · [历史验收](docs/HISTORY.md)

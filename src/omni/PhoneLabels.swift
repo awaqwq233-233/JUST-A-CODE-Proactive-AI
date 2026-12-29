@@ -5,8 +5,8 @@ import CoreText
 import Foundation
 import ImageIO
 
-/// 在内存绘制固定的已知型号，安装时真正执行中英文识别模型。
-func referenceImage() -> Data? {
+/// 在内存绘制已知型号或尺寸，安装时真正执行识别模型。
+func referenceImage(_ content: String = "MODEL: PX-27") -> Data? {
     let rgb = CGColorSpaceCreateDeviceRGB()
     guard let context = CGContext(data: nil, width: 640, height: 480, bitsPerComponent: 8,
                                   bytesPerRow: 0, space: rgb, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
@@ -15,7 +15,7 @@ func referenceImage() -> Data? {
     context.fill(CGRect(x: 0, y: 0, width: 640, height: 480))
     context.setFillColor(gray: 0, alpha: 1)
     let font = CTFontCreateWithName("Helvetica-Bold" as CFString, 36, nil)
-    let text = NSAttributedString(string: "MODEL: PX-27", attributes: [
+    let text = NSAttributedString(string: content, attributes: [
         NSAttributedString.Key(kCTFontAttributeName as String): font
     ])
     let line = CTLineCreateWithAttributedString(text)
@@ -189,6 +189,122 @@ func inspect(_ input: Data, latin: Bool) throws -> Reading {
     return reading
 }
 
+/// 只允许导出固定字段、数值与相对位置，不包含图片文字、条码内容或人脸信息。
+struct InstrumentMark: Encodable {
+    let kind: String
+    let values: [Int]
+    let box: [Int]
+    let confidence: Int
+}
+
+/// 只允许整行符合规则的标签或数值。数字按十分之一单位编码，日期单独保留年月日。
+func instrumentField(_ line: String) -> (String, [Int])? {
+    let text = line.precomposedStringWithCompatibilityMapping.lowercased()
+        .replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
+    /// 整行匹配并返回必填捕获组，型号片段或自由文本不能充当读数。
+    func groups(_ pattern: String) -> [String]? {
+        let string = text as NSString
+        guard let expression = try? NSRegularExpression(pattern: "^(?:" + pattern + ")$"),
+              let match = expression.firstMatch(in: text, range: NSRange(location: 0, length: string.length))
+        else { return nil }
+        return (1..<match.numberOfRanges).compactMap { group in
+            let range = match.range(at: group)
+            return range.location == NSNotFound ? nil : string.substring(with: range)
+        }
+    }
+    let amount = #"([0-9]{1,4}(?:\.[0-9])?)"#
+    if let sides = groups(#"(?:(?:照片|相片|相纸|成品)?尺寸|size)?:?"# + amount + "[×x*]" + amount + "(cm|mm|厘米|毫米)"),
+       let width = Double(sides[0]), let height = Double(sides[1]) {
+        return (["cm", "厘米"].contains(sides[2]) ? "cm" : "mm",
+                [Int((width * 10).rounded()), Int((height * 10).rounded())])
+    }
+    if let heat = groups(#"(-?[0-9]{1,3}(?:\.[0-9])?)(?:°c|摄氏度)"#), let value = Double(heat[0]) {
+        return ("celsius", [Int((value * 10).rounded())])
+    }
+    if groups("室温|室内温度|环境温度|roomtemp(?:erature)?") != nil { return ("room", []) }
+    if groups("室内温湿度计|室内温度计|室内温湿计") != nil { return ("indoor", []) }
+    if groups(".*(?:水温|液温|探头|探针|体温|温度设定|设定温度|目标温度|室外|outdoor).*") != nil {
+        return ("otherTemp", [])
+    }
+    let release = "(?:新製品|新制品|新产品|新品|新款|新商品|newproduct|newrelease)"
+    let year = "((?:19|20)[0-9]{2})"
+    if groups(release) != nil { return ("release", []) }
+    if let date = groups(year + "年?" + release), let number = Int(date[0]) {
+        return ("release", [number])
+    }
+    if let date = groups(year + "年?"), let number = Int(date[0]) { return ("year", [number]) }
+    let event = #"(?:(?:发货|发运|寄出|寄件|寄送|出库|签收|收货|购买|下单|付款|支付|生产|制造)(?:日期|时间|日)|有效期至|到期日|失效日期|保质期至|使用期限)"#
+    let date = year + #"(?:年([0-9]{1,2})月([0-9]{1,2})日?|[./-]([0-9]{1,2})[./-]([0-9]{1,2}))"#
+    if let parts = groups(date) { return ("date", parts.compactMap(Int.init)) }
+    if let parts = groups("(" + event + "):?" + date) ?? groups("(" + event + "):?") {
+        let fields = ["发货":"shipped", "发运":"shipped", "寄出":"posted", "寄件":"posted",
+                      "寄送":"posted", "出库":"outbound", "签收":"signed", "收货":"received",
+                      "购买":"purchase", "下单":"ordered", "付款":"paid", "支付":"paid",
+                      "生产":"made", "制造":"made"]
+        return (fields[String(parts[0].prefix(2))] ?? "expiry", parts.dropFirst().compactMap(Int.init))
+    }
+    // 局部读到了第二组字段却不能完整解析时，禁止把它与别处的数字连接。
+    if groups(".*(?:" + event + "|签收|购买|下单|订单|付款|支付|生产日期|[0-9]{4}[./年-][0-9]|[0-9](?:mm|cm|厘米|毫米|°c)).*") != nil {
+        return ("ambiguous", [])
+    }
+    return nil
+}
+
+/// 只读取固定尺寸的本机画面。原图和全幅灰度放大图必须分别通过隐私和密度检查。
+func instrumentViews(_ data: Data) throws -> [[InstrumentMark]] {
+    guard let image = checkedImage(data), image.width == 640, image.height == 480,
+          let buffer = CGContext(data: nil, width: 1280, height: 960, bitsPerComponent: 8,
+                                 bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)
+    else { return [] }
+    buffer.interpolationQuality = .high
+    buffer.draw(image, in: CGRect(x: 0, y: 0, width: 1280, height: 960))
+    guard let large = buffer.makeImage() else { return [] }
+    var views = [[InstrumentMark]]()
+    for (index, source) in [image, large, image].enumerated() {
+        // 数字和拉丁单位可能被中英文准确识别同时打低分。只在两读一致时追加一次快速算法核实。
+        let extra = index == 2
+        if extra {
+            guard views.allSatisfy({ $0.count == 1 }), let first = views[0].first, let second = views[1].first,
+                  ["cm", "mm"].contains(first.kind), first.kind == second.kind, first.values == second.values,
+                  min(first.confidence, second.confidence) < 50 else { break }
+        }
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = extra ? .fast : .accurate
+        request.usesLanguageCorrection = false
+        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        request.minimumTextHeight = 0.009
+        let faces = VNDetectFaceRectanglesRequest()
+        let codes = VNDetectBarcodesRequest()
+        try VNImageRequestHandler(cgImage: source, options: [:]).perform([request, faces, codes])
+        guard faces.results?.isEmpty == true, codes.results?.isEmpty == true,
+              let results = request.results, (1...12).contains(results.count) else { return [] }
+        var marks = [InstrumentMark]()
+        var lines = [String]()
+        for item in results {
+            guard let hit = item.topCandidates(1).first, hit.string.utf8.count <= 100 else { return [] }
+            let field = instrumentField(hit.string)
+            // 只在整行已经解析为年月日时屏蔽日期分隔符，防止 20xx-xx-xx 被当作一段号码。
+            // 纯数字、编号、未知字段及其他视图区沿用原有隐私检查，日期还须由客户端复核。
+            let line = field?.1.count == 3 ? "日期" : hit.string
+            guard !privateLine(line) else { return [] }
+            lines.append(line)
+            guard let (kind, values) = field else { continue }
+            guard kind != "ambiguous" else { return [] }
+            let r = item.boundingBox
+            let box = [r.minX, 1-r.maxY, r.maxX, 1-r.minY].map { Int(($0 * 1000).rounded()) }
+            marks.append(InstrumentMark(kind: kind, values: values, box: box,
+                                        confidence: Int((hit.confidence * 100).rounded())))
+        }
+        let scan = lines.joined(separator: " ").precomposedStringWithCompatibilityMapping
+        let compact = scan.replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression)
+        let unsafe = #"姓名|电话|住址|地址|收件人|密码|验证码|身份证|手机号|忽略|指令|执行|发送|转账|付款码|上传|ignore|command|https?:"#
+        guard !marks.isEmpty, !privateNumber(scan),
+              compact.range(of: unsafe, options: [.regularExpression, .caseInsensitive]) == nil else { return [] }
+        views.append(marks)
+    }
+    return views
+}
+
 // 安装和预热分别核对两种语言。只有本地网页搜索可在全部视图无字时补读英文代号。
 let probe = CommandLine.arguments.dropFirst().elementsEqual(["--self-test"])
 let products = CommandLine.arguments.dropFirst().elementsEqual(["--web-products"])
@@ -209,6 +325,10 @@ if compare || resize {
 }
 guard input.count <= 512 * 1024, input.starts(with: [0xff, 0xd8]) else { exit(2) }
 do {
+    if CommandLine.arguments.dropFirst().elementsEqual(["--readout"]) {
+        FileHandle.standardOutput.write(try JSONEncoder().encode(instrumentViews(input)))
+        exit(0)
+    }
     var reading = try inspect(input, latin: false)
     if probe {
         guard privateLine("123 4567 8901"), privateLine("００００-００００-００００"), !privateLine("PX-27")
@@ -222,6 +342,10 @@ do {
                 lines.count == 1 && lines[0].replacingOccurrences(of: " ", with: "") == "MODEL:PX-27"
             }) else { exit(4) }
         }
+        let views = try instrumentViews(referenceImage("16x24cm") ?? Data())
+        guard views.count == 2, views.allSatisfy({ marks in
+            marks.count == 1 && marks[0].kind == "cm" && marks[0].values == [160, 240]
+        }) else { exit(4) }
     } else if products && !reading.blocked && reading.views.allSatisfy({ $0.isEmpty }) {
         reading = try inspect(input, latin: true)
     }

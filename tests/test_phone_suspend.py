@@ -25,7 +25,7 @@ QUESTION = "三加五等于多少"
 
 def phone():
     """保留生产队列和声卡回调，不启动设备、模型或 WebSocket。"""
-    client = GatewayClient(phone_usb=True, transcription_enabled=True)
+    client = GatewayClient(phone_usb=True, transcription_enabled=True, consent_devices=True)
     pipe = TaskPipeline(client.callbacks)
     pipe.perception_only = pipe.phone_question_enabled = True
     pipe.begin_session()
@@ -35,7 +35,8 @@ def phone():
     client.resume_audio = {topic: np.full(1200, -.5, np.float32) for topic in RESUME_CUES}
     client._native.lookup = lambda text: np.full(1200, -.25 if "等于" in text else .75, np.float32)
     client._native.count_audio = lambda text: (client._native.lookup(text), ())
-    return client, pipe, LiveDevices(None, None, 0)
+    client._devices = LiveDevices(None, None, 0)
+    return client, pipe, client._devices
 
 
 def say(pipe, text, token=None):

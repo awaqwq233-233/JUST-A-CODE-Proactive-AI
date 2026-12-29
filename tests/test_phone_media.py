@@ -29,10 +29,9 @@ def test_phone_audio_overlap_uses_arrival_bound_without_moving_frame_time(offset
     device.origin = 9.
     frames = np.zeros((1, 320), np.float32)
     end = now[0] + offset
-    pcm = SimpleNamespace(time=end - device.origin - .02, to_ndarray=lambda: frames)
     observed = []
     device.audio_tap = lambda samples, active, *, ended_at: observed.append((active, ended_at))
-    device._receive_audio(pcm)
+    device._receive_audio(end - device.origin - .02, frames.reshape(-1))
     assert observed == [(overlap, pytest.approx(end))]
 
 
@@ -111,7 +110,7 @@ def label_frame():
 def push_frame(phone, image, stamp):
     """按手机容器时间模拟到帧，直接走正式解码后的发布路径。"""
     phone.origin = 0.
-    phone._receive_video(SimpleNamespace(time=stamp, to_ndarray=lambda format: image))
+    phone._receive_video(stamp, image)
 
 
 @pytest.mark.parametrize("streaming", [False, True])
