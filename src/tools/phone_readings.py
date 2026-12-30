@@ -77,6 +77,9 @@ _DEVICE = re.compile(r"电脑|笔记本|这台(?:设备|机器)|系统|本机|�
 _ACTIVE = re.compile(r"现在|此时|此刻|目前|当前|眼下|当下|这会儿?|正在|刚才|刚刚|最近|上次|本机|机器|这台|电脑上|"
                      r"登录的?|在用|连着|接入的|连接的|正连|还剩|还空|剩余|还可用|实际用了|已经占|速率|用到百分之")
 _PRIVATE = re.compile(
+    r"(?:后台|前台|正在运行|运行中|所有|全部|每个|各个).{0,8}(?:进程|程序|应用).{0,6}"
+    r"(?:列表|清单|名字|名单|名称|路径|位置|参数|命令行|有哪些|叫什么|分别是谁)|"
+    r"(?:列出|显示|导出|打印|念出|读出)(?:系统|本地|电脑)?的?(?:全部|所有)?(?:后台|前台|活跃)?(?:进程|应用程序)$|"
     r"(?:前台|焦点|当前|活动|在用)(?:的)?(?:应用|程序|网页|窗口|页面|标签页|文件|项目|账号|用户|账户)|"
     r"(?:正在|现在|当前|刚|上次|最近|刚刚|之前).{0,8}(?:复制|登录|浏览过|编辑的|粘贴|剪切|访问过|打开的|下载的|连(?:接|着)?的)|"
     r"(?:运行|执行|打开|编辑|浏览|复制|访问|登录|连接|选中)(?:中|着|过)?的(?:这个|那个|测试)?"
@@ -208,10 +211,14 @@ def disk_requirement(text):
     if not _CAPACITY.fullmatch(volume) or not re.search(rf"{_HOST}|{_DISK_NAME}", volume):
         return None
     size = re.fullmatch(r"(.+?)个?([mgt](?:i?b)?|兆|吉)", match["size"])
-    amount = _number(size[1])
-    if not amount:
+    return disk_amount(_number(size[1]), size[2])
+
+
+def disk_amount(amount, unit):
+    """装下文件和比较剩余容量共用字节换算。必须来自已校验的整数和明确单位。"""
+    if type(amount) is not int or not 1 <= amount <= 99999 or not re.fullmatch(r"[mgt](?:i?b)?|兆|吉", unit):
         return None
-    unit = {"兆": "m", "吉": "g"}.get(size[2], size[2])
+    unit = {"兆": "m", "吉": "g"}.get(unit, unit)
     base = 1000 if unit in {"mb", "gb", "tb"} else 1024
     return amount * base ** {"m": 2, "g": 3, "t": 4}[unit[0]], f"{amount}{unit.upper()}"
 
@@ -497,7 +504,7 @@ def reading_clauses(key):
 
 def read_fields(key):
     """联合问句的每一段必须都是完整状态请求，防止把带有第二个操作的整句授权为简单读取。"""
-    if not isinstance(key, str) or not 2 <= len(key) <= 108:
+    if not isinstance(key, str) or not 2 <= len(key) <= 108 or re.search(r"\d\s+\d", key):
         return ()
     key = re.sub(r"\s+", "", unicodedata.normalize("NFKC", key)).lower().strip("，,。？！!?；;")
     if spoken := spoken_reading(key):

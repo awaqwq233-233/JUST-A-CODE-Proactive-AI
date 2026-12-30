@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from src.brain.model_config import CLOUD_MODELS, LOCAL_MODELS
 from src.brain.agent.boundary import AgentRefused
-from .phone_plan import clarification, control_filters, plan_turn, selected_material
+from .phone_plan import clarification, control_filters, immediate_reading, plan_turn, selected_material
 from .phone_receipt import (SEARCH_QUEUED, WORK_QUEUED, CloudLine, Receipt, failure, observation, public_observation,
                             receipt)
 
@@ -667,6 +667,11 @@ class PhoneWork:
             return None
         if isinstance(text, str) and re.search(r"算了|当我没说|别查|不用查|不要查|别打开|不要打开|不用打开|取消选择|不查了", text):
             self.retract()
+            # “外置盘就不算了”只排除一个读数范围，整句仍须独立签出同一个即时读数。
+            # 任何真正撤回或混合操作都不能凭它复用城市、网站或上一项任务。
+            if ("不算了" in text and (reading := immediate_reading(text))
+                    and plan_turn(text) == reading):
+                return self._issue(reading, time.monotonic())
             return None
         now = time.monotonic()
         with self.lock:

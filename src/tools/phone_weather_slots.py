@@ -19,6 +19,7 @@ class Slots:
     calculation: str = ""
     comparison: str = ""
     value: int = 0
+    window: str = ""  # 仅限后台取样；原始的独立时刻保留在 slot，用于重放、比较和追问。
 
     @property
     def query(self):

@@ -161,7 +161,8 @@ class Digest:
         """只选有直接答案且可按原文完整朗读的一项，不为冲突结果擅自选边。"""
         if not self.conflict:
             for item in self.entries:
-                if item.get("focused", True) and (line := _spoken(item["excerpt"], item["quality"])):
+                if (item.get("focused", True) and not item.get("venue_side")
+                        and (line := _spoken(item["excerpt"], item["quality"]))):
                     return line
         return ""
 
@@ -538,12 +539,9 @@ def _alternate(query):
         return entity
     name = focus.topic
     if focus.kind == "开闭":
-        # 已经有场馆专名时，第二次用短名找开放时间，仍按原地点和星期筛选。
-        shorter = re.sub(r"^(?:北京|上海|天津|重庆|[\u4e00-\u9fff]{2,4}市)(?=..+(?:院|馆|园|场|中心))", "", name)
-        if shorter != name and not re.fullmatch(r"博物馆|图书馆|美术馆|科技馆|博物院|动物园|植物园|公园|体育场|展览馆|文化馆", shorter):
-            name = shorter
-        elif re.fullmatch(r"[\u4e00-\u9fff]{3,18}(?:馆|院|园|场|中心)", name):
-            name = f'"{name}" '
+        # 城市和分馆本身就是机构名的一部分，不能截掉地域或把原问中的日期一同删掉。
+        candidate = query + " 开放时间"
+        return candidate if safe_query(candidate) else ""
     metric = {"多高": "高度", "海拔": "海拔高度", "多长": "长度", "多宽": "宽度", "多厚": "厚度", "多重": "重量",
               "续航": "续航时间", "续航时间": "续航时间"}
     suffix = {"开闭": "开放时间", "方法": focus.cue + "方法", "原因": "的形成原理" if focus.cue == "成因" else "原因",
@@ -557,6 +555,9 @@ def _alternate(query):
 
 def _queries(query, focus, attempts):
     """已有明确实体的关键词请求直接使用高辨识度写法，把剩余的两次查询保留给任务模型。"""
+    from .phone_venues import visit
+    if attempts > 1 and (request := visit(query)) and (words := request.queries()):
+        return words
     if focus.period:
         if attempts <= 1:
             return (query,)
@@ -600,7 +601,9 @@ class _Sources:
 
     def __init__(self, focus, should_stop=None, *, official=False):
         """每轮最多三页；仅案例调研允许再核对至多三篇同域静态新闻。"""
+        from .phone_venues import visit
         self.focus = focus
+        self.visit = visit(focus.question)
         self.camera_url = focus.camera_url if official is True else ""
         self.should_stop = should_stop
         self.cases = focus.kind == "案例" and not focus.period
@@ -619,6 +622,8 @@ class _Sources:
         points += 3 * int(host.endswith(_OFFICIAL))
         if focus.topic and focus.topic in title:
             points += 5
+        if self.visit:
+            points += self.visit.priority(title, item["url"], preview)
         if focus.ticket:
             # 票种和常规收费说明优先于主题日、特殊人群、预约或停车信息。
             points += 6 * int(focus.ticket in preview)
@@ -1282,9 +1287,18 @@ def _assess(focus, line, heading, title_hits, title_facets):
 def _inspect_quote(query, text, title):
     """单个摘录只能是未改动的整句，或可按原问完整复算的连续原句。"""
     from .phone_excerpts import resolve
+    from .phone_venues import matches_scope, read_hours, visit
     if not safe_query(query) or not can_relay(text) or (title and not can_relay(title)):
         return False, ""
+    plan = visit(query)
+    if not matches_scope(plan, text, title):
+        return False, ""
     proof = resolve(query, text, title)
+    if plan and not (proof and proof.text):
+        if plan.direction:
+            return False, ""
+        if (hours := read_hours(plan, text, title)) and hours.text == text:
+            return True, hours.claim
     if proof is not None:
         return (True, proof.claim) if proof.text == text else (False, "")
     if list(_sentences(text)) != [text]:
@@ -1337,6 +1351,7 @@ def dated_page(query, title, text, truncated=False):
 def _rank(focus, item):
     """以问题为中心比较同一页的正文和摘要，具体答案、可公开整句优先于泛泛的前言。"""
     from .phone_excerpts import resolve
+    from .phone_venues import matches_scope, read_hours, visit
     raw_title = str(item.get("title", ""))[:200]
     title = re.sub(r"(?<=\w) +/ +(?=\w)", "、", subject_title(raw_title) if focus.period else raw_title)
     page = item.get("page") or {}
@@ -1376,18 +1391,35 @@ def _rank(focus, item):
     # 静态 HTML 有时会把文档标题拼在第一句之前。取文中原句时保留整篇实际文字和字段偏移。
     article = body.removeprefix(str(page.get("title") or "") + " ")
     # 受这些条件限制的回答只接受同一页正文，不以单句、标题或摘要补足条件。
-    proof = resolve(focus.question, article, title, clipped=bool(page.get("truncated")) or len(body) >= 3500)
-    if proof is not None:
-        if not proof.text or comparison:
+    clipped = bool(page.get("truncated")) or len(body) >= 3500
+    proof = resolve(focus.question, article, title, clipped=clipped)
+    plan = visit(focus.question)
+    if plan and not matches_scope(plan, article, str(page.get("title") or title)):
+        return None
+    hours = read_hours(plan, article, title, clipped=clipped) if plan and not (proof and proof.text) else None
+    if hours:
+        if (comparison or len(title) > 44 or page.get("title") and
+                read_hours(plan, article, page["title"], clipped=clipped) != hours):
+            return None
+        options.append((215, hours.text, "正文", True, hours.claim, hours.text))
+    elif proof is not None:
+        if not proof.text or comparison or not matches_scope(plan, proof.text, title):
+            return None
+        if (page.get("title") and page["title"] != title
+                and resolve(focus.question, article, page["title"], clipped=clipped) != proof):
             return None
         options.append((216, proof.text, "正文", True, proof.claim, proof.text))
+    elif plan and plan.direction:
+        return None
     paragraphs = _period_lines(focus.period, article, title, bool(page.get("truncated")) or len(body) >= 3500)
     snippets = _period_lines(focus.period, snippet, title, len(snippet) >= 700)
-    sources = () if proof is not None else (
+    sources = () if proof is not None or hours else (
         ("正文", fields), ("正文", _visit_fields(focus, page, body, heading)),
         ("正文", ((s, s) for s in paragraphs)), ("摘要", ((s, s) for s in snippets)))
     for quality, rows in sources:
         for line, original in rows:
+            if not matches_scope(plan, line, title):
+                continue
             if assessed := _assess(focus, line, heading, title_hits, title_facets):
                 base, focused, claim = assessed
                 if comparison:
@@ -1430,7 +1462,9 @@ def _rank(focus, item):
     if comparison and not compared:
         return None
     return dict(score=score, host=host, title=title, excerpt=excerpt, quality=quality, url=url, focused=focused,
-                **({"verified_group": True} if proof is not None else {}),
+                **({"verified_group": True} if proof is not None or hours else {}),
+                **({"venue_hours": True} if hours else {}),
+                **({"venue_side": plan.names[hours.index]} if hours and plan.direction else {}),
                 **({"index_url": item["index_url"]} if item.get("index_url") else {}),
                 **({"compare_years": sorted(compared)} if compared else {}),
                 **({"same_page": extras} if extras else {}),
@@ -1446,7 +1480,7 @@ def _select(candidates, *, cases=False):
         years = tuple(item.get("compare_years", ()))
         fingerprint = re.sub(r"\s+", "", _fold(item["excerpt"])), years
         # 受限案例索引可以包含多篇独立文章。每篇只列一次，不改变互证时使用的实际域名。
-        host = (item["url"] if cases and item.get("index_url") else item["host"]), years
+        host = (item["url"] if cases and item.get("index_url") else item["host"]), years, item.get("venue_side")
         # 同站相互矛盾的已核验条件也要保留。签发时仍按域名判为同一来源。
         same_site_dispute = item.get("verified_group") and any(
             row["host"] == item["host"] and claims_disagree(item["claim"], row.get("claim")) for row in ranked)
@@ -1455,6 +1489,12 @@ def _select(candidates, *, cases=False):
         texts.add(fingerprint)
         hosts.add(host)
         ranked.append(item)
+    if ranked and ranked[0].get("venue_side"):
+        # 两次检索分别有预算。先保留各馆的一条，避免只留下同一馆的多个转载。
+        distinct = {}
+        for row in ranked:
+            distinct.setdefault(row.get("venue_side"), row)
+        ranked = [*distinct.values(), *(row for row in ranked if row not in distinct.values())]
     if ranked and ranked[0].get("compare_years"):
         # 各年先保留一条，不让三个转载同一年资料的来源挤掉比较的另一边。
         covered, first, rest = set(), [], []
@@ -1474,6 +1514,9 @@ def claims_disagree(left, right):
         return False
     kind, _, a = left.partition("=")
     other, _, b = right.partition("=")
+    if "比较" in (kind, other) and kind != other:
+        from .phone_venues import inconsistent
+        return inconsistent(left, right)
     if not a or not b or not kind or kind != other:
         return False
     if kind == "距离":
@@ -1665,6 +1708,8 @@ def research(query, *, client=None, should_stop=None, attempts=2, official=False
         check_search_cancelled(should_stop)
         collect(data)
         entries = _select(selected, cases=focus.kind == "案例")
+        if any(row.get("venue_side") for row in entries):
+            continue
         if focus.period and any(row["host"].endswith(_OFFICIAL) and row["quality"] == "正文"
                                 and row["focused"] and (not focus.schedule or row.get("same_page"))
                                 for row in entries) and not _dispute(entries):

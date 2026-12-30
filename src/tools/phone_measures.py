@@ -82,7 +82,7 @@ _WORDS = {
 }
 _HOST = re.compile(
     r"(?:我(?:的|正?在用的|现在用的|用的|这边的)?|咱们的?|正?在用的|现在用的)?"
-    r"(?:这台|这部|这个|这)?(?:本机(?:的)?(?:macbook(?:air|pro)?|mac|电脑)?|"
+    r"(?:这台|这部|这个|这)?(?:本机(?:的)?(?:macbook(?:air|pro)?|mac(?!os)|电脑)?|"
     r"苹果(?:笔记本(?:电脑)?|电脑)|macbook(?:air|pro)?|mac(?!os)|电脑|笔记本(?:电脑)?|计算机|主机|机器)")
 # 动态数值与提问词分离。“几个小时”是时长单位，“二十四小时”是有界数值。
 _DIGITS = r"(?:[1-9]\d{0,4}|0|一?百|[一二两三四五六七八九]?十[一二两三四五六七八九]?|[零一二两三四五六七八九])"
@@ -122,7 +122,7 @@ def _amount(match):
 
 def _tokens(text):
     """从开头单向扫描到结尾。所有标点之外的字符必须被语法覆盖，不识别的数字不拼接。"""
-    if not isinstance(text, str) or not 4 <= len(text) <= 108:
+    if not isinstance(text, str) or not 4 <= len(text) <= 108 or re.search(r"\d\s+\d", text):
         return ()
     text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).lower()
     if re.search(r"[\d零一二两三四五六七八九十百][,。.:、][\d零一二两三四五六七八九十百]", text):
@@ -130,6 +130,11 @@ def _tokens(text):
     text = re.sub("[,。?!;、]", "", text)
     if not re.search(r"本机|苹果|电脑|笔记本|计算机|mac|机器|主机", text):
         return ()
+    return measure_tokens(text, _LOOKUP, _LITERALS)
+
+
+def measure_tokens(text, lookup, literals):
+    """按封闭词表从左至右分词。本机和数值共享同一套匹配规则，未知字符不跳过。"""
     result, index = [], 0
     while index < len(text):
         if token := _HOST.match(text, index):
@@ -138,8 +143,12 @@ def _tokens(text):
             key, value = "value", _amount(token)
             if value is None:
                 return ()
-        elif token := _LOOKUP.match(text, index):
-            key, value = _LITERALS[token[0]], token[0]
+        elif token := lookup.match(text, index):
+            key, value = literals[token[0]], token[0]
+            # “如何查看”询问方法。“读数如何”中的如何位于指标之后，没有新的取数动词。
+            if (key == "ask" and value.startswith(("查", "看", "读", "测", "核对", "确认", "判断", "核实"))
+                    and ("state", "如何") in result):
+                return ()
             if key == "source" and "本机" in value:
                 result.append(("host", ""))
         else:
@@ -284,8 +293,87 @@ def _pair(fields, heads, keys, words):
     return SpokenReading(fields, (first, second)) if first and second else None
 
 
+ZONE_CLAUSE = "本机当前时区"
+CPU_PAIR_CLAUSE = "本机CPU占用率和空闲率"
+_VOLUME_UNIT = r"(?:[gmt](?:ib|b)?|兆|吉)"
+_CAPACITY_LIMIT = re.compile(
+    rf"查一下本机((?:系统盘|数据盘)可用空间|可用内存)是否(超过|不超过|低于|达到)([1-9][0-9]{{0,4}})({_VOLUME_UNIT})")
+_CLOCK_POINT = r"((?:[01][0-9]|2[0-3])点[0-5][0-9]分)"
+_CLOCK_RULES = {
+    "until": re.compile(rf"本机时间离{_CLOCK_POINT}还有多久"),
+    "until_minutes": re.compile(rf"本机时间离{_CLOCK_POINT}还有几分钟"),
+    "reached": re.compile(rf"本机时间是否已到{_CLOCK_POINT}"),
+    "window": re.compile(rf"本机时间是否在{_CLOCK_POINT}到{_CLOCK_POINT}之间"),
+    "elapsed": re.compile("本机本小时已经过了几分钟"),
+}
+
+
+def clock_rule(clause):
+    """仅从完整规范问法重建当天时钟条件，分钟以本机午夜为起点，不推断提醒、时区或日期。"""
+    for name, pattern in _CLOCK_RULES.items():
+        if match := pattern.fullmatch(clause):
+            times = tuple(60 * int(t[:2]) + int(t[3:5]) for t in match.groups())
+            return (name, *times) if len(set(times)) == len(times) else ()
+    return ()
+
+
+def _paired_clause(body):
+    """两个独立口径重新分别签名，只有明确的同类数值才可共享单位或比较高低。"""
+    if body.count("和") != 1:
+        return None
+    mode = ""
+    if body.endswith("哪个高"):
+        body = body.removesuffix("哪个高")
+        if set(body.split("和")) != {"cpu占用率", "内存占用率"}:
+            return None
+        mode = "compare_usage"
+    elif suffix := re.search(rf"单位用({_VOLUME_UNIT})$", body):
+        body, mode = body[:suffix.start()], suffix[1]
+        parts = set(body.split("和"))
+        if not parts & {"空闲内存", "可用内存"} or not parts & {"系统盘可用空间", "数据盘可用空间"}:
+            return None
+    elif not any(clock_rule("本机" + part) or re.fullmatch(r"开机到现在有多少(?:分钟|小时|天)", part)
+                 for part in body.split("和")):
+        return None
+    questions = tuple("查一下本机" + part for part in body.split("和"))
+    fields = []
+    for question in questions:
+        item = spoken_reading(question)
+        if not item or len(item.fields) != 1 or item.fields[0] in fields:
+            return None
+        fields.append(item.fields[0])
+    return SpokenReading(tuple(fields), questions, unit=mode)
+
+
+def _current_clause(text):
+    """对新增时间、同一采样双比例和精确容量条件独立验签，只有单项完整规范问句可用。"""
+    if not isinstance(text, str) or not 6 <= len(text) <= 108 or "查" not in text or re.search(r"\d\s+\d", text):
+        return None
+    # 语音入口有时保留原问的全角数字、单位前空格和结尾标点，不能因此换成其他时间或用量口径。
+    text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)).strip("。?!;,")
+    if not text.startswith("查一下本机"):
+        return None
+    if text == "查一下" + ZONE_CLAUSE:
+        return SpokenReading(("time",), (ZONE_CLAUSE,))
+    if text.lower() == "查一下" + CPU_PAIR_CLAUSE.lower():
+        return SpokenReading(("cpu",), (CPU_PAIR_CLAUSE,))
+    clause = text.removeprefix("查一下")
+    if clock_rule(clause):
+        return SpokenReading(("time",), (clause,))
+    if match := _CAPACITY_LIMIT.fullmatch(text.lower()):
+        field = "memory" if match[1] == "可用内存" else "disk"
+        if field == "disk" and match[2] == "达到":
+            return None
+        op = {"超过": "gt", "不超过": "le", "低于": "lt", "达到": "ge"}[match[2]]
+        bound = Limit(op, int(match[3]), match[4])
+        return SpokenReading((field,), (clause,), bound)
+    return _paired_clause(clause.removeprefix("本机").lower())
+
+
 def spoken_reading(text):
     """只认可带本机主语和完整读数语气的问句。每个非公共词都必须由所问的字段解释。"""
+    if current := _current_clause(text):
+        return current
     tokens = _tokens(text)
     if not tokens:
         return None

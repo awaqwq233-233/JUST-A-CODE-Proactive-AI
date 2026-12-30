@@ -9,6 +9,8 @@ from src.omni.phone_receipt import receipt, spoken_units
 from src.tools import phone_camera_specs
 from src.tools.phone_excerpts import resolve
 from src.tools.phone_research import can_relay, claims_disagree, focus_quote, quote_claim
+from src.tools.phone_venues import Hours, compare, matches_scope, read_hours, visit
+from src.tools.web_search import SearchError, public_url
 from .action_policy import scope
 from .boundary import AgentRefused
 from .phone_delivery import delivery_query, needs_file, public_topic
@@ -188,9 +190,13 @@ class Quote:
     claim: str = ""
     host: str = ""
     narration: str = ""
+    side: Hours | None = None
+    url: str = ""
 
     def speak(self, *, direct=False):
         """有原问题且已核对的正文可以直接作答。搜索摘要始终标记来源，保留未经整理的原始引文。"""
+        if self.side:
+            return ""
         line = self.text
         if self.focused and self.query:
             line = _spec_sentence(self.narration or line)
@@ -296,12 +302,30 @@ def _candidate(key, text, title, query, meta, *, preview=False, preferred=False)
         return Quote(key, text, False, preferred, True, query, meta["claim"], _origin(meta))
     narration = ""
     proof = resolve(query, text, title) if query else None
+    plan = visit(query)
+    if not matches_scope(plan, text, title):
+        return None
+    if meta.get("venue_hours") or meta.get("venue_side"):
+        hours = read_hours(plan, text, title)
+        if (not hours or hours.text != text or preview or not meta.get("verified_group")
+                or meta.get("claim") != hours.claim
+                or meta.get("venue_side") != (plan.names[hours.index] if plan.direction else None)):
+            return None
+        try:
+            url = public_url(meta.get("url") or "").split("#", 1)[0]
+        except SearchError:
+            return None
+        return Quote(key, text, False, preferred, True, query, hours.claim, _origin(meta),
+                     side=hours if plan.direction else None, url=url)
+    if plan and plan.direction and not (proof and proof.text):
+        return None
     if meta.get("verified_group") and (not proof or proof.claim != meta.get("claim")):
         return None
     if proof is not None:
         if preview or proof.text != text:
             return None
-        return Quote(key, text, False, preferred, True, query, proof.claim, _origin(meta), proof.derived + text)
+        return Quote(key, text, False, preferred, True, query, proof.claim, _origin(meta),
+                     proof.narration or proof.derived + text)
     if query:
         if not focus_quote(query, text, title):
             return None
@@ -346,7 +370,23 @@ def _lines(key, row, ranges, query, *, sources):
                             phone_camera_specs.claim(field.excerpt), _origin(meta))
             return
         # 先核同一份正文的全部条件，再验证每个字的读取范围。不能拿已读的第一句代替未读例外。
-        proof = resolve(query, raw, row.get("title", ""), clipped=bool(meta.get("truncated")))
+        title = row.get("title", "")
+        clipped = bool(meta.get("truncated"))
+        proof = resolve(query, raw, title, clipped=clipped)
+        plan = visit(query)
+        if not matches_scope(plan, raw, title):
+            return
+        if plan and not (proof and proof.text):
+            if hour := read_hours(plan, raw, title, clipped=clipped):
+                offset = raw.find(hour.text)
+                info = dict(meta, verified_group=True, venue_hours=True, claim=hour.claim,
+                            venue_side=plan.names[hour.index] if plan.direction else None)
+                if offset >= 0 and _covered(offset, offset + len(hour.text), ranges):
+                    if quote := _candidate(key, hour.text, title, query, info):
+                        yield quote
+                return
+            if plan.direction:
+                return
         if proof is not None:
             offset = raw.find(proof.text)
             if proof.text and offset >= 0 and _covered(offset, offset + len(proof.text), ranges):
@@ -470,6 +510,13 @@ def select_quote(tools, citations, answer=""):
         return _CAUTION, conflict
     if disputed or _ABSTAIN.search(first) or _omitted_dispute(tools, cited, quotes):
         return "", []
+    for left in quotes:
+        if not left.side or left.side.index != 0 or not left.url:
+            continue
+        for right in quotes:
+            if (right.side and left.query == right.query and right.url and left.url != right.url
+                    and (line := _spoken(compare(visit(left.query), left.side, right.side)))):
+                return line, list(dict.fromkeys((left.key, right.key)))
     for key, line in _spoken_choices(quotes, first):
         # 听到异步回执时画面可能已变。省略主语的养护、用法、参数都要带上原物名，一起核验口语长度。
         if subject and subject not in line:
@@ -480,7 +527,7 @@ def select_quote(tools, citations, answer=""):
 
 
 def grounded_arguments(tools, args):
-    """仅同页结构化公开直答在交付前重算，报告与口语共用相同的已读、引用和分歧检查。"""
+    """结构化公开直答在交付前重算，报告与口语共用相同的已读、引用和分歧检查。"""
     source = tools.record.get("source", {})
     if (args.get("status") not in {"completed", "partial"} or source.get("job") != "web"
             or not source.get("query") or not public_lookup(tools)):
@@ -495,7 +542,9 @@ def grounded_arguments(tools, args):
             if not any(item.get("verified_group") for item in meta.get("results", ())):
                 continue
         elif meta.get("kind") == "web_page":
-            if resolve(source["query"], row["text"], row.get("title", ""), clipped=bool(meta.get("truncated"))) is None:
+            plan = visit(source["query"])
+            if (not (plan and plan.direction) and
+                    resolve(source["query"], row["text"], row.get("title", ""), clipped=bool(meta.get("truncated"))) is None):
                 continue
         else:
             continue

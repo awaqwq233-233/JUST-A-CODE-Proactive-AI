@@ -110,7 +110,33 @@ _EXCLUDE = re.compile(
     r"原理|一般|通常|改写|翻译|故事|对话|请问.{1,12}怎么操作|[上昨前]次|昨天|下回|下次|以后|等我")
 _DETAILS = re.compile(
     r"几[个张块只包根排行列]|有几|有字|上面|哪[一几]?[个种张条排行家]|是什么|是.{1,8}吗|"
-    r"用量|配料|多少|多长|多大|有没有|还[有剩].{1,6}没有|什么[颜色形状材质]|还是|在哪|哪[里边]|写的")
+    r"用量|配料|多少|多长|多大|有没有|还[有剩].{1,6}没有|什么[颜色形状材质]|还是|在哪|哪[里边]|写的|"
+    r"是不是.{1,18}|是.{1,18}的[吧吗呀呢]$")
+
+
+_MARK_ASK = re.compile(
+    r"(?:标志|标记|标识|图标|图案|商标|logo|徽标|标牌|印记|标签).{0,25}"
+    r"(?:(?:认|辨|看)(?:一?下|出|出来|得出|认)?(?:是)?(?:哪家|哪一?个|什么)的?|"
+    r"(?:帮我|替我|麻烦你?|请你?|你来)(?:认一?认|认|辨认|看看|看一?下|辨一?辨)(?:下|一下|这|这个|它的)?)"
+    r"(?:牌子|厂牌|品牌|商标)[吧啊吗呢呀么]?$")
+_MARK_MEANING = re.compile(
+    r"(?:前头|前面|眼前|面前|路边|门口|墙上|地上|脚下|旁边|左边|右边|[这那]里)的?这[个块枚张处]"
+    r"[一-鿿]{0,14}(?:标志|标识|路标|指示牌|标记|图案|图标|符号)(?:是什么意思|表示什么|代表什么)[呀啊吗呢]?$")
+# 实际可见的朝向、接触、越界和对齐，以被观察物和另一处参照为准。
+_ORIENTED = re.compile(
+    r"(?:现在|目前|眼下|这会儿|这[一台根把副个]|我.{1,8}(?:推|挪|摆|放|移|调|立|拿|装)).{0,15}"
+    r"(?:是|还|有|正)?(?:朝|对|冲|抵|靠|压|搭|顶|挡|插|垂|卡|贴|伸|露|探|超|盖|碰|指|越|挂|落)"
+    r"(?:向|了|着|在|住|到|过|出|进|对|上)?[一-龥]{1,16}?(?:还是.{1,14}|没有|吗|没|呢)$")
+_POSITIONED_TEXT = re.compile(
+    r"(?:[左右][上下]角?|[左右]半边|左侧|右侧|正中间|顶端|底部|最[上下左右]).{0,22}"
+    r"(?:字幕|外文|英文|日文|韩文|法文|[这那]一?行字|字母|单词).{0,6}(?:意思|含义|怎么读|怎么念)")
+_STATE = re.compile(
+    r"(?:我|[这那])(?:刚才?|现在|已经|把|[个只台件扇]){0,3}(?:抽屉|柜门|门|窗户?|箱子|盖子|盖板|拉链|瓶盖|盒子)"
+    r"(?:我|现在|刚才|已经|到底|还|是|真的){0,4}(?:推到底|关好|盖好|扣好|合好|拧紧|拉上|锁好|关上|合上|盖上)了?"
+    r"(?:没有|吗|没|没[有关好])[啊呀呢]?$")
+_MARKED_CALENDAR = re.compile(
+    r"(?:挂历|月历|日历|台历)(?:上|这页|那页|上面).{0,16}(?:圈|画|标|勾|划|框).{0,10}"
+    r"(?:几[号日]|哪天|星期几|周几|礼拜几)(?:(?:那天|那一天|当天|又|是|还有|的){0,3}(?:星期几|周几|礼拜几|几号))?[啊呢]?$")
 
 
 def observed_detail(text):
@@ -121,7 +147,9 @@ def observed_detail(text):
     from .phone_scene_scope import _SENSITIVE, _NOT_ASKING, _EYE, ordinary_topic, withdraws_observation
     from .phone_view_only import _WRONG_SOURCE, view_only_question
     key = visual_key(text)
-    if not 6 <= len(key) <= 64 or withheld(key) or ordinary_topic(key) or withdraws_observation(key):
+    translated = bool(_POSITIONED_TEXT.search(key))
+    if (not 6 <= len(key) <= 64 or withheld(key) or withdraws_observation(key)
+            or ordinary_topic(key) and not translated):
         return ""
     dismissed = _FRESH_VIEW.sub("", _NO_LOOKUP.sub("", key), count=1)
     reading = _READ_INSTEAD.fullmatch(dismissed)
@@ -138,6 +166,9 @@ def observed_detail(text):
         if _SURFACE.search(body) and _TEXT.search(body):
             return "只读画面上指定文字" + re.sub(r"^(?:看一?下|瞧一?下|看看?|瞧瞧?)", "", body)
         return ""
+    if (translated or _STATE.search(body) or _MARKED_CALENDAR.search(body)
+            or _MARK_ASK.search(body) or _MARK_MEANING.fullmatch(body)):
+        return body
     if context and _DETAILS.search(check):
         return body
     if key != body and _DETAILS.search(body) and (_EYE.search(body) or re.search(r"我这[件条根个只张块]", body)):
@@ -156,16 +187,31 @@ _VIEW_LEAD = re.compile(
     r"(?:看|瞅|瞧|数)(?:一?眼|一?看|一?下|一?瞧|一?瞅|一?数|一下子|一遍)")
 _VIEW_LOCATION = re.compile(
     r"(?:我(?:的|手边|现在)?|就)?(?:眼前|面前|跟前|脚边|手里|手上|桌面?上|镜头[下里前]|画面[中里上])"
-    r"(?:的|有|摆着|放着|那|这)?|[这那](?:一?|两|几)[个只件块双盏台层瓶把排支条盏对袋]")
+    r"(?:的|有|摆着|放着|那|这)?|[这那](?:一?|两|几)[个只件块双盏台层瓶把排支条盏对袋粒颗根枚片本张页]")
 _OBSERVABLE = re.compile(
     r"(?:还|一共|总共)?(?:剩下?|还有|装着|放着|亮着|摆着|有)?(?:几|多少)[个只双张件台片块排支瓶根盏颗枚本条把格袋盒本层辆]|"
     r"(?:还有|有没有|有没|放着|装着|装了|看得见).{0,7}(?:吗|没有|没)|"
     r"(?:是|能|可以)?(?:拿来|用来|用做|用作|用以)?(?:干[嘛吗]|干什么|做什么|干啥|有什么用)(?:的|途|处)?[啊呀呢]?$|"
+    r"(?:到底|究竟)?(?:是[啥什]|叫什么)(?:么|东西)?[啊呢呀]?$|"
+    r"(?:是|在|[上下]沿).{0,10}还是.{0,9}(?:之间|一侧|那边|这一边)$|"
     r"(?:哪一?[个只件双块台片边端头把条层份]).{0,7}(?:更|比较|看着|看起来|最).{1,8}$")
 _PLACED_FOR_LOOK = re.compile(
     r"^我(?:刚才|刚|现在|已经)?把(?:这|那)?[两二三四五六2-6][只件张块个杯包根条支双把瓶盒片本][一-鿿]{1,8}"
     r"(?:摆|放|排|铺|搁|叠|举)(?:在|到)?(?:一块儿?|一起|一排|一边|并排|桌上|镜头前)了?"
     r"(?=(?:请|麻烦|帮我|你){1,3}(?:看|瞧|瞅|比))")
+
+
+_PRESENTED = re.compile(
+    r"(?:我|刚刚?|我刚|已经|又|现在|刚才|新)(?:把.{1,10})?(?:[拿搬取放送提拉举推摆拖挪移轮转调立装排堆放找带])"
+    r"(?:回|到|开|起|过|在|出来|近|远|到近处|到眼前|正|好|稳|好了|到一起|到这边)(?:来|去|了)?|"
+    r"(?:你|替我|帮我|麻烦你?|给我)(?:看一?看|看下|瞧一?瞧|瞅一?眼|读一?下|数一?数|报一?下|报个|告诉我)|"
+    r"(?:眼下|眼前|现在|刚才|你看).{0,9}(?:上边|里面|侧面|液面|水位|顶端|尖上|上沿|下沿)")
+_LOCATE = re.compile(
+    r"(?:找不到|找不着|在哪[里儿]?|掉哪|放哪|搁哪|看不清).{0,20}"
+    r"(?:颜色|样子|位置|形状)(?:和|跟|还有|以及)(?:位置|样子|颜色|形状)[啊呗呢吧]?$")
+_FOCUS_AFTER = re.compile(
+    r"(?:有没有|有|还剩|长出|冒出)[一-龥]{1,9}(?:了吗|了没有|没|吗)(?:你|请|麻烦你?)?(?:看|瞧|瞅)我"
+    r".{1,14}[这那]一?[条根件枝只棵片株个块瓶台把支颗盏粒][一-龥]{1,13}$")
 
 
 def inferred_observation(text, key):
@@ -175,10 +221,15 @@ def inferred_observation(text, key):
     from .phone_view_only import _WRONG_SOURCE
     proposal = suggestion(text)
     if (not proposal or proposal.topic != "view" or proposal.margin < .16 or proposal.abstain >= .52
-            or not 7 <= len(key) <= 56 or not _OBSERVABLE.search(key)
-            or not (_VIEW_LEAD.match(key) or _VIEW_LOCATION.search(key) or _PLACED_FOR_LOOK.match(key))
+            or not 7 <= len(key) <= 56):
+        return False
+    anchor = _VIEW_LEAD.match(key) or _VIEW_LOCATION.search(key) or _PLACED_FOR_LOOK.match(key) or _PRESENTED.search(key)
+    relation = _ORIENTED.search(key) or _FOCUS_AFTER.search(key)
+    # “挪到旁边”只说明摆放位置，“旁边有人说”仍是第三方叙述。
+    guard = re.sub(r"(?<=[挪移放推])(?:到|往)旁边|往旁边(?=[挪移放推])", "到一侧", key)
+    if (not (relation or anchor and (_OBSERVABLE.search(key) or _LOCATE.search(key)))
             or not re.fullmatch(r"[a-zA-Z0-9一-鿿，,。？！!?、 ]+", text)
-            or withheld(key) or _SENSITIVE.search(key) or _NOT_ASKING.search(key)
+            or withheld(key) or _SENSITIVE.search(key) or _NOT_ASKING.search(guard)
             or _EXCLUDE.search(key) or _WRONG_SOURCE.search(key)
             or re.search(r"查|搜|网上|拍|录|型号|品牌|牌子|外发|传给|命令|文档|帮我做|帮我拿|"
                          r"等会|如果|假定|比方|示例|传图|别的|一般|通常|教程|天[气空]|电影|游戏里|"

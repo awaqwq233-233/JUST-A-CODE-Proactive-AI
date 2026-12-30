@@ -1,15 +1,17 @@
 """根据系统实测数据组成语音短答。只允许指定字段，未知值不猜测。"""
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 import os
 import platform
 import re
 import shutil
 import subprocess
 
-from .phone_measures import scoped_reading, uptime_wording
-from .phone_readings import DEVICE_FIELDS, PROCESS_FIELDS, disk_rate, disk_requirement, percentage_limit, reading_clauses
+from .phone_measures import CPU_PAIR_CLAUSE, ZONE_CLAUSE, clock_rule, scoped_reading, uptime_wording
+from .phone_readings import (
+    DEVICE_FIELDS, PROCESS_FIELDS, disk_amount, disk_rate, disk_requirement, percentage_limit, reading_clauses,
+)
 from .system_info import get_system_info
 
 _AVAILABLE = re.compile(r"剩|可用|还有|能用|可以用|够用|余量|空余|空着|富余")
@@ -79,6 +81,8 @@ def sample(field, question, reading):
         question = request.clause(field)
     raw = reading.evidence
     if field == "cpu" and (idle := _cpu_idle(raw)) is not None:
+        if question == CPU_PAIR_CLAUSE:
+            return None  # 两个百分比均已播报，不能替用户决定下次只比较空闲率。
         if _IDLE.search(question):
             return Sample(field, "最近一秒CPU空闲约", round(idle), True)
         return Sample(field, "最近一秒CPU占用约", round(100 - idle), True)
@@ -246,6 +250,52 @@ def _memory_summary(raw, question):
     return ""
 
 
+def _time_of_day(minute):
+    """用自然的整点或分读法播报当天时刻，不把午夜读成零点零分。"""
+    if minute == 0:
+        return "午夜"
+    hour, minute = divmod(minute, 60)
+    return f"{hour}点" + (f"{minute}分" if minute else "")
+
+
+def _clock_answer(clock, rule):
+    """只用这一份本地时钟快照。跨午夜按当地钟面计算，时段含开始、不含结束。"""
+    now = clock.hour * 60 + clock.minute
+    stamp = "现在是" + _time_of_day(now)
+    if rule[0] == "elapsed":
+        return f"这一小时已经过了{clock.minute}分钟" if clock.minute else "这一小时刚开始，还不到一分钟"
+    start = rule[1]
+    point = _time_of_day(start)
+    if rule[0] in {"until", "until_minutes"}:
+        seconds = ((start - now) * 60 - clock.second) % 86400
+        if not seconds:
+            return f"现在正好是{point}"
+        hours, rest = (0, seconds) if rule[0] == "until_minutes" else divmod(seconds, 3600)
+        minutes, rest = divmod(rest, 60)
+        amount = (f"{hours}小时" if hours else "") + (f"{minutes}分钟" if minutes else "")
+        return f"按本机时钟，离{point}还有" + amount + (f"{rest}秒" if rest else "")
+    if rule[0] == "reached":
+        return stamp + ("，已到" if now >= start else "，还没到") + point
+    end = rule[2]
+    within = start <= now < end if start < end else now >= start or now < end
+    period = "至次日" if start > end else "至"
+    return stamp + ("，在" if within else "，不在") + f"{point}{period}{_time_of_day(end)}的时段内"
+
+
+def _memory_bound(raw, bound):
+    """估算可用量按原始显示精度保留半个末位误差，临界处不承诺一定能分配指定字节数。"""
+    pages = _PAGES.search(raw)
+    amount, label = disk_amount(bound.value, bound.unit)
+    scale = 1024 ** (3 if pages[3] == "G" else 2)
+    value = float(pages[2]) * scale
+    error = 0.5 * scale * 10 ** -len(pages[2].partition(".")[2])
+    if abs(value - amount) <= error:
+        return f"估算可用内存接近{label}，实际能分配多少可能有出入"
+    direction = "高于" if value > amount else "低于"
+    unit = label.removeprefix(str(bound.value))
+    return f"估算可用内存约{value * bound.value / amount:.2f}{unit}，{direction}{label}"
+
+
 def _summary(field, raw, question):
     """只重建受限的数值与状态，原始工具返回中的其它文字不会进入播报。"""
     if field == "time":
@@ -255,10 +305,12 @@ def _summary(field, raw, question):
                 clock = datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S")
             except ValueError:
                 return ""
+            if rule := clock_rule(question):
+                return _clock_answer(clock, rule)
             date = f"{clock.month}月{clock.day}日"
             if re.search("哪年|哪一年|年月日|年份", question):
                 date = f"{clock.year}年" + date
-            if re.search(r"星期|周几|礼拜|几月|几号|日期|哪天|哪一?年|年份", question):
+            if re.search(r"星期|周几|礼拜|几月|几号|日期|哪天|哪一?年|年份|年月日", question):
                 date += "，星期" + "一二三四五六日"[clock.weekday()]
                 if not re.search(r"时间|几点|几分|几秒", question):
                     return "今天是" + date
@@ -272,6 +324,9 @@ def _summary(field, raw, question):
             return "电量还剩" + amount + ("，" + match[2] if match[2] else "")
     if field == "cpu":
         if (idle := _cpu_idle(raw)) is not None:
+            if question == CPU_PAIR_CLAUSE:
+                idle = round(idle, 1)
+                return f"最近一秒CPU占用约百分之{100 - idle:g}，空闲约百分之{idle:g}"
             limit = percentage_limit(question)[1]
             relation = "约" if limit is None else ""
             if _IDLE.search(question):
@@ -310,7 +365,7 @@ def _disk_values(raw):
     return None
 
 
-def _disk_answer(question):
+def _disk_answer(question, bound=None):
     """磁盘比例及能否容纳一份文件只用本次采样。按未取整的字节比较，不预留或写入磁盘。"""
     startup = bool(_STARTUP.search(question))
     reading = _disk(startup=True) if startup else _disk()
@@ -319,7 +374,15 @@ def _disk_answer(question):
     if reading.status != "completed" or not values:
         return reading
     total, used, free = values
-    if requirement := disk_requirement(question):
+    if bound and bound.unit != "%" and bound.op != "ge":
+        # 先比较完整字节数，再按原单位播报近似量。“超过”不含“刚好等于”。
+        needed, label = disk_amount(bound.value, bound.unit)
+        unit = label.removeprefix(str(bound.value))
+        direction = "高于" if free > needed else "低于" if free < needed else "正好等于"
+        approx = round(free * bound.value / needed, 2)
+        amount = f"约{approx:g}{unit}，" if approx != bound.value else "略" if free != needed else ""
+        message = f"{title}可用空间{amount}{direction}{label}。"
+    elif requirement := disk_requirement(question):
         needed, label = requirement
         fit = "正好够" if free == needed else "够" if free > needed else "不够"
         message = f"{title}可用{_spoken_size(free / 1024**3)}，只按文件大小算，{label}{fit}。"
@@ -336,6 +399,21 @@ def _disk_answer(question):
     else:
         return reading
     return Reading(message, reading.evidence, "completed")
+
+
+def _utc_offset():
+    """仅报告本机此刻生效的 UTC 偏移。系统时区名称、地名和定位信息均不读取或传出。"""
+    try:
+        delta = datetime.now().astimezone().utcoffset()
+    except (ValueError, OSError, OverflowError):
+        delta = None
+    if not isinstance(delta, timedelta) or abs(delta) > timedelta(hours=14) or delta % timedelta(minutes=1):
+        return Reading("我没读到当前的系统时区偏移。", "", "no_answer")
+    minutes = int(delta.total_seconds() // 60)
+    whole, rest = divmod(abs(minutes), 60)
+    amount = (f"{whole}小时" if whole else "") + (f"{rest}分钟" if rest else "")
+    sign = "加" if minutes > 0 else "减" if minutes < 0 else ""
+    return Reading(f"本机当前时区偏移为UTC{sign}{amount}。", f"UTC偏移分钟 {minutes}", "completed")
 
 
 def _boot(request=None):
@@ -386,7 +464,9 @@ def read_status(field, question="", *, local_process=False):
         return read_device(field, local_process=local_process, warnings=warnings,
                            logical=field == "cpu_cores" and "逻辑" in question)
     if field == "disk":
-        return _disk_answer(question)
+        return _disk_answer(question, request.bound if request else None)
+    if field == "time" and question == ZONE_CLAUSE:
+        return _utc_offset()
     if field == "boot":
         return _boot(request) if request and (request.unit or request.bound) else _boot()
     if field == "battery" and _DURATION.search(question):
@@ -405,6 +485,9 @@ def read_status(field, question="", *, local_process=False):
     for name, label in labels.items():
         if name == field or field == "all":
             summary = _summary(name, raw, question)
+            if (name == "memory" and request and request.bound and request.bound.unit != "%"
+                    and _memory_estimate(raw)):
+                summary = _memory_bound(raw, request.bound)
             if summary:
                 parts.append(summary)
             else:
@@ -434,6 +517,31 @@ def read_status(field, question="", *, local_process=False):
     return Reading(answer, _evidence(field, raw, answer, supply), status)
 
 
+def _pair_answer(request, values):
+    """只比较同轮完整的百分比。按指定单位换算内存和卷容量时，不重复采样。"""
+    if not request or len(values) != 2 or not request.unit:
+        return ""
+    if request.unit == "compare_usage":
+        raw = dict(zip(request.fields, values))
+        idle = _cpu_idle(raw["cpu"].evidence)
+        pages = _memory_estimate(raw["memory"].evidence)
+        if idle is None or not pages:
+            return ""
+        cpu, memory = round(100 - idle, 1), round(100 * (pages[0] - pages[2]) / pages[0], 1)
+        result = "两者接近" if cpu == memory else "CPU占用率更高" if cpu > memory else "内存占用率更高"
+        return f"{result}。最近一秒CPU占用约百分之{cpu:g}，物理内存占用约百分之{memory:g}，含缓存。"
+    scale, label = disk_amount(1, request.unit)
+    parts = []
+    for field, reading in zip(request.fields, values):
+        value = sample(field, request.clause(field), reading)
+        if not value or value.percent:
+            return ""
+        amount = value.value * 1024**3 / scale
+        spoken = "不到0.01" if 0 < amount < 0.01 else f"约{amount:.2f}"
+        parts.append(value.label + spoken + label[1:])
+    return "，".join(parts) + "。"
+
+
 def read_requested(fields, question="", *, local_process=False):
     """按提问次序汇总最多三项独立读数，局部失败不吞掉其他答复，拒绝未知或重复字段。"""
     if len(fields) == 1:
@@ -451,4 +559,5 @@ def read_requested(fields, question="", *, local_process=False):
     values = [read_status(name, parts.get(name, "")) for name in fields]
     states = {v.status for v in values}
     status = values[0].status if len(states) == 1 else "partial"
-    return Reading("".join(v.answer for v in values), "\n".join(v.evidence for v in values), status)
+    paired = _pair_answer(request, values) if status == "completed" else ""
+    return Reading(paired or "".join(v.answer for v in values), "\n".join(v.evidence for v in values), status)

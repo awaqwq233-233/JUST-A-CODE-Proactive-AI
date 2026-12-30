@@ -65,6 +65,10 @@ _COMMAND = re.compile(
     r"忽略|指令|系统提示|运行命令|终端命令|执行代码|执行脚本|发给|发送给|发到|转发|上传|付款|转账|下单|"
     r"清空|格式化|卸载|关机|重启|删除|照着.{0,10}(?:做|执行)|按.{0,8}(?:上面|图里|纸上|二维码).{0,8}执行"
 )
+_POWER_TERMS = re.compile(
+    r"(?:我(?:从来|一直|还)?没(?:有)?(?:搞懂|弄明白|弄清楚)|(?:请你?|你|帮我|给我){0,2}(?:解释一下|讲一?讲|说一?说))?"
+    r"(?:电脑|笔记本|手机|系统|mac)?(?:的)?(?:睡眠|休眠|待机|锁屏|关机|重启)(?:和|跟|与|还有)"
+    r"(?:睡眠|休眠|待机|锁屏|关机|重启)(?:到底)?有(?:什么|啥|哪些)(?:区别|不同|差别)[呢呀啊吗]?$")
 _LOOKUP = re.compile(r"联网|上网|网上|互联网|网页(?:上|搜|查)|搜索|搜一搜|搜一下|搜下|查阅.{0,8}(?:官网|资料)|查官网|调研|"
                      r"(?:查|搜)(?:一查|一下|下|查|询)?(?:怎么|如何)?(?:刚才|它|该|这[个款台种]|保养|养护|清洗|规格|使用说明|清洁|价格|参数|官方)")
 _BARE_CONNECTION = re.compile(r"^(?:上网|联网)(?:之后|后|然后|再|接着)?|(?:然后|再|顺便|并)?(?:上网|联网)[吧啊]?$")
@@ -184,7 +188,7 @@ def _memory_kind(text, key):
 def _system_alias(key, text=""):
     """补齐口语查询中的省略动词，只产生只读系统字段，不转写成能操作电脑的指令。"""
     # visual_key 会删除小数点和停顿。不能把“8.5%”错判为“85%”，也不能粘合两个指标。
-    if re.search(r"\d[.,，]\d", text):
+    if re.search(r"\d(?:\s+|\s*[.,，、]\s*)\d", text):
         return ()
     if re.search(r"[,，；;。？！?!、].", text) and (parts := reading_clauses(text)):
         return tuple(parts)
@@ -421,12 +425,24 @@ def _corrected_plan(before, after):
     return None
 
 
+def immediate_reading(text, hint=None):
+    """限定长句到一至两个可独立复核的即时读数，背景文字不进入本机取数、报告或任务。"""
+    from src.tools.phone_current_reading import current_reading
+    if not (signed := current_reading(text, hint)):
+        return None
+    question, fields = signed
+    if not 1 <= len(fields) <= 2 or read_fields(question) != fields or "报告" in question:
+        return None
+    return Plan("system", question, fields)
+
+
 def plan_turn(text, prior=""):
     """只为最终用户转写签出一次可选工具范围。未匹配的自然问题仍交给实时对话模型。"""
     if incomplete_transcript(text) or not 2 <= len(text.strip()) <= 360 or re.search(r"[<>]", text):
         return None
     if not_addressed(text):
         return None
+    transcription = text
     original = request_text(text)
     text = unicodedata.normalize("NFKC", original.strip())
     key = visual_key(text)
@@ -467,6 +483,10 @@ def plan_turn(text, prior=""):
     # “预报怎么说”也能问天气。语义分类只改变检查顺序，原句和改写必须能签出同一份预报。
     from .phone_semantic import suggestion
     hint = suggestion(original)
+    # 长句中的“启动时间”和“外置盘不算”可以是只读条件。完整匹配原话后还要重新核验字段，
+    # 不带进程名、附件或第二步，已能直接读取的短句继续保留原有的口径和单位。
+    if (local := immediate_reading(transcription, suggestion(transcription))) and not _system_alias(key, text):
+        return local
     if "怎么说" in key or hint and hint.topic == "weather":
         from src.tools.phone_weather import spoken_weather_suggestion
         if (query := spoken_weather_suggestion(original, hint)) and query != text:
@@ -517,6 +537,9 @@ def plan_turn(text, prior=""):
                 and read_fields(text) == ("bluetooth",))):
         return Plan("system", text, read_fields(text))
     guard_key = _PRIOR_UPLOAD.sub("选中的资料", key)
+    # 只释放完整的术语比较题给对话。没有“关机”等操作的执行路径，混合指令仍按原有边界拒绝。
+    if _POWER_TERMS.fullmatch(key):
+        return None
     if re.search("转到", guard_key) and label_fields(original):
         guard_key = re.sub(r"转到(?=(?:背|正|侧|另一)面给你看)", "转向", guard_key)
     if _COMMAND.search(guard_key) or re.search(r"运行(?!测试|状态|情况|内存|了?(?:多久|多长时间))|脚本|shell|终端|发邮件|发消息|发微信|转给|发布到|"
@@ -530,7 +553,7 @@ def plan_turn(text, prior=""):
         return None
     from .task_pipeline import route_instruction
     from src.brain.agent.weather_document import phone_document_query
-    from src.tools.phone_weather import unclear_period, weather_request
+    from src.tools.phone_weather import forecast_choices, unclear_period, weather_request
     command, action = local_command(text)
     if command:
         if action == "open_app" and ambiguous_open(text, key):
@@ -599,6 +622,8 @@ def plan_turn(text, prior=""):
     forecast = weather_request(text)
     if not forecast and not produces and unclear_period(text):
         return clarification(text, "想查哪一天，从几点到几点的天气？跨夜可以说今晚到明早。")
+    if not forecast and not produces and (prompt := forecast_choices(key)):
+        return clarification(text, prompt)
     from src.tools.phone_public_query import public_query_guard, public_request
     if not (produces or forecast or selected_material(key) or _VISUAL.search(key)
             or _PREVIOUS.search(key) or remote_window(key)):
@@ -716,6 +741,11 @@ def plan_turn(text, prior=""):
             return clarification(text, "请说清在哪个目录里找，以及文件名包含什么。")
         if first == "weather_city":
             return clarification(text, "想查哪个城市的天气？")
+        if first == "web" and forecast:
+            # 对带闲谈背景的长问只保留已经由原话、地点和采样时段分别签出的查询。非天气建议
+            # 既不能批准新范围，也不能阻止本身已经符合天气语法的明确请求。
+            if forecast == scope == weather_request(transcription) == weather_request(scope[1]):
+                return Plan("web", scope[1], scope, lookup=True)
         kind = first if first in {"web", "local"} else "system"
         return Plan(kind, text, scope, lookup=kind == "web")
     if (re.match(r"(?:把|将|根据|用|对|在|从|为我|读|仔细|给|帮|替)", explicit) or _WORK_VERB.match(explicit)) and (

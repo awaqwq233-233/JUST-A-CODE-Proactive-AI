@@ -60,10 +60,20 @@ def isolated_request(text):
     return match[1] if match else ""
 
 
+def _next_days(match):
+    """先核对地名边界，地名末字的“明”和独立的“后天”不能合成两天。"""
+    from .phone_weather import _CITIES
+
+    end = match.start() + 1
+    if any(match.string[i:end] in _CITIES for i in range(max(0, end - 12), end - 1)):
+        return match[0]
+    return "明天和后天"
+
+
 def spoken_periods(text):
     """把日常时间短语映射到可验证的日期、时刻及过夜区间，同一时段的字面量可再次解析。"""
     text = re.sub(r"这两天|这两日|今明两日", "今明两天", text)
-    text = re.sub(r"明后(?:天|两[天日])", "明天和后天", text)
+    text = re.sub(r"明后(?:天|两[天日])", _next_days, text)
     text = re.sub(r"这会儿?|此时此刻|眼下", "现在", text)
     text = text.replace("今夜", "今晚").replace("明夜", "明晚")
     text = text.replace("今晨", "今早").replace("明晨", "明早")

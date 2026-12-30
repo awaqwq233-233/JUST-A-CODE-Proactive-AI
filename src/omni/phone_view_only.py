@@ -163,6 +163,12 @@ def local_view_required(text):
         return False
     # “要不要上传”没有作出决定。只规整反问本身，不能吞掉之后的“还是别传了”。
     key = _DELIBERATION.sub("", visual_key(text).translate(_LOCAL_SCRIPT))
+    # “本机处理器”的“处理”是名词的一部分。完整的 CPU、芯片和核数读数能消除此处歧义。
+    # “这张图留在本机处理”和“用本机处理器识图”继续保留全部画面限制。
+    if "本机处理器" in key:
+        from src.tools.phone_current_reading import current_reading
+        if (request := current_reading(text)) and {"cpu", "cpu_cores", "chip"}.intersection(request[1]):
+            key = key.replace("本机处理器", "本机cpu")
     return bool(_LOCAL_LIMIT.search(key) and not _DISCUSS_LIMIT.search(key))
 
 
@@ -390,6 +396,17 @@ def unsafe_view_request(text):
     return bool(_EXTRA_ACTION.search(body))
 
 
+_LITERAL_CODE = re.compile(
+    r"(?:(?:我刚?|已经|把|底下|上面|左边|右边|这里|这[个张]|那[个张]){0,5}"
+    r"(?:贴纸|标签|铭牌|标贴|外盒|包装|说明页)(?:我|刚才|已经|给你){0,3}(?:转正|摆正|翻过来|放好|对准)了?)?"
+    r"(?:(?:先|你|请)?(?:别|不用|不要|不必)(?:再|去|上网|联网){0,3}(?:查|找|搜)(?:同款|型号|机型))?"
+    r"(?:只|就)?(?:把|将)?(?:印在|写在|标在|刻在)?(?:贴纸上?|标签上?|铭牌上?|外盒上?|包装上?)?的?"
+    r"(?:型号|机型|款号)(?:这[个一]?|那[个一]?)?(?:格子?|栏|一栏|字段|那行|那一栏)(?:里|中|上)?"
+    r"的?(?:那|这)?(?:几个)?(?:英?文字母|英文字|字母|数字|字符|字|内容|数字和字母|字母和数字)?"
+    r"(?:请你?|帮我|给我|按顺序|逐一|一个个|照着){0,4}"
+    r"(?:读|念)(?:出|出来|一下|一遍|给我|给我听){1,3}[啊呗吧]?")
+
+
 def view_only_question(text):
     """只消费一条完整的人声请求，固定语法之外的成分一律不得通过该例外路径。"""
     if (incomplete_transcript(text) or not 3 <= len(text) <= 96 or text.rstrip().endswith(("，", ",", "、", "；", ";"))
@@ -400,6 +417,8 @@ def view_only_question(text):
         return ""
     if _IDENTITY.fullmatch(key):
         return PRINTED_IDENTITY
+    if _LITERAL_CODE.fullmatch(key):
+        return "只按顺序念画面型号栏里的字符保留字母数字与连字符不读其他字段"
     if "打开" in key or re.search(r"开启|解开|松开", key):
         # 只认可明确要求后台照旧的独立旁语。它不构成后台继续、暂停、取消的授权。
         part = visual_key(_BACKGROUND.sub("", text))

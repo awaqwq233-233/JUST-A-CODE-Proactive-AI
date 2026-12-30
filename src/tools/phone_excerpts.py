@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import date
+from decimal import Decimal
 import re
 
 from .phone_research import _fold, _sentences, _spoken, can_relay, safe_query
@@ -14,6 +15,7 @@ class Proof:
     quotes: tuple[str, ...] = ()
     claim: str = ""
     derived: str = ""
+    narration: str = ""
 
     @property
     def text(self):
@@ -24,22 +26,64 @@ class Proof:
 EMPTY = Proof()
 
 
-def _proof(quotes, claim, derived=""):
+def _proof(quotes, claim, derived="", *, narration=""):
     """整句原文、组合原文与独立算式均须可公开读回，禁止截短或改写。"""
     rows = tuple(quotes)
     combined = "".join(rows)
     if not rows or not all(row.endswith(("。", "！", "!")) and list(_sentences(row)) == [row] for row in rows):
         return EMPTY
-    if not can_relay(combined) or not _spoken(combined, "正文"):
+    if not can_relay(combined) or not _spoken(narration or derived + combined, "正文"):
         return EMPTY
-    if derived and not _spoken(derived + combined, "正文"):
-        return EMPTY
-    return Proof(rows, claim, derived)
+    return Proof(rows, claim, derived, narration)
 
 
 def _text(raw):
     """比较副本适配转写格式，原文单独留存。"""
     return re.sub(r"\s+", "", _fold(raw)).strip("。!?，,")
+
+
+_METRES = r"(\d{1,5}(?:\.\d{1,3})?)米"
+_SECTION = rf"([一-龥]{{1,7}}[座杆架身顶冠体部像])高(?:为|度为?)?{_METRES}"
+_TOTAL = rf"(?:建筑)?总高(?:度)?(?:为|达)?{_METRES}"
+
+
+def _total_height(query, rows):
+    """只回答明确所问的整体高度。原句须逐一标明总量、两个部件及米制单位，并能精确复算。"""
+    request = re.fullmatch(r"([一-龥]{2,20}?)(?:有多高|多高|总高(?:度)?(?:是|有)?多少米)", query)
+    if not request:
+        return None
+    subject = request[1]
+    options, totals = {}, set()
+    for raw, text in rows:
+        if subject not in text or "总高" not in text:
+            continue
+        totals.update(Decimal(n) for n in re.findall(_TOTAL, text))
+        if len(re.findall(_METRES, text)) < 3:
+            continue
+        if re.search(r"不|曾|仅|预计|设计|规划|拟建|约|可能|超过|并非|原高|未|最多|最低|左右|据说|估计|错误|有误|谣言",
+                     text.replace("不仅是", "")):
+            return EMPTY
+        # 只容许原句末尾的非数值描述，不能从否定、对比或带其他数值的句子中截取高度。
+        clean = re.sub(r",(?:不仅是|以)[一-龥、,]{1,46}$", "", text)
+        prefix = re.match(rf"^(?:实际上,)?(?:“{subject}”|{subject})", clean)
+        if not prefix or text.count(subject) != 1 or re.search(r"[,，、:：]。$", raw):
+            return EMPTY
+        clean = clean[prefix.end():]
+        if pair := re.fullmatch(rf"{_SECTION},{_SECTION},{_TOTAL}", clean):
+            a, x, b, y, total = pair.groups()
+        elif pair := re.fullmatch(rf"{_TOTAL},其中{_SECTION},{_SECTION}", clean):
+            total, a, x, b, y = pair.groups()
+        else:
+            return EMPTY
+        if a in b or b in a or min(Decimal(x), Decimal(y)) <= 0 or Decimal(x) + Decimal(y) != Decimal(total):
+            return EMPTY
+        options[Decimal(total)] = raw, total
+    if not options:
+        return None
+    if len(options) != 1 or totals != set(options):
+        return EMPTY
+    raw, total = next(iter(options.values()))
+    return _proof((raw,), f"距离={float(total):.12g}", narration=f"{subject}总高度{total}米。")
 
 
 _EVENT_WORDS = {
@@ -52,7 +96,9 @@ _EVENT = "(?:" + "|".join(_EVENT_WORDS.values()) + ")"
 _WHEN = r"哪(?:一|1)?年|何年|什么时间|什么时候|何时|哪(?:一|1)?天|几月几[日号]"
 _NAME = r"[a-z0-9\u4e00-\u9fff]{2,27}?"
 _ANNUAL = r"(?:\d{4}年)?"
-_DATE = r"(?:\d{4}年)?(?:\d{1,2}月\d{1,2}[日号])?"
+_MONTH_DAY = r"\d{1,2}月(?:\d{1,2}[日号])?"
+_DATE = rf"{_ANNUAL}(?:{_MONTH_DAY})?"
+_APPOSITION = r"(?:“[一-龥]{2,16}”——)?"
 
 
 def _event_target(query):
@@ -66,35 +112,57 @@ def _event_target(query):
     tag = next(key for key, pattern in _EVENT_WORDS.items() if re.fullmatch(pattern, event))
     if tag in {"开幕", "闭幕"} and (not (match[1] or match[3]) or re.search("放假|假期|调休|安排|上班|补班", match[2])):
         return None
-    return match[2], tag, match[1] or match[3], bool(re.search(r"天|月|日期", match[4] or match[7]))
+    ask = match[4] or match[7]
+    return match[2], tag, match[1] or match[3], bool(re.search(r"天|月|日期", ask)), "年" in ask
 
 
 def _history(target, rows):
     """同句内的年份、主语、事件须一一对应；拒绝预计、否定、网页更新和无效日期。"""
-    subject, tag, year, calendar = target
+    subject, tag, year, calendar, annual = target
     event = "(?:" + _EVENT_WORDS[tag] + ")"
+    if tag == "建成":
+        event += "(?:并?(?:通车|投入使用|投用|通航))?"
     options = {}
     for raw, text in rows:
         if subject not in text or not re.search(event, text):
             continue
+        # 静态页把文章标题、日期行与首段按空格压平时，只拆重复且逐字印证同一日期的题头。
+        if front := re.search(
+            rf"(\d{{4}}年{_MONTH_DAY})\s*{subject}({event})\s+(\1[，,]?{_APPOSITION}{subject}\2。)$", raw
+        ):
+            prior = _text(raw[:front.start()])
+            if re.search(r"并非|错误|谣|不实|传言|否认|预计|计划|延迟|未|假设|假如|作废", prior):
+                return EMPTY
+            raw = front[3]
+            text = _text(raw)
+        if re.search(r"“[^”]*(?:不|未|拟|计划|暂|预计|疑|谣|取消|假设|误传)[^”]*”", text):
+            return EMPTY
+        if (f"{subject}的{tag}" in text and
+                not re.search(r"\d{3,4}|\d+[年月日号]|并非|未|不实|辟谣|传言|计划|预计|假设|暂|有误|可能", text)):
+            continue
         matched = re.fullmatch(
-            rf"({_ANNUAL}){subject}(?:于|在|的)?(?:({_DATE}){event}|{event}(?:时间)?(?:是|为|于|在)?({_DATE}))", text)
+            rf"(?:(\d{{4}}年(?:{_MONTH_DAY})?),?{_APPOSITION})?{subject}(?:于|在|的)?"
+            rf"(?:({_DATE}){event}|{event}(?:时间)?(?:是|为|于|在)?({_DATE}))", text)
         if not matched:
             return EMPTY
-        stamp = matched[1] + (matched[2] or matched[3] or "")
-        parts = re.fullmatch(r"(\d{4})年(?:(\d{1,2})月(\d{1,2})[日号])?", stamp)
-        if not parts or year and not stamp.startswith(year) or calendar and not parts[2]:
+        stamp = (matched[1] or "") + (matched[2] or matched[3] or "")
+        if stamp.count("年") > 1 or stamp.count("月") > 1:
+            return EMPTY
+        parts = re.fullmatch(r"(\d{4})年(?:(\d{1,2})月(?:(\d{1,2})[日号])?)?", stamp)
+        if not parts or year and not stamp.startswith(year) or calendar and not parts[3]:
             continue
         try:
             day = date(int(parts[1]), int(parts[2] or 1), int(parts[3] or 1))
         except ValueError:
             return EMPTY
         key = day.isoformat() if calendar else str(day.year)
-        options[key] = raw
+        # 只对完整的建筑里程碑按年答复。通车单独出现不证明建成，称号也不随回执播出。
+        spoken = f"{subject}于{day.year}年建成。" if tag == "建成" and annual and "建成" in text and "——" in raw else ""
+        options[key] = raw, spoken
     if len(options) != 1:
         return EMPTY
-    key, quote = next(iter(options.items()))
-    return _proof((quote,), f"{tag}={key}")
+    key, (quote, spoken) = next(iter(options.items()))
+    return _proof((quote,), f"{tag}={key}", narration=spoken)
 
 
 _DAY = r"周[一二三四五六日末]|工作日|每日|每天"
@@ -279,6 +347,12 @@ def _delta(minutes):
 
 def _comparison(query, rows, title):
     """仅推导两个完整同日时段间的差，缺日期、错日、跨夜或同机构多时段均放弃。"""
+    from .phone_venues import visit
+    plan = visit(query)
+    if plan and plan.direction and (not plan.when or re.fullmatch(_DAY, plan.when)):
+        # “谁周末”与“周末谁”对齐；来源中的星期仍由下方两处原句独立核验。
+        action = {"开门": "开门", "闭门": "关门", "时长": "开放时长"}[plan.field]
+        query = "和".join(plan.names) + plan.when + "谁" + action + plan.direction
     matched = re.fullmatch(
         rf"({_NAME})(?:和|跟|与|、)({_NAME})({_DAY})?(?:谁|哪[个家座边])({_COMPARE})(?:更|比较|要)?([早晚长短])(?:些|一点|呢)?", query)
     if not matched:
@@ -364,15 +438,21 @@ def _admission(query, rows):
 
 def resolve(query, body, title="", *, clipped=False):
     """显式区分未支持的普通问题与已支持却缺有效证据的问题。仅接纳同页完整公开正文。"""
-    if not isinstance(query, str) or not re.search(r"年|日|天|月|时|预约|免费|票|周|星期|礼拜|谁|哪|何|週|時|預約", query):
+    if not isinstance(query, str) or not re.search(r"年|日|天|月|时|预约|免费|票|周|星期|礼拜|谁|哪|何|週|時|預約|高", query):
         return None
     if not safe_query(query) or not isinstance(body, str) or title and not can_relay(title):
         return EMPTY
     q = re.sub(r"^(?:请问|帮我查一下|查一下|想知道)", "", _text(query).replace(",", ""))
     heading = _text(title or "")
     rows = [(row.strip(), _text(row)) for row in re.split(r"(?<=[。！？!?])|[\r\n]+", body[:3500]) if row.strip()]
-    if event := _event_target(q):
+    event = _event_target(q)
+    height = re.search(r"多高$|总高度?(?:是|有)?多少米$", q)
+    if (event or height) and re.search(r"辟谣|误传|错误|有误|并非|不实|谣言|传闻|假设|假如|预计|计划|拟建", heading):
+        return EMPTY
+    if event:
         outcome = _history(event, rows)
+    elif height:
+        outcome = _total_height(q, rows)
     else:
         outcome = _cutoff(q, rows)
         if outcome is None:

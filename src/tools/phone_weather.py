@@ -10,6 +10,7 @@ from .phone_weather_detail import DETAIL_TOPIC, FREEZING, RAIN_END, RAIN_RANK, T
 from .phone_weather_language import (OVERRIDE_MARKER, REPLACEMENT, RETRACTION, TRANSFER, isolated_request,
                                      spoken_conditions, spoken_periods)
 from .phone_weather_slots import FORECAST_SUFFIX, Slots, parse_slots
+from . import phone_weather_current
 from .province_forecast import PROVINCES
 from .search_query import ACTION, PREFIX, normalized_query
 from .weather_places import REGIONS, WORLD
@@ -300,7 +301,8 @@ def _period(where, *, previous=None):
         if start is None:
             return None
         # 下午五点之后追问“六点呢”指同一天下午。明确换日、早晨、补零的时刻和跨夜均不沿用。
-        if (not explicit_clock and previous and previous.slot and (not dates or dates[0] == previous.when)
+        if (not explicit_clock and previous and previous.slot and "和" not in previous.slot
+                and (not dates or dates[0] == previous.when)
                 and 1 <= start <= 12
                 and re.fullmatch(r"(?:[1-9]\d?|[一二两三四五六七八九十]{1,2})(?:点钟?|时)整?", span["start"])):
             lower, upper = slot_bounds(previous.slot)
@@ -549,8 +551,27 @@ def _composed_request(text):
 
 
 def _parse(text):
-    """继续保留旧查询契约，只在原有语法不能完成解释时运行可组合的词法和语义约束。"""
-    return _existing_request(text) or _composed_request(text)
+    """优先保留旧的查询契约。并列询问天气和一个附加项时，防止把天气当成泛指而漏答。"""
+    request = _existing_request(text) or _composed_request(text)
+    if not request:
+        return phone_weather_current.contextual_request(text)
+    if "天气" in text and "天气" not in request.topic and re.search("体感|风速|概率|几率", text):
+        combined = phone_weather_current.contextual_request(text)
+        if (combined and combined.topic.startswith("天气和")
+                and (combined.place, combined.when, combined.slot) == (request.place, request.when, request.slot)):
+            return combined
+    return request
+
+
+def current_weather(text, proposal=None):
+    """严格重放当前天气请求。提议只匹配原话，不提供地名、日期、授权或可发送的背景文字。"""
+    if proposal is not None and (getattr(proposal, "source", None) != text
+                                 or getattr(proposal, "topic", "") != "weather"):
+        return ""
+    if not (request := phone_weather_current.contextual_request(text)):
+        return ""
+    query = request.query
+    return query if weather_request(text) == weather_request(query) == ("web", query) else ""
 
 
 def spoken_weather_suggestion(text, proposal=None):
@@ -562,7 +583,8 @@ def spoken_weather_suggestion(text, proposal=None):
     if not FORECAST_SUFFIX.search(text) and getattr(proposal, "topic", "") != "weather":
         return ""
     if not (request := _composed_request(text)):
-        return ""
+        # “明早有没有雾，天气预报怎么说”中的前半句本身必须构成完整请求。
+        return current_weather(text, proposal) if FORECAST_SUFFIX.search(text) else ""
     verified = ("web", request.query)
     return request.query if weather_request(text) == weather_request(request.query) == verified else ""
 
@@ -600,6 +622,25 @@ def spoken_weather_override(text: str) -> str:
         return ""
     safe = name + ("市区" if "市区" in candidate.query else "") + candidate.when + candidate.slot + candidate.topic
     return safe if weather_request(safe) == ("web", safe) else ""
+
+
+def forecast_choices(key):
+    """专用预报未能分开两个条件时只补问差异，禁止把两句原话拼进通用网页。时事、科普和预警另走资料检索。"""
+    if (not re.search(r"查|搜|预报", key) or re.search(
+            r"预警|原因|科普|记录|新闻|历史|往年|统计|文章|资料|公告|原文|来源|为什么|怎么形成|解释|是什么意思", key)):
+        return ""
+    weather = r"(?:晴天?|阴天?|降水|气温|下雨|有雨|降雨|天气|温度|风力|风速|湿度|下雪|能见度|空气质量)"
+    if re.search(rf"({weather}(?:时间|的?时候|时段|天数)?(?:多|长|少|短|高|低|大|小))还是\1[呢嘛呀吗]?$", key):
+        return "两边听到的是同一个条件，你想和哪种情况比？"
+    # 地区、日期和气象指标分别出现两回。只有专门的解析器能确定各自对应关系。
+    periods = list(_DAY.finditer(key))
+    if len(periods) < 2:
+        return ""
+    term = re.compile(weather)
+    if (term.search(key, periods[0].end(), periods[1].start())
+            and term.search(key, periods[1].end())):
+        return "听到了两个时段，想先查哪个城市、哪一天的预报？"
+    return ""
 
 
 def unclear_period(text):
@@ -1033,6 +1074,8 @@ def forecast(query: str, should_stop=lambda: False) -> WeatherReply | None:
     if isinstance(cities, WeatherReply):
         return cities
     when, slot = request.when, request.slot
+    if request.calculation and request.calculation.window:
+        slot = request.calculation.window
     if RAIN_END.search(request.topic) and when in {"现在", "当前", "此时", "此刻"} and not slot:
         when = "未来6小时"
     if when in {"现在", "当前", "此时", "此刻"} and not slot and not _for_trip(request.topic):
@@ -1088,8 +1131,19 @@ def forecast(query: str, should_stop=lambda: False) -> WeatherReply | None:
         return forecast_failure(new_day=True)
     if not reports:
         return forecast_failure()
+    if request.calculation and request.calculation.calculation == "samples":
+        # 只读同一城市和当地日期的这一份回执。不能从不同来源拼出两次采样。
+        if len(reports) != 1 or jobs != [(reports[0].city, (reports[0].day,))]:
+            return forecast_failure()
+    if request.calculation and request.calculation.calculation == "difference":
+        # 只有同一次查询、同一来源的两个完整预报日才可比较高低温差。
+        if (len(reports) != 2 or jobs != [(reports[0].city, tuple(r.day for r in reports))]
+                or any(r.city != reports[0].city or r.period or r.provider != reports[0].provider for r in reports)):
+            return forecast_failure()
     missing = [city.name for city in cities if all(r.city != city for r in reports)]
     answer = _voice(request, reports)
+    if not answer:
+        return forecast_failure()
     if "市区" in request.query:
         answer = "按市区预报作参考，" + answer
     if missing:
@@ -1110,6 +1164,11 @@ def forecast(query: str, should_stop=lambda: False) -> WeatherReply | None:
     if "按风速换算" in answer:
         attribution += "风级仅按香港天文台蒲福氏风级表折算作参考，不代表阵风或正式风力预报。"
     stamp = min(r.fetched for r in reports).isoformat(timespec="seconds")
-    dates = tuple(dict.fromkeys(r.city.name + " " + r.day.isoformat() +
-                               (" " if r.period[:1].isdecimal() else "") + r.period for r in reports))
+    # 两点之间只是取样范围，不能在任务详情或文档里冒充用户要比较的整段时间。
+    if (request.calculation and request.calculation.window and request.calculation.window != request.slot
+            and request.slot and "全天" not in request.topic):
+        dates = (f"{reports[0].city.name} {reports[0].day.isoformat()} {request.slot}",)
+    else:
+        dates = tuple(dict.fromkeys(r.city.name + " " + r.day.isoformat() +
+                                   (" " if r.period[:1].isdecimal() else "") + r.period for r in reports))
     return WeatherReply(answer, sources, "completed", stamp, attribution, dates)

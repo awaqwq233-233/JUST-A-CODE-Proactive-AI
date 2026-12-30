@@ -218,15 +218,18 @@ def _wind(value, unit):
 def _met_symbol(value):
     """把 MET 的昼夜图标编码转换为有限的中文现象。"""
     name = value.split("_", 1)[0]
+    # MET 保留的历史拼写见 https://api.met.no/weatherapi/nowcast/2.0/documentation 。
+    if name == "lightssleetshowersandthunder":
+        name = "lightsleetshowersandthunder"
     if name in _MET_SKY:
         return _MET_SKY[name]
     match = re.fullmatch(r"(light|heavy)?(rain|sleet|snow)(showers)?(andthunder)?", name)
     if not match:
         raise ValueError("未知 MET 天气代码")
+    if match[2] == "sleet":
+        return "雨夹雪伴雷" if match[4] else "雨夹雪"
     if match[4]:
         return "雷雨" if match[2] == "rain" else "雷雪"
-    if match[2] == "sleet":
-        return "雨夹雪"
     prefix = "阵" if match[3] else {"light": "小", "heavy": "大", None: ""}[match[1]]
     return prefix + ("雨" if match[2] == "rain" else "雪")
 
@@ -430,12 +433,13 @@ async def _hourly(city, days, now, slot, topic, should_stop):
     prefer_cma = (city.zone == "Asia/Shanghai" and not extended and not upcoming and not solar
                   and not field and not re.search(r"概率|几率", topic))
     models = ["cma", "forecast"] if prefer_cma else ["forecast"] + ([] if extended else ["cma"])
-    unavailable = False
+    open_unavailable = False
     partial = ()
-    for model in [*models, "met"]:
+    # 只有这个问题优先使用单列 sleet 的预报；WMO 的冻雨或相邻小时的雨雪都不能代替它。
+    for model in (["met", *models] if topic == "有没有雨夹雪" else [*models, "met"]):
         if partial and field and (model == "cma" or model == "met" and field not in MET_FIELDS):
             continue
-        if unavailable and model != "met":
+        if open_unavailable and model != "met":
             continue
         check_search_cancelled(should_stop)
         url = _url(city, model, extended, field, solar=solar)
@@ -453,7 +457,8 @@ async def _hourly(city, days, now, slot, topic, should_stop):
         except SearchCancelled:
             raise
         except (SearchError, httpx.HTTPError, TimeoutError, OSError):
-            unavailable = True
+            # MET 与 Open-Meteo 是不同的主机；前者超时不应跳过后者。
+            open_unavailable = model != "met"
         except (KeyError, IndexError, ValueError, TypeError, AttributeError, RecursionError, OverflowError):
             continue
     return partial

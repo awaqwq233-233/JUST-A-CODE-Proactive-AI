@@ -2,7 +2,7 @@
 
 from operator import ge, gt, le, lt
 
-from .phone_weather_detail import _morning_evening, _precise_temperature
+from .phone_weather_detail import _metric, _morning_evening, _precise_temperature, extra_field
 
 
 _COMPARE = {"至少": ge, "超过": gt, "低于": lt, "至多": le}
@@ -69,12 +69,195 @@ def _wind(report, unit):
     return f"{prefix}每小时{report.wind:g}公里"
 
 
+def _compare(slots, readings):
+    """只比较指定的两个时刻，或者各自时段逐时降水概率的最大值。缺测不按零计算。"""
+    from .phone_weather import slot_bounds
+
+    names = slots.slot.split("和")
+    chance = "概率" in slots.topic
+    values, spoken = [], []
+    for name in names:
+        hours = range(*slot_bounds(name))
+        rows = [readings[h] for h in hours if h in readings]
+        if len(rows) != len(hours) or chance and any(r.chance is None for r in rows):
+            spoken.append(name + "预报不完整")
+            continue
+        value = round(max(r.chance for r in rows) if chance else rows[0].temp, 1)
+        values.append(value)
+        spoken.append(name + (f"{value:g}%" if chance else _precise_temperature(value)))
+    result = ("逐小时最高降水概率，" if chance else "预报气温，") + "，".join(spoken)
+    if len(values) != 2 or not slots.topic.endswith(("高", "低")):
+        return result
+    a, b = values
+    if a == b:
+        return result + "，两者相同"
+    index = int(b > a if slots.topic.endswith("高") else b < a)
+    gap = f"{abs(b - a):g}个百分点" if chance else _precise_temperature(abs(b - a))
+    return result + "，" + names[index] + slots.topic[-1] + gap
+
+
+def _curve(readings):
+    """按时间顺序覆盖首尾两点。较长区间概括方向和极值，不用无序温差猜测升降。"""
+    values = [round(r.temp, 1) for r in readings.values()]
+    hours = list(readings)
+    if len(values) <= 6:
+        return "预报气温，" + "，".join(f"{h}点{_precise_temperature(v)}" for h, v in zip(hours, values))
+    up = any(a < b for a, b in zip(values, values[1:]))
+    down = any(a > b for a, b in zip(values, values[1:]))
+    trend = "有升有降" if up and down else "逐步升高" if up else "逐步降低" if down else "保持不变"
+    return (f"{hours[0]}点预报气温{_precise_temperature(values[0])}，到{hours[-1]}点是{_precise_temperature(values[-1])}"
+            f"，期间{trend}，最低{_precise_temperature(min(values))}，最高{_precise_temperature(max(values))}")
+
+
+def _difference(slots, reports):
+    """逐日极值分别比较。答复说明实际高低方向，不把某一项达标推成整天都达标。"""
+    from .phone_weather import _label
+
+    day, other = reports[::-1] if slots.topic.startswith("后者") else reports
+    lower = "低" in slots.topic
+    results, passed = [], []
+    for name, left, right in (("最高温", day.high, other.high), ("最低温", day.low, other.low)):
+        delta = round(round(left, 1) - round(right, 1), 1)
+        value = ("高" if delta > 0 else "低") + _precise_temperature(abs(delta)) if delta else "持平"
+        results.append(name + value)
+        if _COMPARE[slots.comparison](-delta if lower else delta, slots.value):
+            passed.append(name)
+    state = "两项都达到" if len(passed) == 2 else "只有" + passed[0] + "达到" if passed else "两项都没达到"
+    target = ("降幅" if lower else "升幅") + slots.comparison + _precise_temperature(slots.value)
+    return f"{_label(day)}比{other.day.month}月{other.day.day}日，{'，'.join(results)}，{state}{target}的条件。"
+
+
+def _combined(topic, report):
+    """两项数据只读同一份预报。概率来自逐小时最大值，不能从降水量猜概率。"""
+    from .phone_weather import _temperature, _wind
+
+    basic, detail = topic.removesuffix("各如何").split("和")
+    if basic == "天气":
+        head = report.sky
+    elif basic == "气温":
+        head = basic + _temperature(report.low, report.high)
+    else:
+        head = basic + _precise_temperature(report.high if basic == "最高温" else report.low)
+    if detail == "风速":
+        tail = _wind(report.wind, report.period == "当前预估")
+    elif detail == "降水概率":
+        tail = f"逐时最高降水概率{report.chance}%" if report.chance is not None else "缺少完整的降水概率"
+    else:
+        tail = _metric(extra_field(topic), report.samples) or "缺少完整的体感温度预报"
+    return head + "，" + tail
+
+
+def _weather_changes(report):
+    """只读预报变化的整点。变化过多时保留起末和中间降水提示，避免逐小时长播。"""
+    from .phone_weather import _at
+
+    changes = []
+    for moment, row in report.samples:
+        if not changes or changes[-1][1] != row.sky:
+            changes.append((moment, row.sky))
+    first, start = report.samples[0]
+    last, end = report.samples[-1]
+    tail = ("一直是" if len(changes) == 1 else "") + end.sky
+    middle = [_at(report, t) + "转" + sky for t, sky in changes[1:] if t != last]
+    if len(middle) > 3:
+        # 优先保留几种不同的降水或雾，不把相邻或不同时刻的雨、雪拼成雨夹雪。
+        kinds = {}
+        for t, sky in changes[1:]:
+            if any(k in sky for k in "雨雪雾雷雹") and t != last:
+                kinds.setdefault(sky, _at(report, t) + sky)
+        middle = ["期间多次变化", *list(kinds.values())[:3]]
+    return "，".join([_at(report, first) + start.sky + _precise_temperature(start.temp), *middle,
+                     "到" + _at(report, last) + tail + _precise_temperature(end.temp)])
+
+
+def _day_rain(slots, report, readings):
+    """区分当日降水范围与其中指定时段的天气码。概率、雪和累计降水不能替代雨的时间。"""
+    from .phone_weather import slot_bounds
+
+    period = "接下来" if report.period.endswith("接下来") else "全天"
+    data = [period + f"预计累计降水{report.water:g}毫米"] if report.water is not None else [period + "缺少累计降水量"]
+    if report.chance is not None:
+        data.append(f"逐时最高降水概率{report.chance}%")
+    start, end = slot_bounds(slots.slot)
+    subset = [h for h in readings if start <= h < end]
+    if not subset:
+        data.append(slots.slot + "没有可用预报")
+    else:
+        label = slots.slot + ("剩余时段" if subset[0] > start else "")
+        at = next((h for h in subset if "雨" in readings[h].sky), None)
+        data.append(label + (f"最早{at}点有雨" if at is not None else "预报没标出雨"))
+    return "，".join(data)
+
+
+def _sampled(slots, report):
+    """在正式服务已验证单位的逐时行上再检查时刻、范围和列完整性。不能用泛天气覆盖缺失指标。"""
+    from .phone_weather import _label, _temperature, _wind as wind, slot_bounds
+
+    now = slots.when == "现在"
+    rows = report.samples
+    if (not slots.slot and slots.topic == "有没有雨夹雪" and report.provider == "中国天气网"
+            and report.night and not rows):
+        parts = [name for name, sky in (("白天", report.sky), ("夜间", report.night)) if sky == "雨夹雪"]
+        return _label(report) + ("、".join(parts) + "有雨夹雪预报。" if parts else "的昼夜预报没有直接标出雨夹雪。")
+    if not rows or len(rows) > 24:
+        return ""
+    hours = [(t.date() - report.day).days * 24 + t.hour for t, _ in rows]
+    if now:
+        if report.period != "当前预估" or len(rows) != 1 or not 0 <= hours[0] < 24:
+            return ""
+    else:
+        start, end = slot_bounds(slots.window)
+        if report.period == slots.window + "接下来":
+            start = max(start, hours[0])
+        elif report.period != slots.window:
+            return ""
+        if (hours != list(range(start, end))
+                or any(t.minute or t.second or t.microsecond for t, _ in rows)):
+            return ""
+    base = _label(report)
+    readings = {hour: row for hour, (_, row) in zip(hours, rows)}
+    if slots.topic.endswith("各如何"):
+        return base + "，" + _combined(slots.topic, report) + "。"
+    if slots.topic == "天气怎么变":
+        return base.removesuffix(report.period) + "，" + _weather_changes(report) + "。"
+    if slots.topic == "晴和阴各几小时":
+        clear = sum(row.sky in {"晴", "大部晴"} for _, row in rows)
+        overcast = sum(row.sky == "阴" for _, row in rows)
+        comparison = "两者一样多" if clear == overcast else "晴天较多" if clear > overcast else "阴天较多"
+        return f"{base}，按逐时预报，晴或大部晴{clear}小时，阴{overcast}小时，{comparison}。"
+    if slots.topic == "有没有雨以及全天降水预报":
+        return base.removesuffix(report.period) + "，" + _day_rain(slots, report, readings) + "。"
+    if "和" in slots.slot:
+        return base.removesuffix(report.period) + "，" + _compare(slots, readings) + "。"
+    if slots.topic == "逐时气温怎么变":
+        if report.period != slots.window:
+            return base + "，缺少完整的起止时刻预报。"
+        return base.removesuffix(report.period) + "，" + _curve(readings) + "。"
+    if slots.topic == "有没有雨夹雪":
+        at = next((t.hour for t, row in rows if "雨夹雪" in row.sky), None)
+        if at is not None:
+            return f"{base}，{at}点有雨夹雪预报。"
+        kinds = [name for name in ("雨", "雪") if any(name in r.sky for _, r in rows)]
+        known = "逐时预报有" + "、".join(kinds) if kinds else "预报气温" + _temperature(report.low, report.high)
+        if report.provider == "MET Norway":
+            return base + "，" + known + "，没有直接标出雨夹雪。"
+        return base + "，" + known + "，这个来源没有单列雨夹雪，不能据此判断有无。"
+    detail = _metric(extra_field(slots.topic), rows)
+    if slots.topic == "风向和风力几级":
+        return base + "，" + (detail or "缺少完整的风向预报") + "，" + wind(report.wind, now, scale=True) + "。"
+    return base + "，气温" + _temperature(report.low, report.high) + "，" + (detail or "缺少完整的体感温度预报") + "。"
+
+
 def measured_answer(slots, reports):
     """同一回执的时段、指标、单位和问法对齐。不为新运算额外联网。"""
     from .phone_weather import _label
 
     if slots.calculation == "sky":
         return _sky(slots, reports)
+    if slots.calculation == "samples":
+        return _sampled(slots, reports[0])
+    if slots.calculation == "difference":
+        return _difference(slots, reports)
     parts = []
     for report in reports:
         if slots.calculation == "wind":

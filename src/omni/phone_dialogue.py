@@ -305,7 +305,7 @@ def label_fields(text):
     from .phone_item_intent import separate_model_question
     if separate_model_question(text):
         return ("model",)
-    if (len(key) > 64 or not re.search(r"型号|机型|车型|货号|编号|配色|官方颜色|图|照片|相片|代|哪|款|什么|啥", key)
+    if (len(key) > 64 or not re.search(r"型号|机型|车型|货号|编号|配色|官方颜色|图|照片|相片|代|哪|款|什么|啥|完全一样|一模一样|完全相同", key)
             or reported_speech(text) or assistant_identity(key)):
         return ()
     from .phone_item_intent import contextual_model, inferred_model
