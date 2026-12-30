@@ -826,7 +826,7 @@ class PhoneWork:
         if plan.background:
             queued = self._queue(plan, evidence, stopped, when, turn, follow, verified_table=verified_table)
             if plan.local_read and queued.status == "queued" and not stopped():
-                # 先把城市天气提交给独立调度器。读数故障、前台插话或撤回都不能再撤销已受理的查询。
+                # 仅把公开子句提交给独立调度器。设备读数留在前台，失败或插话均不影响已受理的查询。
                 from src.tools.phone_status import read_requested
                 try:
                     reading = read_requested(*plan.local_read)
@@ -835,7 +835,9 @@ class PhoneWork:
                     self._event("failed", {"code": "phone_status_error", "reason": type(error).__name__})
                     answer = "这次没能读到本机状态。"
                 if not stopped():
-                    return receipt("queued", answer + "天气我在后台查。", public=True)
+                    from src.tools.phone_weather import weather_request
+                    line = "天气我在后台查。" if weather_request(plan.text) else "公开资料我在后台查。"
+                    return receipt("queued", answer + line, public=True)
             return queued
         if plan.kind == "system":
             from src.tools.phone_followups import status_context
@@ -901,7 +903,13 @@ class PhoneWork:
         if plan.kind == "web":
             source["query"] = plan.scope[1]
         if plan.kind == "system":
-            source["field"] = plan.scope[0]
+            from src.brain.agent.phone_jobs import system_report_scope
+            if len(plan.scope) == 1:
+                source["field"] = plan.scope[0]
+            else:
+                source["fields"] = list(plan.scope)
+            if not plan.scope or system_report_scope(source, plan.text) != plan.scope:
+                raise AgentRefused("请单独说明这份报告要读取的电脑指标。")
         manager = self.host.start_tasks()
         if stopped():
             return failure()

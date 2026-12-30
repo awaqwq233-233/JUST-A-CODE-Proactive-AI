@@ -3,6 +3,7 @@
 import re
 import unicodedata
 
+from .phone_measures import spoken_integer as _number, spoken_reading, spoken_report
 from .phone_machine import EXTRA, corrected_metric, local_source, metric
 
 # 前后都可以说“帮我看看”。逐段剥离固定成分，不从句中任意抽取主题。
@@ -88,7 +89,7 @@ _LEARNING = re.compile(r"原理|工作机制|区别|定义|解释|含义|科普|
 _NUM = r"(?:100|[0-9]{1,2}|一?百|[一二两三四五六七八九]?十[一二三四五六七八九]?|[零一二两三四五六七八九])"
 _LIMIT = re.compile(
     r"(?P<ask>还?够不够|够没够|有没有|有没|是否|是不是|到了?没到|超没超|过没过)?"
-    r"(?P<verb>充到|剩下|达到|低于|高于|超过|过(?=半)|少于|多于|至少有?|不到|够|到了?|还?有)?"
+    r"(?P<verb>充到|剩下|达到|低于|高于|不超过|超过|过(?=半)|少于|多于|至少有?|不到|够|到了?|还?有)?"
     rf"(?:百分之(?P<pct>{_NUM})|(?P<symbol>{_NUM})%|(?P<tenth>{_NUM})成(?P<extra>半)?|(?P<half>半成|一半|(?<=过)半))"
     r"(?:的?电量?)?(?P<end>了吗|了没(?:有)?|吗|没(?:有)?|呢)?[呀啊啦嘛]?$"
 )
@@ -189,17 +190,6 @@ _FIT_FIRST = re.compile(
 _FIT_LAST = re.compile(
     rf"(?P<volume>.+?)(?:放得下|容得下|放下?|存得下|存下?|装下|装得下|剩|有|够)(?:一个|个|一份)?"
     rf"(?P<size>{_SIZE})(?:的?(?:文件|视频|照片|数据|压缩包))?(?P<ask>吗|么|没|没有)?")
-
-
-def _number(value):
-    """只读整数百分数和口语里的成数。百分数不接受小数点被删除后的错误值。"""
-    if value in {"一百", "百"}:
-        return 100
-    digits = value.translate(str.maketrans("零一二两三四五六七八九", "01223456789"))
-    if "十" not in digits:
-        return int(digits)
-    high, _, low = digits.partition("十")
-    return int(high or 1) * 10 + int(low or 0)
 
 
 def disk_requirement(text):
@@ -510,6 +500,8 @@ def read_fields(key):
     if not isinstance(key, str) or not 2 <= len(key) <= 108:
         return ()
     key = re.sub(r"\s+", "", unicodedata.normalize("NFKC", key)).lower().strip("，,。？！!?；;")
+    if spoken := spoken_reading(key):
+        return spoken.fields
     if re.search(r"\d[,.，]\d", key):
         return ()
     if re.search(r"[，,。？！!?；;]", key):
@@ -560,13 +552,15 @@ def device_context(query):
         return False
     compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", query)).casefold()
     key = re.sub(r"[，,。？！!?、：:]+", "", compact.replace("、", "和"))
-    if _PRIVATE.search(key):
+    if _PRIVATE.search(key) or spoken_report(query):
         return True
     # 局部改写不能给本机测量附加公网权限。保留城市时差与通用知识检索。
     if _LEARNING.search(key):
         return False
     bare = re.sub(r"^(?:请你?|帮我|给我|请问|麻烦你?|你能不能|能不能|上网|联网|网上|网页|搜索|搜一下|搜搜|查询|查一下|查下|查查|找一下){0,7}", "", key)
-    if read_fields(bare) or read_fields(key) or reading_clauses(query) or _mixed_measurement(compact):
+    # 公开搜索会抽掉“查一下”。对拟发关键词复原同一动词，防止本来只查本机的字段列表绕开校验。
+    if (read_fields(bare) or read_fields(key) or reading_clauses(query) or _mixed_measurement(compact)
+            or _DEVICE.search(bare) and read_fields("查一下" + bare)):
         return True
     if _DEVICE.search(key) and _ACTIVE.search(key) and re.search(
             r"几|多少|多久|多忙|什么|哪些|哪天|谁|多高|多大|多快|到哪|接入|正连|还在|"

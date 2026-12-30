@@ -82,8 +82,29 @@ func fitField(_ source: String) -> (String, [Int])? {
     return (alias[unit] ?? unit, [Int((number * 1000).rounded()), direction])
 }
 
+/// 每件只认整行印刷量，编码为原单位的千分之一。区间、总量、毛重、营养及带运算符的行不可混入。
+func portionField(_ line: String) -> (String, [Int])? {
+    let text = line.lowercased().trimmingCharacters(in: .whitespaces)
+    let units = ["g":"克","克":"克","kg":"千克","千克":"千克","公斤":"千克",
+                 "lb":"磅","lbs":"磅","磅":"磅","l":"升","升":"升","ml":"毫升","毫升":"毫升"]
+    let pattern = #"^(?:净含量|净重|容量|net wt\.?)? *(0|[1-9][0-9]{0,4})(?:\.([0-9]{1,3}))? *(kg|g|lb|lbs|ml|l|克|千克|公斤|磅|升|毫升)$"#
+    let raw = text as NSString
+    guard let regex = try? NSRegularExpression(pattern: pattern),
+          let match = regex.firstMatch(in: text, range: NSRange(location: 0, length: raw.length)),
+          match.range.length == raw.length,
+          let whole = Int(raw.substring(with: match.range(at: 1))),
+          let name = units[raw.substring(with: match.range(at: 3))] else {
+        let risk = #"[0-9]|合计|总量|总重|毛重|皮重|限重|净含量|热量|营养|剂量|每份|每包|规格|每盒|卡路里|处方|药|total|gross|dose|serving|calorie"#
+        return text.range(of: risk, options: .regularExpression) == nil ? nil : ("ambiguous", [])
+    }
+    let digits = match.range(at: 2)
+    let fraction = digits.location == NSNotFound ? "" : raw.substring(with: digits)
+    guard let part = Int((fraction + "000").prefix(3)), whole > 0 || part > 0 else { return ("ambiguous", []) }
+    return ("portion:" + name, [whole * 1000 + part])
+}
+
 /// 只读取固定尺寸的本机画面。原图和全幅灰度放大图必须分别通过隐私和密度检查。
-func instrumentViews(_ data: Data, schedule: Bool = false, fit: Bool = false) throws -> [[InstrumentMark]] {
+func instrumentViews(_ data: Data, schedule: Bool = false, fit: Bool = false, portions: Bool = false) throws -> [[InstrumentMark]] {
     guard let image = checkedImage(data), image.width == 640, image.height == 480,
           let buffer = CGContext(data: nil, width: 1280, height: 960, bitsPerComponent: 8,
                                  bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)
@@ -93,6 +114,8 @@ func instrumentViews(_ data: Data, schedule: Bool = false, fit: Bool = false) th
     guard let large = buffer.makeImage() else { return [] }
     var views = [[InstrumentMark]]()
     var sources = [image, large, image]
+    var latinUnits = portions
+    if portions { sources = [image, large] }
     if fit {
         // 尺寸图先做原来的两轮整图隐私检查。小字与拉丁单位再用不同分辨率的快速算法核对。
         guard let triple = CGContext(data: nil, width: 1920, height: 1440, bitsPerComponent: 8,
@@ -114,7 +137,8 @@ func instrumentViews(_ data: Data, schedule: Bool = false, fit: Bool = false) th
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = extra || (fit && index >= 2) ? .fast : .accurate
         request.usesLanguageCorrection = false
-        request.recognitionLanguages = ["zh-Hans", "en-US"]
+        // 拉丁单位用另一语言配置再读一遍；汉字单位仍用双语，不能凭单位猜小数点。
+        request.recognitionLanguages = latinUnits && index == 1 ? ["en-US"] : ["zh-Hans", "en-US"]
         request.minimumTextHeight = 0.009
         let faces = VNDetectFaceRectanglesRequest()
         let codes = VNDetectBarcodesRequest()
@@ -125,7 +149,7 @@ func instrumentViews(_ data: Data, schedule: Bool = false, fit: Bool = false) th
         var lines = [String]()
         for item in results {
             guard let hit = item.topCandidates(1).first, hit.string.utf8.count <= 100 else { return [] }
-            let field = fit ? fitField(hit.string) :
+            let field = portions ? portionField(hit.string) : fit ? fitField(hit.string) :
                 (schedule ? scheduleField(hit.string) : instrumentField(hit.string))
             // 只在整行已经解析为年月日时屏蔽日期分隔符，防止 20xx-xx-xx 被当作一段号码。
             // 纯数字、编号、未知字段及其他视图区沿用原有隐私检查，日期还须由客户端复核。
@@ -139,6 +163,9 @@ func instrumentViews(_ data: Data, schedule: Bool = false, fit: Bool = false) th
                 continue
             }
             guard kind != "ambiguous" else { return [] }
+            if portions && hit.string.range(of: #"[a-zA-Z] *$"#, options: .regularExpression) == nil {
+                latinUnits = false
+            }
             let r = item.boundingBox
             let box = [r.minX, 1-r.maxY, r.maxX, 1-r.minY].map { Int(($0 * 1000).rounded()) }
             marks.append(InstrumentMark(kind: kind, values: values, box: box,

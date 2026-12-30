@@ -127,7 +127,9 @@ def status_context(fields, text, sample, now):
         if sample.label.startswith("系统数据卷"):
             question = question.replace("硬盘", "系统盘")
     if field == "memory":
-        if (sample and sample.percent) or re.search("占用率|使用率|百分之|占比|用了几成", text):
+        if sample and sample.label == "物理内存总量":
+            question = "本机内存总量"
+        elif (sample and sample.percent) or re.search("占用率|使用率|百分之|占比|用了几成", text):
             question = "查看本机内存占用率"
         elif re.search("占用|用量|已用|用了|占了|使用情况|用掉|用到|占掉", text):
             question = "本机内存用了多少"

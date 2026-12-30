@@ -212,6 +212,11 @@ def public_topic(query):
     if not safe_query(query) or device_context(query):
         return False
     compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", query))
+    # “个人参观”是入馆类别。只豁免完整的公开场馆预约规则问句，任何个人资料后缀仍不准外发。
+    if "个人" in compact:
+        from src.tools.phone_public import individual_visit
+        if individual_visit(compact):
+            compact = compact.replace("个人", "散客", 1)
     return not (_PRIVATE_TOPIC.search(compact) or required_files(compact))
 
 

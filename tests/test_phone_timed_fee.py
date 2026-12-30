@@ -108,3 +108,25 @@ def test_no_extra_permission_or_unverified_other_scenarios(question):
     """只处理已确认的计时单同图双问，不接操作、假设、转述和其他收费方式。"""
     assert not timed_fee_question(question)
     assert not timed_fee_answer(question, packet())
+
+
+@pytest.mark.parametrize("caption", [
+    "进站是13点48，出站是15点04，前30分钟免费，超出部分每20分钟收2元。",
+    "进场13:48，离场15:04，前半小时免费，按每20分钟2.0元，不满一档按一档计算。",
+    "开始时间为13时48分，结束时间为15时04分。首30分钟不计费，每20分钟2元。",
+])
+def test_reconcile_agreeing_policy_and_clocks(caption):
+    """两个原数描述一致时允许继续运算。不能因首答先读出免时或计价规则就放弃。"""
+    assert reviewed_line(ASK, packet(), caption) == ANSWER
+
+
+@pytest.mark.parametrize("term,new", [
+    ("进站", "出站"), ("进站", "进场"), ("13点48", "14点48"), ("15点04", "15点05"),
+    ("15点04", "次日15点04"), ("30分钟", "40分钟"), ("20分钟", "半小时"), ("2元", "3元"),
+    ("2元", "2元，不足一档免费"), ("2元", "2元，不足10分钟按20分钟算"),
+    ("2元", "2元，另收服务费"), ("2元", "2元，封顶3元"), ("2元", "2元，请扫码付款"),
+])
+def test_disagreement_never_authorizes_calculation(term, new):
+    """拒绝混合方向、精度冲突、未知条款和带付款动作的图片。"""
+    caption = "进站是13点48，出站是15点04，前30分钟免费，超出部分每20分钟收2元。"
+    assert not reviewed_line(ASK, packet(), caption.replace(term, new))

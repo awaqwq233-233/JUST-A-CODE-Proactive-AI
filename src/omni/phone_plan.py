@@ -165,6 +165,10 @@ def _memory_kind(text, key):
         return ""
     from src.memory.longterm.extraction import intent
     kind = intent(text)
+    if kind == "recall" and re.search(r"我(?:想|打算|需要|准备|要|得|打算先|打算自己|自己|想自己)?"
+                                       r"(?:先|再|也|顺便)?记(?:一?下|住|着)", key):
+        # “我想记一下数”说明用户的目的，不能因后面的问号读取私有记忆。
+        return ""
     if kind == "recall" and not re.search(r"我(?:的|叫|姓|是|喜欢|想|不|爱|喝|说|用|要|平时|比较|偏|之前)|"
                                          r"你还记得.{2,}|记忆|偏好|称呼|上次我|之前我|以前我", key):
         return ""
@@ -460,6 +464,13 @@ def plan_turn(text, prior=""):
         from src.brain.agent.weather_document import phone_document_query
         if weather_request(text) or phone_document_query(text) or _forecast_and_read(text):
             intent_key = re.sub(r"要不要|需不需要|用不用|可不可以", "", key)
+    # “预报怎么说”也能问天气。语义分类只改变检查顺序，原句和改写必须能签出同一份预报。
+    from .phone_semantic import suggestion
+    hint = suggestion(original)
+    if "怎么说" in key or hint and hint.topic == "weather":
+        from src.tools.phone_weather import spoken_weather_suggestion
+        if (query := spoken_weather_suggestion(original, hint)) and query != text:
+            return plan_turn(query)
     if _NEGATIVE.search(intent_key):
         if (narrow := re.fullmatch(r"(?:手机|手表|平板)(?:先)?不管((?:我的|我这台|这台)?(?:电脑|笔记本|mac|本机).+)", key)):
             if fields := read_fields(narrow[1]):
@@ -491,6 +502,10 @@ def plan_turn(text, prior=""):
                      r"(?:写的|标的|显示的|印的)(?:付款|支付|转账)(?:条件|要求|说明|日期|期限|金额|方式)"
                      r"(?:是|有)?(?:哪些|什么|多少|几号|哪天)[呢吗呀]?", key) and view_question(text)):
         return None
+    # 只读的“开着多久了”等可能包含动作词。保留原始数字和单位供实际读数作比较。
+    from src.tools.phone_measures import spoken_reading, spoken_report
+    if reading := spoken_reading(text) or spoken_report(text):
+        return Plan("system", text, reading.fields)
     # “在运行的版本或进程”必须由整句状态语法确认，不能放宽启动程序的动作边界。
     if "运行" in key and (scope := read_fields(text)) in {
             ("os_version",), ("process_count",), ("process_memory",), ("process_cpu",)}:
@@ -562,6 +577,12 @@ def plan_turn(text, prior=""):
     # NFKC 会把中文逗号改成英文。校验语义建议只能用原句，不得让标点决定查款还是后台搜索。
     if not produces and (label_fields(original) or text != original and label_fields(text) or product_question(text)):
         return None
+    if not produces and lookup and _VISUAL.search(key) and not _PREVIOUS.search(key):
+        # 专用入口未批准的查款不能因“搜一下”变成后台联网任务。真正的第二步仍经完整任务边界。
+        from .phone_item_intent import standalone_identity
+        from .phone_view_only import local_view_required
+        if local_view_required(original) or standalone_identity(key):
+            return None
     # 先问属性，再单独指定上网去查。只有完整、独立的查询后缀可移到前面。
     if lookup and not produces:
         parts = re.split(r"[,，。?？；;]+", text.strip(" 。?？!！"))
@@ -578,9 +599,21 @@ def plan_turn(text, prior=""):
     forecast = weather_request(text)
     if not forecast and not produces and unclear_period(text):
         return clarification(text, "想查哪一天，从几点到几点的天气？跨夜可以说今晚到明早。")
+    from src.tools.phone_public_query import public_query_guard, public_request
+    if not (produces or forecast or selected_material(key) or _VISUAL.search(key)
+            or _PREVIOUS.search(key) or remote_window(key)):
+        if request := public_request(text, lambda phrase: _system_alias(visual_key(phrase), phrase)):
+            if request.prompt:
+                return clarification(text, request.prompt)
+            return Plan("web", request.task, ("web", request.query), lookup=True, local_read=request.local_read)
     scope = forecast or route_instruction(text)
     if not forecast and scope and scope[0] in {"web", "weather_city"}:
         from src.tools.search_query import weather_query
+        if re.search(r"^(?:请你?|麻烦你?|帮我|替我|给我|你能不能|你能|再){0,4}"
+                     r"(?:翻译|转述|复述|改写|润色|造句|换个说法)|"
+                     r"(?:天气|气象)?预报(?:里|中|上|里面)?(?:曾经?|此前|刚才|还|刚)?"
+                     r"(?:说(?:过|了|的|是)?|提到|表示|称|写着|显示|提及|指出|告诉)", key):
+            return None
         # 屏幕或标识上的文字不是用户要发给搜索引擎的关键词。通过城市、时段校验的天气另走专用请求。
         if re.search(r"(?:[手座]机|屏幕|显示[器屏]|画面|照片|[图标贴]片|图标|卡片|牌子|页面|桌面|纸上)"
                      r".{0,14}(?:显示|标着|写[了的着]|印[的着]|画[的着]|提示|跳出|弹出)", key):
@@ -597,7 +630,7 @@ def plan_turn(text, prior=""):
     selected = selected_material(key)
     if not (forecast or selected or produces or _VISUAL.search(key) or _PREVIOUS.search(key)
             or device_context(text) or remote_window(key)):
-        if query := spoken_research(web_terms(text)):
+        if (query := spoken_research(web_terms(text))) and public_query_guard(query):
             return Plan("web", text, ("web", query), lookup=True)
         if not scope and not lookup:
             from src.tools.phone_public import venue_query
@@ -673,7 +706,7 @@ def plan_turn(text, prior=""):
             return None
         if first == "website" and not explicit_site(key, scope[1]):
             return clarification(text, "请说清要打开的本机应用，或明确说出要访问的网站。")
-        if first == "web" and not forecast and not public_topic(scope[1]):
+        if first == "web" and not forecast and (not public_topic(scope[1]) or not public_query_guard(scope[1])):
             if _MATERIAL.search(key) and re.search(r"[这那][一二两三四五几\d]?[份些张个]|选中|附件|选好的|粘贴|我提供", key):
                 return clarification(text, "材料只在本机处理。请另外告诉我要查的公开关键词。")
             return None

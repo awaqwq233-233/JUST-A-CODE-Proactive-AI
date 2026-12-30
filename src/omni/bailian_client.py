@@ -623,8 +623,9 @@ class _Conversation:
             self.callbacks.on_user_transcript(original_text)
             self.client.count(transcriptions=1)
             self._supersede_before(turn)
+            following = self.interruption.following(item)
             self._discard(turn)
-            self.interruption.decide(action)
+            self.interruption.decide(action, following=following)
             self._pump()
             self.callbacks.on_listen()
             return

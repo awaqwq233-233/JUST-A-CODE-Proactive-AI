@@ -7,7 +7,7 @@ from .phone_address import corrected_query, not_addressed, other_audience
 from .phone_board import board_key
 from .phone_inventory import VISIBLE_UNITS, count_request, count_scope, inventory_command
 from .phone_scene_scope import (delegated_action, directed_observation, layout_question, object_detail,
-                                ordinary_topic, printed_detail, withdraws_observation)
+                                nonvisual_reading, ordinary_topic, printed_detail, withdraws_observation)
 from .phone_schedule import schedule_key, schedule_question
 from .phone_view_only import unsafe_view_request, view_only_question
 
@@ -435,7 +435,8 @@ def reported_speech(text):
         return False
     key = "".join(parts).translate(_VARIANTS)
     # 只有完整的物理换面加只读问句才能消解前半句否定。其他操作、引用和片段均按原样拦截。
-    if other_audience(text, key):
+    from .phone_request import mentioned_only
+    if other_audience(text, key) or mentioned_only(key):
         return True
     if _SIDE_CHANGE.fullmatch(key):
         return False
@@ -647,13 +648,16 @@ def view_question(text):
     key = question_key(text)
     if not key:
         return _reading_only(text)
-    if delegated_action(key) or ordinary_topic(key):
+    if delegated_action(key) or ordinary_topic(key) or nonvisual_reading(key):
         return ""
     if schedule_question(text) or board_key(text) or _VISIBLE_SENTENCE.fullmatch(key) or visible_choice(key):
         return key
     if _NAVIGATION.search(key) or _COLOR_TRANSFER.fullmatch(key):
         return ""
     if layout_question(key) or object_detail(key):
+        return key
+    from .phone_refocus import inferred_observation
+    if inferred_observation(text, key):
         return key
     from .phone_conversion import wants_conversion
     from .phone_ruler import share_question

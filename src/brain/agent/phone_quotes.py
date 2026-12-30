@@ -7,8 +7,10 @@ from urllib.parse import urlsplit
 
 from src.omni.phone_receipt import receipt, spoken_units
 from src.tools import phone_camera_specs
+from src.tools.phone_excerpts import resolve
 from src.tools.phone_research import can_relay, claims_disagree, focus_quote, quote_claim
 from .action_policy import scope
+from .boundary import AgentRefused
 from .phone_delivery import delivery_query, needs_file, public_topic
 
 
@@ -293,6 +295,13 @@ def _candidate(key, text, title, query, meta, *, preview=False, preferred=False)
             return None
         return Quote(key, text, False, preferred, True, query, meta["claim"], _origin(meta))
     narration = ""
+    proof = resolve(query, text, title) if query else None
+    if meta.get("verified_group") and (not proof or proof.claim != meta.get("claim")):
+        return None
+    if proof is not None:
+        if preview or proof.text != text:
+            return None
+        return Quote(key, text, False, preferred, True, query, proof.claim, _origin(meta), proof.derived + text)
     if query:
         if not focus_quote(query, text, title):
             return None
@@ -335,6 +344,14 @@ def _lines(key, row, ranges, query, *, sources):
                     and _covered(field.start, field.start + len(field.source), ranges)):
                 yield Quote(key, field.excerpt, False, False, True, query,
                             phone_camera_specs.claim(field.excerpt), _origin(meta))
+            return
+        # 先核同一份正文的全部条件，再验证每个字的读取范围。不能拿已读的第一句代替未读例外。
+        proof = resolve(query, raw, row.get("title", ""), clipped=bool(meta.get("truncated")))
+        if proof is not None:
+            offset = raw.find(proof.text)
+            if proof.text and offset >= 0 and _covered(offset, offset + len(proof.text), ranges):
+                if quote := _candidate(key, proof.text, row.get("title", ""), query, meta):
+                    yield quote
             return
         cutoff = len(raw.rstrip()) if meta.get("truncated") else None
         for start, end, text in _sentences(raw):
@@ -460,6 +477,33 @@ def select_quote(tools, citations, answer=""):
         if line:
             return line, [key]
     return "", []
+
+
+def grounded_arguments(tools, args):
+    """仅同页结构化公开直答在交付前重算，报告与口语共用相同的已读、引用和分歧检查。"""
+    source = tools.record.get("source", {})
+    if (args.get("status") not in {"completed", "partial"} or source.get("job") != "web"
+            or not source.get("query") or not public_lookup(tools)):
+        return args
+    cited = [part.strip() for part in args.get("citations", "").split(",") if part.strip()]
+    for key in cited:
+        row = tools.materials.sources.get(key)
+        if not row:
+            continue
+        meta = row["provenance"]
+        if meta.get("kind") == "web":
+            if not any(item.get("verified_group") for item in meta.get("results", ())):
+                continue
+        elif meta.get("kind") == "web_page":
+            if resolve(source["query"], row["text"], row.get("title", ""), clipped=bool(meta.get("truncated"))) is None:
+                continue
+        else:
+            continue
+        answer, selected = select_quote(tools, cited)
+        if not answer or not selected:
+            raise AgentRefused("请先完整核对并引用原问对应的正文和适用条件")
+        return {**args, "answer": answer}
+    return args
 
 
 def public_summary(tools):

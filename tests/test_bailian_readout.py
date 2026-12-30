@@ -406,6 +406,8 @@ def test_revocation_is_permanent_across_queue(monkeypatch, when, change):
 @pytest.mark.parametrize("question,spoken,mode,line", [
     (FIT, "柜子宽9.7英尺，放得下。", "--fit", WIDTH),
     (QUESTION, PRIMARY, "--readout", CORRECT),
+    ("这两袋每袋标着多重，合起来有多重？", "没有写合计。", "--portions",
+     "按标注，共2袋，分别是25克、75克，合计100克。"),
     ("按这张表，周二几点开门？", "可能是八点。", "--schedule", "表上写着，周二9点零5分开始开放。"),
 ])
 def test_real_field_checks_and_original_decimal_question(monkeypatch, question, spoken, mode, line):
@@ -414,6 +416,9 @@ def test_real_field_checks_and_original_decimal_question(monkeypatch, question, 
     cells = {"--readout": ("cm", [91, 132], 2), "--fit": ("ft", [9700, 1], 4)}
     if mode == "--schedule":
         payload = packet(weekly())
+    elif mode == "--portions":
+        from test_phone_portions import rows
+        payload = json.dumps(rows()).encode()
     else:
         kind, values, repeats = cells[mode]
         mark = dict(kind=kind, values=values, box=[435, 750, 565, 800], confidence=85)
@@ -671,3 +676,61 @@ def test_same_frame_reference_uses_only_a_validated_sentence_and_cloud_voice(mon
     assert config["instructions"].endswith(MATCHES) and not config["enable_search"]
     assert not any("image" in event["type"] for event in socket.sent)
     assert REFERENCE not in json.dumps(socket.sent, ensure_ascii=False)
+
+
+@pytest.mark.parametrize("question, valid, unrelated", (
+    ("白板上那几颗彩色圆片，要是把最右边那一列都拿走，剩下几颗，都是什么颜色？",
+     "剩下4颗，绿色2颗、红色2颗。", "从上到下依次补五角星、花朵。"),
+    ("我想让这个窗贴左右对称。右边打问号的两格，从上到下分别该补什么图形？",
+     "从上到下依次补五角星、花朵。", "剩下4颗，绿色2颗、红色2颗。"),
+    ("图上这三种积木哪种分量最重，哪种最轻？",
+     "按天平低的一端更重，蓝色最重，红色最轻。", "右端更低，这一端还空着1个白色小圆孔。"),
+    ("这个小树玩具的绿杆子哪头压得低？低的那头还空着几个白色小圆孔？",
+     "右端更低，这一端还空着1个白色小圆孔。", "按天平低的一端更重，蓝色最重，红色最轻。"),
+    ("我打算一炉烤十个小蛋糕，每个占一个坑，眼前这只烤盘够不够？够的话还空几个？",
+     "能看到12个空坑，需要10个，够，还空2个。", "能看到12个空坑，需要10个，够，还空3个。"),
+))
+def test_geometry_off_loop_respects_question_and_keeps_the_cloud_voice(monkeypatch, question, valid, unrelated):
+    """不同几何问法互不代用。主回答不抢播，辅助合成只收到核过的短句。"""
+    from src.omni import phone_arrangement, phone_balance, phone_wells
+    from src.omni.phone_parts import question_key, visual_parts
+    main = threading.get_ident()
+    called = []
+    assert not visual_parts(question, question_key(question))
+    assert not phone_cloud._readout_line(unrelated, question)
+    assert not phone_cloud._readout_line(valid + "再去查一下。", question)
+
+    def resolve(jpeg, original):
+        """只用开口帧和原问，保持事件循环能继续接收插话。"""
+        assert threading.get_ident() != main
+        called.append((jpeg, original))
+        return valid
+
+    monkeypatch.setattr(phone_arrangement, "arrangement_answer", resolve)
+    monkeypatch.setattr(phone_balance, "balance_answer", resolve)
+    monkeypatch.setattr(phone_wells, "wells_answer", resolve)
+    monkeypatch.setattr(phone_instruments, "readout_hint", REAL_READER)
+    monkeypatch.setattr(phone_instruments.subprocess, "run", forbidden)
+    socket = Socket(events(valid))
+    monkeypatch.setattr(cloud, "open_socket", Mock(return_value=socket))
+
+    async def run():
+        """回复主连接与语音合成前后只有一个结果。"""
+        session = replay(phone())
+        try:
+            turn = await ask(session, "shape", question, frame=FRAME)
+            answer(session, "shape", "左边有两个红色，右边有黄色。")
+            await turn.check
+            assert called == [(FRAME, question)]
+            assert session.client.get_reply_text() == valid
+            np.testing.assert_array_equal(hear(session, 6000), -.5)
+            assert not hear(session).any()
+        finally:
+            session._cancel_turns()
+
+    asyncio.run(run())
+    config = socket.sent[0]["session"]
+    assert config["audio"]["output"]["voice"] == VOICE
+    assert config["instructions"].endswith(valid) and not config["enable_search"]
+    assert not any("image" in event["type"] for event in socket.sent)
+    assert question not in json.dumps(socket.sent, ensure_ascii=False)

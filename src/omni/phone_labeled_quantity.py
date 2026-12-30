@@ -311,3 +311,46 @@ def labeled_answer(question, first, second="", *, answer="", allow_partial=False
         if any(r.total is not None and r.total != total for r in observations):
             return conflict
         return f"按标注，共{count}{group.member}，每{group.member}{amount.normalize():f}{unit}，合计{total.normalize():f}{unit}。"
+
+
+def portion_count(question):
+    """只有明确问这批物品的单件标记和合计才复核。避免把包装层级、营养表或假设数量套入画面。"""
+    group = _request(question)
+    if (not group or group.topic not in {"重量", "容量"} or not group.marked
+            or not 2 <= group.count <= 6 or group.each is not None
+            or re.search("照片以外|网上|说明书|清单|菜单|账单|收据|药|针剂|营养|剂量|货架价", question)):
+        return 0
+    return group.count
+
+
+def labeled_total(question, unit, readings, caption=""):
+    """逐件累加同一单位的实读量。输出按量值排序，不暗示用户未询问的左右位置。"""
+    count = portion_count(question)
+    if (not count or caption == LABEL_CONFLICT or type(readings) not in (list, tuple) or len(readings) != count
+            or any(type(n) is not int or not 1 <= n < 100000000 for n in readings)):
+        return ""
+    group = _request(question)
+    expected = group.units or (_MASS if group.topic == "重量" else _VOLUME)
+    if unit not in expected or unit == "毫克":
+        return ""
+    amounts = [Decimal(n).scaleb(-3).normalize() for n in sorted(readings)]
+    if len(set(readings)) == 1:
+        line = f"共{count}{group.member}，每{group.member}标注{amounts[0]:f}{unit}"
+        result = labeled_answer(question, line)
+    else:
+        details = "、".join(f"{value:f}{unit}" for value in amounts)
+        result = f"按标注，共{count}{group.member}，分别是{details}，合计{sum(amounts):f}{unit}。"
+    # 一条已可独立核算的答句若与同帧图像存在冲突，保留原有复核流程。
+    prior = labeled_answer(question, caption) if caption else ""
+    return result if len(result) <= 88 and (not prior or prior == result) else ""
+
+
+def valid_labeled_total(text, question):
+    """复读只允许从本轮件数和单件读数完全重建的短答，禁止模型或截图补填其它句子。"""
+    if type(text) is not str or not 1 <= len(text) <= 88 or not (count := portion_count(question)):
+        return False
+    parts = re.findall(r"([0-9]{1,5}(?:\.[0-9]{1,3})?)(千克|克|磅|升|毫升)", text.partition("，合计")[0])
+    if len(parts) not in (1, count):
+        return False
+    readings = [int(Decimal(n).scaleb(3)) for n, _ in parts]
+    return text == labeled_total(question, parts[0][1], readings * count if len(readings) == 1 else readings)

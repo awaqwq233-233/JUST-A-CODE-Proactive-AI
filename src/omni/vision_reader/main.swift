@@ -65,6 +65,10 @@ if compare || resize {
 }
 guard input.count <= 512 * 1024, input.starts(with: [0xff, 0xd8]) else { exit(2) }
 do {
+    if CommandLine.arguments.dropFirst().elementsEqual(["--portions"]) {
+        FileHandle.standardOutput.write(try JSONEncoder().encode(instrumentViews(input, portions: true)))
+        exit(0)
+    }
     if CommandLine.arguments.dropFirst().elementsEqual(["--dial"]) {
         FileHandle.standardOutput.write(try JSONEncoder().encode(dialViews(input)))
         exit(0)
@@ -86,6 +90,10 @@ do {
     }
     var reading = try inspect(input, latin: false)
     if probe {
+        guard portionField("8LB")?.1 == [8000], portionField("净含量 0.375 千克")?.1 == [375],
+              portionField("毛重 4kg")?.0 == "ambiguous", portionField("25g×2")?.0 == "ambiguous",
+              portionField("10.0 kg")?.0 == "portion:千克", portionField("1 5ml")?.0 == "ambiguous",
+              portionField("1mg")?.0 == "ambiguous", portionField("3.0")?.0 == "ambiguous" else { exit(4) }
         guard routeSelfTest(), chartSelfTest(), dialSelfTest(), fitField("宽 1.35 米")?.1 == [1350, 1], fitField("3.5in")?.0 == "in",
               fitField("指令22ft") == nil, fitField("22") == nil else { exit(4) }
         guard lightField("台灯")?.0 == "lamp:台灯", lightField("OFF")?.0 == "off",

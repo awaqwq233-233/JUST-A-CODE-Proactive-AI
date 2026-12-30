@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 
+from .phone_measures import scoped_reading, uptime_wording
 from .phone_readings import DEVICE_FIELDS, PROCESS_FIELDS, disk_rate, disk_requirement, percentage_limit, reading_clauses
 from .system_info import get_system_info
 
@@ -74,6 +75,8 @@ def sample(field, question, reading):
     """从本次实际证据重建可比较的聚合读数。来源缺失时不从播报字符串或模型补值。"""
     if reading.status != "completed":
         return None
+    if request := scoped_reading((field,), question):
+        question = request.clause(field)
     raw = reading.evidence
     if field == "cpu" and (idle := _cpu_idle(raw)) is not None:
         if _IDLE.search(question):
@@ -94,11 +97,16 @@ def sample(field, question, reading):
         total, available, free = pages
         if _RATE.search(question) or percentage_limit(question)[1] is not None:
             return Sample(field, "含缓存的内存占用约", round(100 * (total - free) / total, 1), True)
+        if question == "本机内存总量":
+            return Sample(field, "物理内存总量", total)
         if _USED.search(question):
             return Sample(field, "含缓存的内存占用", total - free)
         if "空闲" in question:
             return Sample(field, "空闲内存", free)
         return Sample(field, "估算可用内存", available)
+    if field == "disk" and (size := re.fullmatch(r"磁盘总字节数 ([1-9]\d{0,19})", raw)):
+        title = "系统数据卷" if _STARTUP.search(question) else "数据盘"
+        return Sample(field, title + "总容量", int(size[1]) / 1024**3)
     if field == "disk" and (disk := _disk_values(raw)):
         total, used, free = disk
         title = "系统数据卷" if _STARTUP.search(question) else "数据盘"
@@ -222,7 +230,8 @@ def _memory_summary(raw, question):
             relation = "约" if limit is None else ""
             return f"物理内存占用{relation}{_checked_percent(rate, limit, 1)}，含缓存，{usable}"
         if _USED.search(question):
-            return f"内存共{total:g}G，已占用{_spoken_size(total - free)}，含缓存，{usable}"
+            share = f"，约占百分之{round(100 * (total - free) / total, 1):g}" if "占用情况" in question else ""
+            return f"内存共{total:g}G，已占用{_spoken_size(total - free)}，含缓存{share}，{usable}"
         return f"物理内存共{total:g}G，{usable}，其中空闲{_spoken_size(free)}"
     # 旧平台仍可返回 top 的空闲量，但不能把它当成可用量。
     note = "，暂时无法估算可用量" if _AVAILABLE.search(question) else ""
@@ -322,36 +331,55 @@ def _disk_answer(question):
         title += "可用比例" if mode == "free" else "已用比例"
         amount = _checked_percent(fraction, limit, 1)
         message = f"{title}{'约' if limit is None else ''}{amount}，可用{_spoken_size(free / 1024**3)}。"
+    elif _TOTAL_DISK.search(question) and not (_AVAILABLE.search(question) or _USED.search(question)):
+        return Reading(f"{title}总容量{_spoken_size(total / 1024**3)}。", f"磁盘总字节数 {total}", "completed")
     else:
         return reading
     return Reading(message, reading.evidence, "completed")
 
 
-def _boot():
+def _boot(request=None):
     """读取 macOS 内核的本次开机时间，按同一时区计算持续时间，不读取登录用户或历史记录。"""
     try:
         if platform.system() != "Darwin":
             raise ValueError("当前平台没有对应的开机时钟")
         data = subprocess.run(["/usr/sbin/sysctl", "-n", "kern.boottime"], timeout=2, capture_output=True,
                               text=True, check=True, encoding="utf-8", errors="replace").stdout
-        stamp = re.match(r"^\s*\{\s*sec\s*=\s*(\d{9,11})\s*,", data)
+        stamp = re.match(r"^\s*\{\s*sec\s*=\s*(\d{9,11})\s*,\s*usec\s*=\s*(\d{1,6})\s*\}", data)
         now = datetime.now().timestamp()
         if not stamp or not 946684800 <= int(stamp[1]) <= now:
             raise ValueError("无效开机时间")
-        since = int(stamp[1])
+        since = int(stamp[1]) + int(stamp[2]) / 1_000_000
+        if since > now:
+            raise ValueError("开机时间晚于采样时刻")
         boot = datetime.fromtimestamp(since)
-        days, mins = divmod(int((now - since) // 60), 1440)
+        elapsed = uptime_wording(now - since, request)
     except (ValueError, OSError, OverflowError, subprocess.SubprocessError):
         return Reading("我没读到这台电脑的开机时间。", "", "no_answer")
-    elapsed = (f"{days}天" if days else "") + (f"{mins // 60}小时" if mins >= 60 else "")
-    elapsed += f"{mins % 60}分钟" if mins % 60 else "" if elapsed else "不到一分钟"
     calendar = (f"{boot.year}年" if datetime.fromtimestamp(now).year != boot.year else "") + f"{boot.month}月{boot.day}日"
     time = f"{boot.hour}点" + (f"{boot.minute}分" if boot.minute else "整")
     return Reading(f"本机在{calendar}{time}开机，到现在{elapsed}。", f"开机时间 {boot.isoformat()}", "completed")
 
 
+def _evidence(field, raw, answer, supply):
+    """限定单项报告与追问所用的依据。只留通过校验的数字和枚举，不保留系统输出里的额外行。"""
+    if field == "all":
+        return raw
+    if field == "cpu" and (idle := _cpu_idle(raw)) is not None:
+        return f"CPU usage: {idle:g}% idle"
+    if field == "memory" and _memory_estimate(raw):
+        return _PAGES.search(raw)[0]
+    if field == "battery" and (battery := _BATTERY.search(raw)) and int(battery[1]) <= 100:
+        sources = re.findall(r"^供电来源：(外接电源|电池)$", raw, re.M) if supply else ()
+        return battery[0] + ("\n供电来源：" + sources[0] if len(sources) == 1 else "")
+    return answer
+
+
 def read_status(field, question="", *, local_process=False):
     """按字段读取当前主机，仅缺项时说明缺了哪项，不把局部失败扩大为整句失败。"""
+    request = scoped_reading((field,), question, require_match=True)
+    if request:
+        question = request.clause(field)
     if field in DEVICE_FIELDS:
         from .phone_device import read_device
         warnings = field == "thermal" and bool(re.search("警告|提示|告警|警报|降频|限频|性能限制", question))
@@ -360,7 +388,7 @@ def read_status(field, question="", *, local_process=False):
     if field == "disk":
         return _disk_answer(question)
     if field == "boot":
-        return _boot()
+        return _boot(request) if request and (request.unit or request.bound) else _boot()
     if field == "battery" and _DURATION.search(question):
         return _runtime(get_system_info({"info_type": field, "estimate": True}), question)
     if field == "all" and re.search(r"卡|慢", question):
@@ -395,11 +423,15 @@ def read_status(field, question="", *, local_process=False):
         if charging and battery[2] in {None, "已接入电源"}:
             parts.append("系统没有说明是否正在充电")
             status = "partial"
-    if field == "memory" and parts and _AVAILABLE.search(question) and not _memory_estimate(raw):
+    if (field == "memory" and parts and not _memory_estimate(raw)
+            and (_AVAILABLE.search(question) or _RATE.search(question) or "内存总量" in question)):
+        status = "partial"
+    if field == "cpu" and parts and _cpu_idle(raw) is None and re.search("占|空闲|使用率|百分之|几成", question):
         status = "partial"
     if missing:
         parts.append("暂时读不到这台电脑的" + "和".join(missing))
-    return Reading("。".join(parts) + "。", raw, status)
+    answer = "。".join(parts) + "。"
+    return Reading(answer, _evidence(field, raw, answer, supply), status)
 
 
 def read_requested(fields, question="", *, local_process=False):
@@ -411,7 +443,8 @@ def read_requested(fields, question="", *, local_process=False):
     choices = {"cpu", "memory", "time", "battery", "disk", "boot"} | (DEVICE_FIELDS - PROCESS_FIELDS)
     if not 2 <= len(fields) <= 3 or len(set(fields)) != len(fields) or not set(fields) <= choices:
         raise ValueError("无法识别所需的系统读数")
-    parts = reading_clauses(question)
+    request = scoped_reading(fields, question, require_match=True)
+    parts = dict(zip(request.fields, request.clauses)) if request else reading_clauses(question)
     if tuple(parts) != tuple(fields):
         # 旧请求没有可靠子句边界时按各字段默认口径读取，不得把别项的阈值、空闲、时长串给它。
         parts = {}

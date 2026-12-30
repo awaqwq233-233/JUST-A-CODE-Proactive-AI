@@ -9,13 +9,13 @@ from src.brain.model_config import CLOUD_MODELS, LOCAL_MODELS
 from src.tools.phone_readings import device_context
 from src.tools.phone_research import research_public as research, safe_query
 from src.tools.search_period import absolute_query, bound_query, period
-from src.tools.phone_status import read_status
+from src.tools.phone_status import read_requested, read_status
 from src.tools.phone_weather import forecast, weather_request
 from src.tools.web_search import SearchError
 from .action_policy import scope
 from .boundary import AgentRefused
 from .weather_document import phone_document_query
-from .phone_quotes import public_evidence, public_lookup, public_summary, select_quote
+from .phone_quotes import grounded_arguments, public_evidence, public_lookup, public_summary, select_quote
 from .phone_delivery import delivery_query, missing_files, public_topic, required_files
 
 
@@ -347,6 +347,29 @@ def _deliver_view_table(tools):
     return True
 
 
+def system_report_scope(source, question):
+    """多项报告必须能从原请求逐项还原。保留单项旧格式，不允许任务复用时增项或改序。"""
+    from src.tools.phone_measures import spoken_report
+    if (source.get("job") != "system" or source.get("lookup") or source.get("query")
+            or source.get("view_fact") or source.get("memory_refs")):
+        return ()
+    request = spoken_report(question)
+    if "fields" in source:
+        items = source["fields"]
+        if ("field" in source or not isinstance(items, list) or not 2 <= len(items) <= 3
+                or not request or tuple(items) != request.fields):
+            return ()
+        fields = request.fields
+    else:
+        fields = (source.get("field"),)
+        if request and request.fields != fields:
+            return ()
+    allowed = {"time", "battery", "memory", "cpu", "disk", "boot"}
+    if fields == ("all",) or all(type(item) is str and item in allowed for item in fields):
+        return fields
+    return ()
+
+
 def prepare(tools):
     """阶段开始先做确定性查询。通过一次真实来源读取给开放任务提供可继续追查的线索。"""
     if tools.finished is not None:
@@ -356,9 +379,12 @@ def prepare(tools):
     tools.check()
     job = source.get("job")
     if job == "system":
-        field = source["field"]
-        value = read_status(field, tools.task)
-        key = _readout(tools, "system_state", {"kind": field}, value.evidence,
+        fields = system_report_scope(source, tools.task)
+        if not fields:
+            raise AgentRefused("本机报告字段与本次请求不一致")
+        value = read_status(fields[0], tools.task) if len(fields) == 1 else read_requested(fields, tools.task)
+        arguments = {"kind": fields[0]} if len(fields) == 1 else {"fields": list(fields)}
+        key = _readout(tools, "system_state", arguments, value.evidence,
                        {"kind": "system", "retrieved_at": datetime.now().astimezone().isoformat(timespec="seconds")})
         _finish(tools, value.status, value.answer, key, "system")
         return True
@@ -483,7 +509,7 @@ def finish_arguments(tools, args):
             and free_creation(tools) and not missing_files(tools.task, tools.artifacts)):
         args = {**args, "citations": ""}
     validate(tools, args)
-    return args
+    return grounded_arguments(tools, args)
 
 
 def web_fallback(tools):

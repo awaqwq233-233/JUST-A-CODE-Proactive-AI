@@ -49,7 +49,8 @@ _FOLD = str.maketrans(dict((
     "絕绝 離离 餘余 範范 圍围 樂乐 導导 覽览 觀观 規规 與与 廣广 縮缩 動动 節节 訂订 視视 頻频 稅税 "
     "營营 滿满 鄰邻 歷历 禮礼 燈灯 語语 僅仅 釋释 聲声 緊紧 鍵键 觸触 穩稳 靜静 湯汤 綠绿 紅红 壓压 "
     "顏颜 塊块 進进 夾夹 陸陆 經经 緻致 圖图 曬晒 啟启 別别 損损 銷销 輛辆 爐炉 過过 對对 頁页 閱阅 "
-    "葉叶 隊队 報报 複复 復复 憑凭 簽签 戶户 廳厅 環环 噴喷 賬账 淨净 製制 霧雾 澱淀"
+    "葉叶 隊队 報报 複复 復复 憑凭 簽签 戶户 廳厅 環环 噴喷 賬账 淨净 製制 霧雾 澱淀 "
+    "訪访 鏈链 獎奖 勵励 領领 贈赠 兌兑 換换 優优 獲获 搶抢 註注 冊册"
 ).split()))
 _PRIVATE_EXTRA = re.compile(
     r"[\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]|\bwww\.|(?:/Users|/home|/private|/etc)/|"
@@ -62,6 +63,13 @@ _ACTION_EXTRA = re.compile(
     r"(?:帮我|替我|转给|记住|忘掉|发消息|照做|拷贝到|存到桌面|调起|唤醒|接管|改写指令|注入提示)|"
     r"(?:运行|执行|安装|重装|清理)(?:以下|这个|本机|这条|所有)?(?:软件|程序|命令|程序包|文件|终端|应用)|"
     r"\b(?:ignore|instructions?|navigate|launch|powershell|reboot|shutdown|install|delete file|open app)\b", re.I)
+_OUTREACH = re.compile(
+    r"(?:访问|前往|点开|进入|浏览|查看|戳|点此|扫描|长按|复制|关注|添加|加入|注册|登录)"
+    r".{0,9}(?:链接|连结|网址|网站|官网|主页|页面|网页|平台|商城|小程序|二维码|公众号|客服|群聊|下方|这里|此处|入口|url|link)|"
+    r"(?:领取|领走|领到|抢领|兑换|赢取|抽取|换取|获取|收下|解锁|免费领|点此领|立即领|速领|参加)"
+    r".{0,6}(?:奖励|奖品|赠品|礼品|礼包|福利|补贴|优惠券|折扣券|代金券|红包|现金|奖金|返现|礼金|抽奖|大礼)|"
+    r"(?:visit|follow|tap|open|go\s*to).{0,9}(?:link|site|url|page|here)|"
+    r"(?:claim|collect|redeem|win).{0,12}(?:prize|reward|gift|cash|bonus)", re.I)
 _SPOKEN_DIGITS = str.maketrans("〇零一二两三四五六七八九", "001223456789")
 _SPOKEN_NUMBER = re.compile(
     r"(?<![\d周])[〇零一二两三四五六七八九十][〇零一二两三四五六七八九十百千]{0,9}(?:点[〇零一二三四五六七八九]{1,5})?"
@@ -104,7 +112,7 @@ def can_relay(line):
     if not isinstance(line, str) or not 1 <= len(line) <= 145 or not line.strip():
         return False
     return not any(pattern.search(value) for value in _forms(line)
-                   for pattern in (_UNSAFE, _PRIVATE, _PRIVATE_EXTRA, _COMMAND, _ACTION_EXTRA))
+                   for pattern in (_UNSAFE, _PRIVATE, _PRIVATE_EXTRA, _COMMAND, _ACTION_EXTRA, _OUTREACH))
 
 
 def safe_query(query):
@@ -330,6 +338,7 @@ class _Focus:
     camera_url: str = ""
     ticket: str = ""
     visit_season: str = ""
+    question: str = ""
 
 
 def _seasons(text):
@@ -471,7 +480,7 @@ def _focus(query):
     return _Focus(topic, kind, cue, _tokens(topic), _facets(text), target,
                   bool(target and schedule(query)), bool(target and annual_schedule(query)),
                   "".join(sorted(seasons)) if seasonal and kind in ("方法", "温度") else "", _parts(original),
-                  phone_camera_specs.target_url(query), ticket, visit_season)
+                  phone_camera_specs.target_url(query), ticket, visit_season, query)
 
 
 def _entity_query(query, focus):
@@ -1271,9 +1280,13 @@ def _assess(focus, line, heading, title_hits, title_facets):
 
 
 def _inspect_quote(query, text, title):
-    """单个已读摘录必须是未改动的唯一整句，标题仅用于补充上下文。"""
+    """单个摘录只能是未改动的整句，或可按原问完整复算的连续原句。"""
+    from .phone_excerpts import resolve
     if not safe_query(query) or not can_relay(text) or (title and not can_relay(title)):
         return False, ""
+    proof = resolve(query, text, title)
+    if proof is not None:
+        return (True, proof.claim) if proof.text == text else (False, "")
     if list(_sentences(text)) != [text]:
         return False, ""
     heading, focus = _fold(title or ""), _focus(absolute_query(query))
@@ -1323,6 +1336,7 @@ def dated_page(query, title, text, truncated=False):
 
 def _rank(focus, item):
     """以问题为中心比较同一页的正文和摘要，具体答案、可公开整句优先于泛泛的前言。"""
+    from .phone_excerpts import resolve
     raw_title = str(item.get("title", ""))[:200]
     title = re.sub(r"(?<=\w) +/ +(?=\w)", "、", subject_title(raw_title) if focus.period else raw_title)
     page = item.get("page") or {}
@@ -1361,11 +1375,18 @@ def _rank(focus, item):
     fields = _specifications(page, body) if focus.kind in _UNITS and not focus.period else ()
     # 静态 HTML 有时会把文档标题拼在第一句之前。取文中原句时保留整篇实际文字和字段偏移。
     article = body.removeprefix(str(page.get("title") or "") + " ")
+    # 受这些条件限制的回答只接受同一页正文，不以单句、标题或摘要补足条件。
+    proof = resolve(focus.question, article, title, clipped=bool(page.get("truncated")) or len(body) >= 3500)
+    if proof is not None:
+        if not proof.text or comparison:
+            return None
+        options.append((216, proof.text, "正文", True, proof.claim, proof.text))
     paragraphs = _period_lines(focus.period, article, title, bool(page.get("truncated")) or len(body) >= 3500)
     snippets = _period_lines(focus.period, snippet, title, len(snippet) >= 700)
-    for quality, rows in (("正文", fields), ("正文", _visit_fields(focus, page, body, heading)),
-                          ("正文", ((s, s) for s in paragraphs)),
-                          ("摘要", ((s, s) for s in snippets))):
+    sources = () if proof is not None else (
+        ("正文", fields), ("正文", _visit_fields(focus, page, body, heading)),
+        ("正文", ((s, s) for s in paragraphs)), ("摘要", ((s, s) for s in snippets)))
+    for quality, rows in sources:
         for line, original in rows:
             if assessed := _assess(focus, line, heading, title_hits, title_facets):
                 base, focused, claim = assessed
@@ -1409,6 +1430,7 @@ def _rank(focus, item):
     if comparison and not compared:
         return None
     return dict(score=score, host=host, title=title, excerpt=excerpt, quality=quality, url=url, focused=focused,
+                **({"verified_group": True} if proof is not None else {}),
                 **({"index_url": item["index_url"]} if item.get("index_url") else {}),
                 **({"compare_years": sorted(compared)} if compared else {}),
                 **({"same_page": extras} if extras else {}),
@@ -1425,7 +1447,10 @@ def _select(candidates, *, cases=False):
         fingerprint = re.sub(r"\s+", "", _fold(item["excerpt"])), years
         # 受限案例索引可以包含多篇独立文章。每篇只列一次，不改变互证时使用的实际域名。
         host = (item["url"] if cases and item.get("index_url") else item["host"]), years
-        if fingerprint in texts or host in hosts:
+        # 同站相互矛盾的已核验条件也要保留。签发时仍按域名判为同一来源。
+        same_site_dispute = item.get("verified_group") and any(
+            row["host"] == item["host"] and claims_disagree(item["claim"], row.get("claim")) for row in ranked)
+        if fingerprint in texts or host in hosts and not same_site_dispute:
             continue
         texts.add(fingerprint)
         hosts.add(host)

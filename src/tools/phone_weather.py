@@ -9,6 +9,7 @@ from zoneinfo import ZoneInfo
 from .phone_weather_detail import DETAIL_TOPIC, FREEZING, RAIN_END, RAIN_RANK, TEMP_RANK, detail_answer
 from .phone_weather_language import (OVERRIDE_MARKER, REPLACEMENT, RETRACTION, TRANSFER, isolated_request,
                                      spoken_conditions, spoken_periods)
+from .phone_weather_slots import FORECAST_SUFFIX, Slots, parse_slots
 from .province_forecast import PROVINCES
 from .search_query import ACTION, PREFIX, normalized_query
 from .weather_places import REGIONS, WORLD
@@ -53,6 +54,7 @@ class _Request:
     when: str
     slot: str
     topic: str
+    calculation: Slots | None = None
 
 
 # 同一地点的全称、简称共用坐标，不用模糊匹配，也不从语音识别结果猜同音字。
@@ -449,7 +451,7 @@ def _spoken_forecast(query):
     return query
 
 
-def _parse(text):
+def _existing_request(text):
     """只消费完整问句；去掉日期和动作后必须仅剩已知地名或待澄清的地区。"""
     if not isinstance(text, str) or not 1 <= len(text) <= 96 or re.search(r"[\x00-\x1f\x7f]", text):
         return None
@@ -501,6 +503,9 @@ def _parse(text):
     if not (span := _period(where)):
         return None
     where, when, slot = span
+    if (re.search("湿度|云量|紫外线|能见度|风向", topic) and re.search("几度|多少度", topic)
+            or when in {"当前", "现在", "此时", "此刻"} and re.search("最高|最低", topic) and not slot):
+        return None
     if question.re in {_ADVICE, _TRIP_SKY}:
         where = re.sub(r"^我(?:想|要|打算|计划|准备)?(?=在|去|到|$)", "", where)
     where = re.sub(r"^(?:在|去|到)(?=..)", "", where).rstrip("的,")
@@ -529,6 +534,39 @@ def _parse(text):
     return _Request(query, where, when, slot, topic)
 
 
+def _composed_request(text):
+    """把组合语义编回可重放的天气请求；通用话题分类器不能增加任何授权。"""
+    slots = parse_slots(text)
+    if not slots:
+        return None
+    if not slots.calculation:
+        standard = _existing_request(slots.query)
+        if standard and (standard.place, standard.when, standard.slot) == (slots.place, slots.when, slots.slot):
+            return standard
+    elif parse_slots(slots.query) == slots and not _existing_request(slots.query):
+        return _Request(slots.query, slots.place, slots.when, slots.slot, slots.topic, slots)
+    return None
+
+
+def _parse(text):
+    """继续保留旧查询契约，只在原有语法不能完成解释时运行可组合的词法和语义约束。"""
+    return _existing_request(text) or _composed_request(text)
+
+
+def spoken_weather_suggestion(text, proposal=None):
+    """同源话题或明确的预报后缀可优先解析。任何建议都不能绕开原句与规范串双重校验。"""
+    if not isinstance(text, str) or not 4 <= len(text) <= 96:
+        return ""
+    if proposal is not None and getattr(proposal, "source", "") != text:
+        return ""
+    if not FORECAST_SUFFIX.search(text) and getattr(proposal, "topic", "") != "weather":
+        return ""
+    if not (request := _composed_request(text)):
+        return ""
+    verified = ("web", request.query)
+    return request.query if weather_request(text) == weather_request(request.query) == verified else ""
+
+
 def weather_request(text: str) -> tuple[str, ...] | None:
     """在语音路由热路径只做本地语法识别，不查网、不读时区文件、不初始化模型。"""
     request = _parse(text)
@@ -543,6 +581,8 @@ def spoken_weather_override(text: str) -> str:
             or re.search(r"[\x00-\x1f\x7f“”‘’「」『』\x22\x60<>]", text)):
         return ""
     query = normalized_query(text).translate(_SIMPLIFIED).replace(" ", "")
+    if "不对" in query and (request := _composed_request(query)):
+        return request.query
     if fragment := isolated_request(query):
         candidate = _parse(fragment)
         name = candidate.place if candidate else ""
@@ -888,6 +928,9 @@ def _pair(request, reports):
 
 def _voice(request, reports):
     """将数值与已知天气类型组成短句，不让远端字段成为可播报的自由文本。"""
+    if request.calculation:
+        from .phone_weather_values import measured_answer
+        return measured_answer(request.calculation, reports)
     if _PAIR.fullmatch(request.topic) and len(reports) == 2 and not TEMP_RANK.fullmatch(request.topic):
         return _pair(request, reports)
     if answer := detail_answer(request, reports):
@@ -941,6 +984,9 @@ def _voice(request, reports):
             continue
         temperature = _temperature(report.low, report.high)
         phrase = f"{_label(report)}{report.sky}，{temperature}"
+        if report.samples and request.topic in {"有没有雨", "有没有雪"} and not any(
+                request.topic[-1] in row.sky for _, row in report.samples):
+            phrase += f"，预报没有{request.topic[-1]}"
         if "风" in request.topic:
             phrase += "，" + _wind(report.wind, report.period == "当前预估", scale=True)
         elif single and report.period != "当前预估":

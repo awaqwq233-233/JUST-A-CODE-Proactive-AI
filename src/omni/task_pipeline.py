@@ -943,10 +943,10 @@ class TaskPipeline:
                 return None
             return self.interruption.offer(guard)
 
-    def _phone_control(self, action):
+    def _phone_control(self, action, *, following=()):
         """恢复已生成的声音；尚未生成的本机对话只在确认后复用原开口图重发。"""
         held, self._shelved_question = self._shelved_question, None
-        self.interruption.decide(action)
+        self.interruption.decide(action, following=following)
         self.response_policy = "block"
         self.visual_intent = self.greeting = None
         if held and action == "resume":
@@ -955,6 +955,8 @@ class TaskPipeline:
                 guard.set()
                 self._response_started(candidate_frame=opening)
                 self.response_guard.view_time = guard.view_time
+                # 尚未领取的任务由新游标接手，后一句的冻结权也要一起交接。
+                self.interruption.hold_resume(self.response_guard, following)
                 with bind_intent(guard.intent):
                     self._activate_phone(text, resumed=subject, plan=guard.work_plan)
 
@@ -999,14 +1001,16 @@ class TaskPipeline:
                 self._response_started(candidate_frame=None)
                 self._activate_phone(text, plan=plan)
                 return
-            if self._phone_candidates[utterance.response_sequence] is _CONTROL_ONLY and not action:
+            if (self._phone_candidates[utterance.response_sequence] is _CONTROL_ONLY
+                    and not action and active != "decline"):
                 self._resolve_candidate(utterance.response_sequence, False)
                 return
             if action and not stale and not stop:
+                following = self.interruption.following(utterance.response_sequence)
                 self._resolve_candidate(utterance.response_sequence, True)
                 self.callbacks.on_user_transcript(original_text)
                 self.counters["transcriptions"] += 1
-                self._phone_control(action)
+                self._phone_control(action, following=following)
                 return
             guard = self.response_guard
             if (not (stale or stop or changed or self._phone_questions) and len(self._phone_candidates) == 1
@@ -1230,6 +1234,8 @@ class TaskPipeline:
     def take_label_request(self):
         """供独立识别协程取走一次请求，不占用 Whisper 或 VAD 线程。"""
         with self.lock:
+            if self._label_request and self.interruption.awaiting_resume(self._label_request[1]):
+                return None
             request, self._label_request = self._label_request, None
             if (request and self.current(self.generation) and request[1] is self.response_guard
                     and not request[1].is_set()):
@@ -1263,7 +1269,7 @@ class TaskPipeline:
         """原检索只发一次，迟到的结论必须等到确认后才能显示和播报。"""
         with self.lock:
             reply = self._shelved_label
-            if not reply or reply[2].suspended:
+            if not reply or reply[2].suspended or reply[2].paused:
                 return None
             self._shelved_label = None
             if self.current(self.generation) and not reply[2].is_set():

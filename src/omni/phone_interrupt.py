@@ -227,6 +227,7 @@ class PhoneInterruption:
         self.count, self.clock = count, clock
         self.reviews = {}
         self.started = {}
+        self._resume_reviews = {}
         self.saved = ()
         self.answer = self.prompt = None
         self.deadline = self._hold_until = None
@@ -262,6 +263,7 @@ class PhoneInterruption:
         """背景与失败自动释放。确认新问题时保留旧工作，后续问题不会覆盖最初的断点。"""
         targets = self.reviews.pop(key, ())
         self.started.pop(key, None)
+        self._resume_reviews.pop(key, None)
         if question:
             for guard in targets:
                 # 接单提示和空闲播报被打断时直接让位，不能据此暂停已经受理的后台工作。
@@ -339,6 +341,10 @@ class PhoneInterruption:
             return ""
         if _PAUSE_ONLY.fullmatch(body):
             return "pause"
+        # “继续查……不用了”可能分成两条转写。沿用开口时的拒绝语法，单字“不”仍须听到提示。
+        if (key in self._resume_reviews
+                and continuation(text, prompted=self._resume_reviews[key]) == "decline"):
+            return "decline"
         # 省略对象的“取消”只在本次开口确实打断了正在出声的前台时生效。等待中的工作不受影响。
         if body in ("取消", "取消吧", "算了", "算啦"):
             return "decline" if active[0].submitted > active[0].consumed > 0 else ""
@@ -368,8 +374,31 @@ class PhoneInterruption:
                 return ""
         return action
 
-    def decide(self, action):
+    def following(self, key):
+        """按开口顺序留下比本次决定更晚、仍待转写的候选。云端项号不具备排序语义。"""
+        pending = tuple(self.reviews)
+        return pending[pending.index(key) + 1:] if key in self.reviews else ()
+
+    def hold_resume(self, guard, following):
+        """后一句开口时原声仍挂起。交还断点时补记其冻结权，不重取画面或延长听写期限。"""
+        paused = False
+        for key in following:
+            if key in self.reviews:
+                targets = self.reviews[key]
+                if guard not in targets:
+                    self.reviews[key] = (*targets, guard)
+                paused = True
+        guard.paused = paused
+
+    def awaiting_resume(self, guard):
+        """确认后仍有同一批后开口在核对时，尚未领取的原图不能先行送去检索。"""
+        return guard.paused and any(guard in self.reviews[key] for key in self._resume_reviews)
+
+    def decide(self, action, *, following=()):
         """先撤销未读完的确认问题，再按原游标续播或彻底作废余音。"""
+        if action == "resume" and following:
+            heard = self._prompt_delivered()
+            self._resume_reviews.update((key, heard) for key in following if key in self.reviews)
         if action == "expired" and self.prompt is self.answer:
             # 模型把续问说在新答案尾部时，超时失效的是旧断点，不应切掉这段前台回答。
             self.prompt = None
@@ -379,9 +408,12 @@ class PhoneInterruption:
         for guard in self.saved:
             if action != "resume":
                 guard.set()
+                guard.paused = False
             else:
                 guard.resume_number()
-            guard.paused = guard.suspended = False
+                # 先写入暂停标记，最后再解除挂起，不能让声卡在两次赋值之间漏播一块。
+                self.hold_resume(guard, following)
+            guard.suspended = False
         self.saved, self.answer, self.deadline, self._hold_until = (), None, None, None
         self.count(**{"phone_tasks_" + action: 1})
 

@@ -100,22 +100,51 @@ def _spoken_terms(text):
     return total, free, fields["rate"], fields["tail"]
 
 
+_CLOCK = r"((?:[01]?[0-9]|2[0-3])(?:[:点时])[0-5][0-9])分?"
+_CLOCK_PAIR = re.compile(
+    rf"(进场|入场|进站|入站|开始|起始|起租)(?:时间|时刻)?[是为:]?{_CLOCK}[,;。]"
+    rf"(出场|离场|出站|离站|结束|截止|退租)(?:时间|时刻)?[是为:]?{_CLOCK}")
+_CLOCK_ROLES = {"进场": ("出场", "离场"), "入场": ("出场", "离场"), "进站": ("出站", "离站"),
+                "入站": ("出站", "离站"), "起租": ("退租",), "开始": ("结束", "截止"), "起始": ("结束", "截止")}
+
+
+def _aligned_terms(caption, start, stop, free, rate, tail):
+    """首答有完整原数时，核对成对的时刻、免费时长和单价。任何未匹配从句都不能被省略。"""
+    fields = re.split("[,;。]", _compact(caption).rstrip("。"))
+    if len(fields) not in (4, 5) or not (pair := _CLOCK_PAIR.fullmatch(",".join(fields[:2]))):
+        return False
+    if pair[3] not in _CLOCK_ROLES[pair[1]] or not rate or not tail:
+        return False
+    if [_minute(re.sub("[点时]", ":", value)) for value in (pair[2], pair[4])] != [start, stop]:
+        return False
+    period, price = _FREE.fullmatch(fields[2]), _RATE.fullmatch(fields[3])
+    if (not period or _period(period[1]) != free or not price or _period(price[1]) != _period(rate[1])
+            or Decimal(price[2]) != Decimal(rate[2])):
+        return False
+    if len(fields) == 4:
+        return True
+    rounding = _ROUND.fullmatch(fields[4])
+    return bool(rounding and bool(rounding[2]) == bool(tail[2])
+                and all(not p or p in ("一档", "一段") or _period(p) == _period(rate[1]) for p in rounding.groups()))
+
+
 def _terms(text, caption):
     """用同日两端绝对时刻求时长。若首答有明确时刻或计费条件，不能被不同原数替换。"""
     clocks = re.findall(r"(?<![0-9:：])(?:[01]?[0-9]|2[0-3])[:：][0-5][0-9](?![0-9:：])", caption)
-    if (incomplete_transcript(caption) or re.search("免费|每.+元|不足|封顶|优惠|隔天|次日|跨天|过夜|[0-9零一二三四五六七八九十两][点时]", caption)
-            or not clocks and re.search("入场|进场|出场|开始|结束|[:：]", caption)):
+    if incomplete_transcript(caption) or re.search("封顶|优惠|隔天|次日|跨天|过夜|折扣|阶梯|分时|多档", caption):
         return None
+    explicit = (re.search("免费|免收|不收费|不计费|每.+元|不足|不满|未满|[0-9零一二三四五六七八九十两][点时]", caption)
+                or not clocks and re.search("入场|进场|出场|开始|结束|[:：]", caption))
     data = array_payload(text).strip()
     if not data.startswith("["):
-        return None if clocks else _spoken_terms(text)
+        return None if clocks or explicit else _spoken_terms(text)
     try:
         row = json.loads(data)
         if not isinstance(row, list) or len(row) != 5 or any(not _compact(s) or len(s) > 42 for s in row):
             return None
         begin, end, first, rate, tail = map(_compact, row)
         start, stop = _minute(begin), _minute(end)
-        if clocks and list(map(_minute, clocks)) != [start, stop]:
+        if clocks and not explicit and list(map(_minute, clocks)) != [start, stop]:
             return None
         if first == "无免费":
             free = 0
@@ -123,7 +152,10 @@ def _terms(text, caption):
             free = _period(period[1])
         else:
             return None
-        return stop - start, free, _RATE.fullmatch(rate), _ROUND.fullmatch(tail)
+        price, rounding = _RATE.fullmatch(rate), _ROUND.fullmatch(tail)
+        if explicit and not _aligned_terms(caption, start, stop, free, price, rounding):
+            return None
+        return stop - start, free, price, rounding
     except (ValueError, TypeError, RecursionError):
         return None
 

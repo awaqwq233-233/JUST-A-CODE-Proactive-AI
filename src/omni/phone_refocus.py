@@ -149,3 +149,39 @@ def observed_detail(text):
             and re.search(r"(?:你|麻烦|请)[看瞧].{1,12}[这那]", body[object_name.end():])):
         return body
     return ""
+
+
+_VIEW_LEAD = re.compile(
+    r"^(?:就|请你?|你|能不能|麻烦你?|给我|替我|帮我|帮忙|帮着|可以|先){0,4}"
+    r"(?:看|瞅|瞧|数)(?:一?眼|一?看|一?下|一?瞧|一?瞅|一?数|一下子|一遍)")
+_VIEW_LOCATION = re.compile(
+    r"(?:我(?:的|手边|现在)?|就)?(?:眼前|面前|跟前|脚边|手里|手上|桌面?上|镜头[下里前]|画面[中里上])"
+    r"(?:的|有|摆着|放着|那|这)?|[这那](?:一?|两|几)[个只件块双盏台层瓶把排支条盏对袋]")
+_OBSERVABLE = re.compile(
+    r"(?:还|一共|总共)?(?:剩下?|还有|装着|放着|亮着|摆着|有)?(?:几|多少)[个只双张件台片块排支瓶根盏颗枚本条把格袋盒本层辆]|"
+    r"(?:还有|有没有|有没|放着|装着|装了|看得见).{0,7}(?:吗|没有|没)|"
+    r"(?:是|能|可以)?(?:拿来|用来|用做|用作|用以)?(?:干[嘛吗]|干什么|做什么|干啥|有什么用)(?:的|途|处)?[啊呀呢]?$|"
+    r"(?:哪一?[个只件双块台片边端头把条层份]).{0,7}(?:更|比较|看着|看起来|最).{1,8}$")
+_PLACED_FOR_LOOK = re.compile(
+    r"^我(?:刚才|刚|现在|已经)?把(?:这|那)?[两二三四五六2-6][只件张块个杯包根条支双把瓶盒片本][一-鿿]{1,8}"
+    r"(?:摆|放|排|铺|搁|叠|举)(?:在|到)?(?:一块儿?|一起|一排|一边|并排|桌上|镜头前)了?"
+    r"(?=(?:请|麻烦|帮我|你){1,3}(?:看|瞧|瞅|比))")
+
+
+def inferred_observation(text, key):
+    """经整句问法确认后，让本地话题弥补不熟悉的实物名称。只允许读图，不写入任务或查图。"""
+    from .phone_semantic import suggestion
+    from .phone_scene_scope import _SENSITIVE, _NOT_ASKING
+    from .phone_view_only import _WRONG_SOURCE
+    proposal = suggestion(text)
+    if (not proposal or proposal.topic != "view" or proposal.margin < .16 or proposal.abstain >= .52
+            or not 7 <= len(key) <= 56 or not _OBSERVABLE.search(key)
+            or not (_VIEW_LEAD.match(key) or _VIEW_LOCATION.search(key) or _PLACED_FOR_LOOK.match(key))
+            or not re.fullmatch(r"[a-zA-Z0-9一-鿿，,。？！!?、 ]+", text)
+            or withheld(key) or _SENSITIVE.search(key) or _NOT_ASKING.search(key)
+            or _EXCLUDE.search(key) or _WRONG_SOURCE.search(key)
+            or re.search(r"查|搜|网上|拍|录|型号|品牌|牌子|外发|传给|命令|文档|帮我做|帮我拿|"
+                         r"等会|如果|假定|比方|示例|传图|别的|一般|通常|教程|天[气空]|电影|游戏里|"
+                         r"后天|明天|前天|故事里|听说|说了|提过|老师|有人|节目|请教|解释|为什么", key)):
+        return False
+    return True

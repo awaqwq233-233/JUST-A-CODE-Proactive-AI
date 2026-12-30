@@ -59,9 +59,12 @@ def _valid_readout(text, question):
     """答句必须与提问所选的单一字段匹配。对照尺寸单位、指针和红线、测量边界及日期口径。"""
     from .phone_instruments import _DAYS, readout_kind
     kind = readout_kind(question)
-    if kind == "match":
-        from .phone_token_match import valid_token_match
-        return valid_token_match(text, question)
+    from . import phone_geometry
+    if kind in phone_geometry.KINDS:
+        return phone_geometry.valid_geometry(kind, text, question)
+    if kind == "portions":
+        from .phone_labeled_quantity import valid_labeled_total
+        return valid_labeled_total(text, question)
     if kind == "convert":
         # 仅复算同帧首答给出的数值，不把换算结果当成第二次图像识别凭据。
         from .phone_conversion import valid_conversion_line

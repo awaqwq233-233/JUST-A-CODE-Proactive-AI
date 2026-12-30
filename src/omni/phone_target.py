@@ -71,6 +71,8 @@ def _object_reference(key):
     key = re.sub(rf"[两二三四五六七八九2-9]个(?={_PARTS})", "", key)
     key = re.sub(r"(?:品牌|牌子)(?:和|及|跟|以及)?(?:具体|完整)?型号(?:都|分别)是什么", "型号是什么", key)
     key = re.sub(r"(?:照片|相片|图画|图片|盒子|包装|机身|铭牌|纸|卡片)(?:的)?上面(?=的)", "图中", key)
+    # 数量修饰的是物件上的印字，不能把“印了几个字母”误作多个待检索的商品。
+    key = re.sub(r"((?:印|刻|写|标)(?:着|有|了))几个(?=字母|汉字|英文字母|符号|字符)", r"\1一些", key)
     # 多物品中只选一个轴向目标。前面还有方向或其他位置关系时，保留原歧义。
     pick = _PICK_ONE.match(key)
     if pick and not any(p.search(pick[0]) for p in (*_SIDES.values(), _AMBIGUOUS)):

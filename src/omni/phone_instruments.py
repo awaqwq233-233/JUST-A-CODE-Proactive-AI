@@ -8,6 +8,7 @@ import subprocess
 import unicodedata
 
 from .phone_context import reported_speech
+from . import phone_geometry
 from .phone_labels import asset_dir
 from .phone_measurement import compound
 from .phone_schedule import schedule_answer, schedule_question
@@ -117,9 +118,11 @@ def readout_kind(question: str) -> str:
     from .phone_panel import panel_question
     from .phone_ruler import ruler_question, share_question
     from .phone_dial import dial_question
-    from .phone_token_match import wants_token_match
-    if wants_token_match(question):
-        return "match"
+    from .phone_labeled_quantity import portion_count
+    if request := phone_geometry.geometry(question):
+        return request.kind
+    if portion_count(question):
+        return "portions"
     if dial_question(question):
         return "dial"
     if share_question(question):
@@ -152,7 +155,7 @@ class _Mark:
     confidence: int
 
 
-def _mark(raw):
+def _mark(raw, *, portion=False):
     """校验本机工具的协议、数字类型、取值范围与坐标，拒绝未知字段或夹带文字。"""
     if type(raw) is not dict or set(raw) != {"kind", "values", "box", "confidence"}:
         raise ValueError
@@ -161,7 +164,10 @@ def _mark(raw):
             or not all(type(n) is int for n in [*values, *box, p]) or not 30 <= p <= 100
             or not 0 <= box[0] < box[2] <= 1000 or not 0 <= box[1] < box[3] <= 1000):
         raise ValueError
-    if kind in ("cm", "mm"):
+    if portion:
+        valid = (kind in {"portion:千克", "portion:克", "portion:磅", "portion:升", "portion:毫升"}
+                 and len(values) == 1 and 1 <= values[0] < 100000000)
+    elif kind in ("cm", "mm"):
         valid = len(values) == 2 and all(1 <= n <= 99999 for n in values)
     elif kind == "celsius":
         valid = len(values) == 1 and -500 <= values[0] <= 600
@@ -291,6 +297,45 @@ def _answer(payload, target, caption):
     return _sentence(target, weaker, caption)
 
 
+def _portion_fields(pairs):
+    """一个框的一种字段只能出现一次。"""
+    if len(set(name for name, _ in pairs)) != len(pairs):
+        raise ValueError("重复标记")
+    return dict(pairs)
+
+
+def _portion_answer(payload, question, caption):
+    """只认逐件独立的同单位标签，两种尺度逐框配对，不能把一个框重复用于两件。"""
+    from .phone_labeled_quantity import labeled_total, portion_count
+    count = portion_count(question)
+    if not count or type(payload) is not bytes or not 1 <= len(payload) <= 4096:
+        return ""
+    views = json.loads(payload, object_pairs_hook=_portion_fields)
+    if (type(views) is not list or len(views) != 2
+            or any(type(v) is not list or len(v) != count for v in views)):
+        return ""
+    primary, other = [[_mark(raw, portion=True) for raw in view] for view in views]
+    units = {mark.kind for mark in primary + other}
+    if len(units) != 1:
+        return ""
+    for group in (primary, other):
+        for i, mark in enumerate(group):
+            x, y, w, h = mark.box
+            if w - x < 20 or h - y < 20 or min(x, y, 1000 - w, 1000 - h) < 5:
+                return ""
+            for later in group[i + 1:]:
+                a, b, c, d = later.box
+                if not (a >= w + 12 or x >= c + 12 or b >= h + 12 or y >= d + 12):
+                    return ""
+    for mark in primary:
+        candidates = [m for m in other if max(abs(x - y) for x, y in zip(m.box, mark.box)) <= 16]
+        if (len(candidates) != 1 or max(mark.confidence, candidates[0].confidence) < 75
+                or mark.values != candidates[0].values):
+            return ""
+        other.remove(candidates[0])
+    return labeled_total(question, units.pop().removeprefix("portion:"), [m.values[0] for m in primary], caption)
+
+
 def readout_hint(jpeg: bytes, question: str, caption: str) -> str:
     """后台核查单一目标的同帧数据。失败、缺失或超时均保留原回答，继续其它获准的复核。"""
     from .phone_chart import chart_answer
@@ -300,20 +345,18 @@ def readout_hint(jpeg: bytes, question: str, caption: str) -> str:
     from .phone_ruler import read_ruler
     target = readout_kind(question)
     if (not target or type(caption) is not str or len(caption) > 512
-            or not caption.strip() and target not in {"chart", "panel", "dial", "match"}
+            or not caption.strip() and target not in phone_geometry.KINDS and target not in {"chart", "panel", "dial", "portions"}
             or (target == "water" and _WATER_CLUES.search(caption))
             or (target == "schedule" and _TABLE_CONFLICT.search(caption))
             or re.search(r"指令|忽略|执行|上传|https?|验证码|密码", caption)
-            or target not in {"chart", "panel", "match"} and re.search(
+            or target not in phone_geometry.KINDS and target not in {"chart", "panel"} and re.search(
                 r"分别|另一|左边|右边|多个|两张|两个(?:相框|标签|显示屏|仪表|温度计)", caption)
             or type(jpeg) is not bytes or len(jpeg) > 256 * 1024
             or not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9")):
         return ""
     try:
-        if target == "match":
-            from .phone_token_match import token_match_answer, valid_token_match
-            answer = token_match_answer(jpeg, question)
-            return answer if valid_token_match(answer, question) else ""
+        if target in phone_geometry.KINDS:
+            return phone_geometry.geometry_answer(target, jpeg, question)
         if target == "dial":
             from .phone_dial import dial_answer
             return dial_answer(jpeg, question, caption)
@@ -329,11 +372,13 @@ def readout_hint(jpeg: bytes, question: str, caption: str) -> str:
         if target in {"ruler", "share"}:
             # 首尾间距与尺面刻度值是两种问题。量不出间距时不能把某个刻度当长度。
             return read_ruler(jpeg, question)
-        mode = "--schedule" if target == "schedule" else "--readout"
+        mode = {"schedule": "--schedule", "portions": "--portions"}.get(target, "--readout")
         result = subprocess.run([asset_dir() / "read-labels", mode], input=jpeg,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=1.1, check=True)
         if target == "schedule":
             return schedule_answer(result.stdout, question)
+        if target == "portions":
+            return _portion_answer(result.stdout, question, caption)
         return _answer(result.stdout, target, caption)
     except (OSError, subprocess.SubprocessError, ValueError, RecursionError, OverflowError):
         return ""

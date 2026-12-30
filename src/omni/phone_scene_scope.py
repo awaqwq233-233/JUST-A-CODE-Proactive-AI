@@ -115,6 +115,18 @@ def delegated_action(key):
     return bool(_ACTION_TAIL.search(key))
 
 
+# “里面”“这里”“前面”也用于因果解释、措辞比较、口算题和假设。先找真实指物证据。
+_NONVISUAL_ASK = re.compile(
+    r"意思是.{1,24}吗$|(?:什么|哪种|哪些)成分不一样|(?:有|是)什么道理|"
+    r"(?:为啥|为什么|为何)(?:有时候|有时|经常|总是|反而|常常|这么容易)|"
+    r"(?:一般|通常)(?:怎么|怎样|如何)|小?窍门|口头教我|(?:乐趣|意义|好处|区别)在哪[里儿]?$|"
+    r"(?:写成|改成|改写成|翻成|译成).{0,12}(?:句话?|文字|段话|诗|短文)|"
+    r"(?:读音|念法|发音)(?:是否|有啥|有何|相同|相近|不同|一样)|听起来(?:哪个|哪句|哪种|哪段)更|"
+    r"(?:这|那)个[一-龥]{1,4}(?:字|词|说法|叫法)(?:是)?指|"
+    rf"(?:我)?(?:前面|前边|左边).{{0,6}}{_NUMBER}个?人.{{0,6}}(?:身后|后头|后边|后面|右边)"
+    rf".{{0,6}}{_NUMBER}个?人?.{{0,8}}(?:一共|总共|加起来)(?:有)?(?:几|多少)")
+
+
 def _discussion(key):
     """分开识别拍摄方法、用词、一般选购和当前物体。拒绝具体识别的末句不能造成取景指代。"""
     topic = _NO_INSPECTION.sub("", key)
@@ -128,6 +140,7 @@ def _discussion(key):
     if not _EXPLICIT.search(topic) and (_WRITING.match(topic) or _WORDING.search(topic)):
         return topic
     if not _HERE.search(topic) and (
+            not _EXPLICIT.search(topic) and _NONVISUAL_ASK.search(topic) or
             _IMAGING.search(topic) and _METHOD.search(topic) or _BUYING.search(topic)
             or topic != key and re.search("为什么|为啥|通常|一般|区别|常见|原理", topic)):
         return topic
@@ -142,7 +155,7 @@ def conversation_question(key):
     if (not topic or _NOT_ASKING.search(topic) or _SENSITIVE.search(topic)
             or re.search(r"算了|撤回|别答|不答|取消|不问|不是问|不要理|不用回答|记住|改天|再说吧|删除|保存|上传|搜图|联网", key)):
         return False
-    return bool(re.search(r"为什么|为啥|怎么办|怎么|如何|怎样|要看哪些|看哪[里几些]|哪种更|有什么区别|还是.{1,14}更好|"
+    return bool(re.search(r"为什么|为啥|怎么办|怎么|如何|怎样|要看哪些|看哪[里几些]|哪种更|有什么区别|还是指|(?:一共|总共|加起来)有?(?:多少|几)|还是.{1,14}更好|"
                           r"(?:吗|么|呢|好不好|行不行|会怎样|更好)$", topic))
 
 
@@ -153,6 +166,20 @@ def ordinary_topic(key):
     return bool(_discussion(key) or not _EXPLICIT.search(key) and (
         _CONCEPT.search(key) or _ARITHMETIC.fullmatch(key)
         or re.search(r"为什么(?:刚|常|总|会|经常)|最早是|我一直好奇", key)))
+
+
+def nonvisual_reading(key):
+    """本机读数和异地天气不能仅凭“这台、这边、外面”启动画面分析。实物表盘和图文仍可读。"""
+    if (_EXPLICIT.search(key) or re.search(
+            r"屏幕|相片|牌子|显示屏|图里|示意图|标签|仪表|照片|卡片|写着|写的|印着|印的|标着|标的|"
+            r"纸上|表格|手册|表盘|看图|读图|指示灯|天气图|气象图|图标.{0,6}(?:颜色|形状|什么意思)", key)):
+        return False
+    if (re.search(r"电脑|笔记本|本机|机器|主机|mac|系统[里盘]|cpu", key)
+            and re.search(r"读数|cpu|处理器|核心|内存|电量|几成电|供电|电池|外部电源|开机|启动|时区|"
+                          r"运行了|几月几号|磁盘|系统盘|存储|几吉|占用率", key)):
+        return True
+    return bool(re.search(r"天气报|天气预报|查.{0,10}天气|预计|明天|后天|今晚", key)
+                and re.search(r"云多|气温|天气|太阳大|风力|风大|下雨|降水|多少度", key))
 
 
 def layout_question(key):

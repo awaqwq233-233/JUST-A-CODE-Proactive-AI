@@ -104,7 +104,8 @@ def _simple_read(record):
                 'action_scope', 'action_request', 'approved_action', 'fingerprints'))):
         return False
     if source['job'] == 'system':
-        return source.get('field') in {'all', 'time', 'battery', 'memory', 'cpu', 'disk', 'boot'}
+        from .phone_jobs import system_report_scope
+        return bool(system_report_scope(source, record.get('request', '')))
     from src.tools.phone_weather import weather_request
     from .weather_document import document_query
     return (source.get('lookup') is True and not document_query(record['request'])

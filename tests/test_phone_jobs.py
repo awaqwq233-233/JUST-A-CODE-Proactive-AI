@@ -428,3 +428,63 @@ def test_search_filters_untrusted_and_mislabeled_pages(lab):
                                       {"title": "无关演唱会", "url": "https://example.net", "snippet": "紫色的花朵很漂亮。"}]}
     assert not research("怎样保养木质砧板", client=lab).entries
     assert len(lab.queries) == 2
+
+
+@pytest.mark.parametrize("requested, expected", [
+    ("给我写一份本机内存和 CPU 的占用情况报告", ["memory", "cpu"]),
+    ("读取本机电量、可用内存和数据卷总容量，生成一份报告", ["battery", "memory", "disk"]),
+])
+@pytest.mark.parametrize("missing", (True, False))
+def test_scoped_status_report_is_complete_ordered_and_durable(lab, monkeypatch, requested, expected, missing):
+    """走过语音计划、独立队列、实测跟踪与文件发布，逐项核对报告和提醒。单项失败不能吞其余项。"""
+    from src.brain.agent import task_manager
+    readings = {
+        "memory": "内存可用约六吉比字节。", "battery": "电量百分之六十三。",
+        "cpu": "处理器使用率百分之十。", "disk": "数据卷总容量四百吉比字节。",
+    }
+    calls = []
+
+    def read(name, clause):
+        """为每一项制造独立回执，防止按首项重复读取和跨字段套用条件。"""
+        calls.append((name, clause))
+        if missing and name == "memory":
+            return phone_status.Reading("内存暂时读不到。", "未提供内存读数。", "no_answer")
+        return phone_status.Reading(readings[name], readings[name], "completed")
+
+    monkeypatch.setattr(phone_status, "read_status", read)
+    assert lab.issue(requested).status == "queued"
+    state = "partial" if missing else "completed"
+    record = lab.wait(state)
+    body = Path(record["report"]).read_text(encoding="utf-8")
+    assert record["source"]["job"] == "system" and record["source"]["fields"] == expected
+    assert "field" not in record["source"]
+    assert task_manager._simple_read({"source": record["source"], "request": record["request"]})
+    assert [field for field, _ in calls] == expected
+    assert len(set(clause for _, clause in calls)) == len(expected)
+    reply = lab.work.next_report()
+    assert reply.status == state and lab.work.next_report() is None
+    for name in expected:
+        text = "内存暂时读不到。" if missing and name == "memory" else readings[name]
+        assert text in body and text in reply.local
+    assert not lab.invocations and not lab.queries and not lab.taken
+
+
+@pytest.mark.parametrize("changed", (
+    {"fields": ["cpu", "memory"]}, {"fields": ["memory", "memory"]}, {"field": "memory"},
+    {"fields": ["memory"]}, {"fields": ["memory", "cpu"], "field": "all"},
+    {"fields": ["memory", "cpu"], "lookup": True}, {"fields": "memory,cpu"},
+    {"fields": ["memory", "cpu", "disk"]}, {"field": "all"}, {"fields": [["memory"], "cpu"]},
+    {"field": "process_memory"}, {"fields": []},
+))
+def test_modified_report_does_not_get_a_lane_or_read_the_machine(changed):
+    """伪造任务既不能抢占只读队列，也不能在恢复路径实际读数。"""
+    from types import SimpleNamespace
+    from src.brain.agent import phone_jobs, task_manager
+    from src.brain.agent.boundary import AgentRefused
+    task = "给我写一份本机内存和 CPU 的占用情况报告"
+    source = dict(changed, job="system", session="test", kind="phone_voice")
+    record = {"source": source, "request": task}
+    assert not task_manager._simple_read(record)
+    tools = SimpleNamespace(finished=None, record=record, task=task, check=lambda: None)
+    with pytest.raises(AgentRefused):
+        phone_jobs.prepare(tools)
