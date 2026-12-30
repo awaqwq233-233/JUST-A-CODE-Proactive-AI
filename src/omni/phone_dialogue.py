@@ -925,6 +925,11 @@ class PhoneGuard(threading.Event):
         self.last_played_at = None
         self._until = 0.
 
+    @property
+    def played_report(self):
+        """回执只有实际播放了非静音样本才算听过。未附签发凭据的旧接口仍按播放游标判断。"""
+        return self.report_claim.delivered if self.report_claim is not None else self.consumed > 0
+
     def heard_relation(self, now):
         """只取最近已从声卡交付非静音片段的普通知识问答。排队、暂停或过期的回答没有接续依据。"""
         if (not self.relation or self.is_set() or self.suspended or self.receipt_only or self.manual
@@ -969,9 +974,9 @@ class PhoneGuard(threading.Event):
         """仅提供本段绑定的读权限，复述不能继承联网、控制或提交任务的权限。"""
         return self._validity
 
-    def bind_validity(self, predicate):
-        """附加同轮设备或授权条件。条件只能读内存标志，不能取锁、访问设备或再次查询这个凭据。"""
-        self._validity += (predicate,)
+    def bind_validity(self, predicate, *, first=False):
+        """附加同轮设备或授权条件。永久撤权判断可先于普通断流判断，条件均只读内存且不取锁。"""
+        self._validity = (predicate,) + self._validity if first else self._validity + (predicate,)
         return not self.is_set()
 
     def is_set(self):

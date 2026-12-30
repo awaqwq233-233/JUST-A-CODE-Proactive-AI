@@ -257,3 +257,70 @@ def test_english_paragraph_breaks_at_words_and_dots_in_versions_are_preserved():
     reading = local_parts(name)
     assert len(reading) > 1 and " ".join(reading) == name
     assert local_parts("The model is AB-099X2.") == ("The model is A B 横杠零九九，X 二.",)
+
+
+@pytest.mark.parametrize("terminal", ["completed", "error"])
+@pytest.mark.parametrize("before_ack", [False, True])
+@pytest.mark.parametrize("kind", ["task", "report", "short"])
+def test_accepted_native_segment_releases_slot_before_interrupted_followup(terminal, before_ack, kind):
+    """原生引擎只允许一个在途朗读。打断时即刻丢弃旧声音，等相应的完成或失败包后再发新答。"""
+    queue, old, timer = queue_time()
+    assert queue.offer_reply("visual:12:report", _LONG, old)
+    row = queue.next_input(True, 60)
+    key = row["id"]
+    if before_ack:
+        old.set()
+    queue.event(dict(id=key, state="accepted"))
+    old.set()
+    current = queue.pipeline.response_guard = PhoneGuard()
+    assert queue.offer_reply(f"visual:13:{kind}", "三加五等于八。", current)
+    timer.now += 1.
+    assert queue.next_input(True, 59) is None and not current.is_set()
+    assert queue.active is None and queue.pending is not None
+    assert not queue.text_delta(key, row["text"])
+    assert queue.audio(key, np.ones(2400)) is None
+    assert queue.event(dict(id="visual:11:report", state=terminal, audio_samples=2400)) is None
+    timer.now += 1.
+    assert queue.next_input(True, 58) is None
+    assert queue.event(dict(id=key, state=terminal, audio_samples=2400)) is None
+    assert queue.next_input(False, 58) is None
+    timer.now += 1.
+    follow = queue.next_input(True, 57)
+    assert follow["id"] == f"visual:13:{kind}"
+    assert queue.event(dict(id=key, state="completed", audio_samples=2400)) is None
+    assert deliver(queue, follow, .8).cancellation is current
+    assert not current.is_set() and queue.next_input(True, 56) is None
+    queue.callbacks.on_task_event.assert_not_called()
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "generation", "cancel", "newer", "revoked"])
+def test_native_release_wait_is_bounded_and_revocable(outcome):
+    """不完整的旧会话不应无限挡住新问题，等待期间仍遵守撤销、代次、替换及剩余时间。"""
+    queue, old, timer = queue_time()
+    queue.offer_reply("visual:8:task", "报告做好了。", old)
+    name = queue.next_input(True, 70)["id"]
+    queue.event(dict(id=name, state="accepted"))
+    old.set()
+    if outcome == "cancel":
+        queue.cancel()
+    if outcome == "generation":
+        queue.pipeline.generation += 1
+    current = queue.pipeline.response_guard = PhoneGuard()
+    assert queue.offer_reply("visual:9:task", "这是最新的答复。", current)
+    if outcome not in {"cancel", "generation"}:
+        timer.now += 1
+        assert queue.next_input(True, 60) is None
+        if outcome == "timeout":
+            timer.now = 10.5
+        else:
+            current.set()
+            if outcome == "newer":
+                current = queue.pipeline.response_guard = PhoneGuard()
+                assert queue.offer_reply("visual:10:task", "换一个问题。", current)
+            queue.event(dict(id=name, state="completed", audio_samples=0))
+            if outcome == "revoked":
+                assert queue.next_input(True, 58) is None and not queue.pending
+                return
+    answer = queue.next_input(True, 58)
+    assert answer["id"] == ("visual:10:task" if outcome == "newer" else "visual:9:task")
+    assert not current.is_set()

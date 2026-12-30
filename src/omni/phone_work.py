@@ -18,7 +18,7 @@ from .phone_plan import clarification, control_filters, immediate_reading, plan_
 from .phone_receipt import (SEARCH_QUEUED, WORK_QUEUED, CloudLine, Receipt, failure, observation, public_observation,
                             receipt)
 from .phone_work_claims import Control, Submission, WorkClaims
-from .phone_task_language import draft_query
+from .phone_task_language import draft_query, task_request
 
 
 class _MissingSelection(AgentRefused):
@@ -229,26 +229,34 @@ class _ReportClaim:
     active: bool = True
     _delivered: bool = False
     displayed: bool = False
+    reserved: bool = False
+    heard_before: bool = False
 
     @property
     def delivered(self):
-        """只有声卡交付过样本才算已经播放，合成、字幕和排队都不计入。"""
+        """只有声卡交付过有效声音才算已经播放，合成、字幕、静音和排队都不计入。"""
         return self._delivered
 
     @delivered.setter
     def delivered(self, value):
-        """只在首块样本交付时更新同一工作台的版本指针。回调不加锁、不复制音频。"""
+        """只在首个有效样本交付时更新同一工作台的版本指针。回调不加锁、不复制音频。"""
         if value and not self._delivered:
             self._delivered = True
             self.playback.version = self.version
 
     def repeatable(self):
         """复述排队后仍须是最后出声的原版本，不能因复听而续期。"""
-        return self._delivered and self.playback.version is self.version and self.current()
+        return (self._delivered or self.heard_before) and self.playback.version is self.version and self.current()
 
     def current(self):
         """声卡只读单项状态和最初的有效期，不取任务锁、不遍历收件箱。"""
         return self.active and 0 <= time.monotonic() - self.when <= 240
+
+
+def _announced(state, detail):
+    """前台主动查到的结果与后台自动通知使用相同的状态范围。"""
+    return (state in {"completed", "partial", "needs_input", "failed", "deferred", "no_answer"}
+            or state == "paused" and detail.get("auto_pause") in ("saved", "budget"))
 
 
 class PhoneDesk:
@@ -264,6 +272,7 @@ class PhoneDesk:
         self.states, self.reports, self.offered = OrderedDict(), OrderedDict(), OrderedDict()
         self.removed = OrderedDict()
         self.versions = {}
+        self.revisions = {}
         self.topics = {}
         self.claims = WorkClaims()
         self.playback = _ReportPlayback()
@@ -283,6 +292,7 @@ class PhoneDesk:
             self.offered.clear()
             self.removed.clear()
             self.versions.clear()
+            self.revisions.clear()
             self.topics.clear()
             self.claims.latest.clear()
             self.playback.version = None
@@ -306,6 +316,7 @@ class PhoneDesk:
                             if value in group), next(iter(self.states)))
             self.states.pop(expired)
             self.versions.pop(expired, None)
+            self.revisions.pop(expired, None)
             self.topics.pop(expired, None)
             self._withdraw(expired)
 
@@ -326,6 +337,15 @@ class PhoneDesk:
                 self.topics[identifier] = topics
             self.claims.accepted(identifier, plan, topics or (), submission)
 
+    def _accept_revision(self, identifier, revision):
+        """持锁记录最新检查点。旧式无版本事件仅能更新未见过正式版本的任务。"""
+        if type(revision) is not int or revision <= 0:
+            return identifier not in self.revisions
+        if revision < self.revisions.get(identifier, 0):
+            return False
+        self.revisions[identifier] = revision
+        return True
+
     def event(self, state, detail):
         """调度线程只投递本次手机会话的终态，工具日志、重启恢复和 UI 任务不入队。"""
         identifier = detail.get("task_id")
@@ -338,6 +358,7 @@ class PhoneDesk:
                     return
                 self.states.pop(identifier, None)
                 self.versions.pop(identifier, None)
+                self.revisions.pop(identifier, None)
                 self.topics.pop(identifier, None)
                 self._withdraw(identifier)
                 self.removed[identifier] = None
@@ -349,18 +370,25 @@ class PhoneDesk:
             state = detail.get("stage_status")
             if state not in ("queued", "running"):
                 return
-        terminal = (state in {"completed", "partial", "needs_input", "failed", "deferred", "no_answer"}
-                    or state == "paused" and detail.get("auto_pause") in ("saved", "budget"))
+        terminal = _announced(state, detail)
         if not terminal and state not in {"queued", "running", "publishing", "paused", "pausing", "cancelled", "cancelling"}:
             return
         message = _brief(state, detail) if terminal else None
         with self.lock:
             current = self.states.get(identifier)
+            # 恢复消息可能早于暂停到达。只有明确较新的检查点可以跨过缺失的中间状态。
+            revision = detail.get("phone_revision")
+            previous = self.revisions.get(identifier)
+            advanced = previous is not None and type(revision) is int and revision > previous
+            refreshed = advanced and state in {"paused", "needs_input", "failed", "no_answer"}
             if (self.closed.is_set() or identifier in self.removed
+                    or not self._accept_revision(identifier, revision)
                     or current is not None and detail.get("first_enqueue") is True
-                    or current == state or current in {"completed", "partial", "deferred", "cancelled"}
-                    or current in {"pausing", "cancelling"} and state in {"queued", "running"}
-                    or current in {"running", "publishing"} and state == "queued" and not stage):
+                    or current == state and not refreshed
+                    or current in {"completed", "partial", "deferred", "cancelled"}
+                    or current == "cancelling" and state in {"queued", "running"}
+                    or current == "pausing" and state in {"queued", "running"} and not advanced
+                    or current in {"running", "publishing"} and state == "queued" and not stage and not advanced):
                 return
             self._track(identifier, state)
             self._withdraw(identifier)
@@ -368,6 +396,50 @@ class PhoneDesk:
                 self.reports[identifier] = time.monotonic(), message, None
                 while len(self.reports) > 12:
                     self.reports.popitem(last=False)
+
+    def _offer(self, identifier, when, report, *, retried=False, displayed=False, reserved=False):
+        """持锁签出一份可撤销的前台或后台回执。只有声卡交付才更新最近一次听到的任务。"""
+        claim = self.offered[identifier] = _ReportClaim(
+            identifier, when, report.cloud, report.status, retried, self.playback, self.versions[identifier],
+            b"" if self.cloud_voice else sha256(report.local.encode("utf-8")).digest(),
+            displayed=displayed, reserved=reserved)
+        while len(self.offered) > 12:
+            self.offered.popitem(last=False)[1].active = False
+        return claim
+
+    def check_report(self, identifier, version, report, revision):
+        """主动查询先占用这一版本的通知。未听过的结果可归还，先前已听过的不会再自动播报。"""
+        with self.lock:
+            current = self.states.get(identifier)
+            if (self.closed.is_set() or current is None or version is not self.versions.get(identifier)
+                    or not self._accept_revision(identifier, revision)
+                    or current in {"completed", "partial", "deferred", "cancelled"} - {report.status}):
+                return None
+            pending = self.reports.get(identifier)
+            previous = self.offered.get(identifier)
+            heard = previous is not None and previous.repeatable()
+            now = when = time.monotonic()
+            retried = reserved = False
+            if current != report.status:
+                # 查询可能比调度器的终态回调先到。接手通知，稍后的同状态事件不重复签发。
+                self._track(identifier, report.status)
+                reserved = True
+            elif pending:
+                when, _, returned = pending
+                retried = bool(returned and returned.retried)
+                reserved = not (returned and returned.delivered)
+            elif previous:
+                when, retried = previous.when, previous.retried
+                reserved = previous.reserved and not previous.delivered
+            if not 0 <= now - when <= 240:
+                # 明确追问可以重新读取当前任务，但不能把过期的后台通知重新排队。
+                when, reserved = now, False
+            self._withdraw(identifier)
+            claim = self._offer(identifier, when, report, retried=retried, reserved=reserved)
+            # 仍在有效期的同版同文曾经播过。再次查询尚未出声时只保留既有复听权，不算新交付。
+            claim.heard_before = (heard and previous.version is claim.version and previous.status == claim.status
+                                  and previous.line == claim.line and previous.local_digest == claim.local_digest)
+            return claim
 
     def next_report(self):
         """只在调用方确认用户和前台都空闲时取出，过时的结果留在任务中心。"""
@@ -378,13 +450,8 @@ class PhoneDesk:
                 if previous is not None and previous.delivered:
                     continue
                 if 0 <= time.monotonic() - when <= 240:
-                    self.offered[identifier] = _ReportClaim(
-                        identifier, when, report.cloud, report.status, previous is not None,
-                        self.playback, self.versions[identifier],
-                        b"" if self.cloud_voice else sha256(report.local.encode("utf-8")).digest(),
-                        displayed=bool(previous and previous.displayed))
-                    while len(self.offered) > 12:
-                        self.offered.popitem(last=False)[1].active = False
+                    self._offer(identifier, when, report, retried=bool(previous and previous.retried),
+                                displayed=bool(previous and previous.displayed), reserved=True)
                     return report
         return None
 
@@ -407,9 +474,9 @@ class PhoneDesk:
                              if item.repeatable() and self.versions.get(item.identifier) is item.version), None)
         return None
 
-    def return_report(self, claim, local):
-        """同次授权重连只归还一次零交付的文字，保留原截止时间，撤销先前的签发身份。"""
-        if (not isinstance(claim, _ReportClaim) or claim.delivered or claim.retried
+    def return_report(self, claim, local, *, reconnect=True):
+        """同次授权重连只归还一次未听的文字。普通插话不消耗重连次数，也不延长截止时间。"""
+        if (not isinstance(claim, _ReportClaim) or claim.delivered or reconnect and claim.retried
                 or not claim.current() or self.closed.is_set()):
             return False
         renewed = receipt(claim.status, str(claim.line), public=True)
@@ -425,6 +492,7 @@ class PhoneDesk:
                     or claim.delivered or len(self.reports) >= 12):
                 return False
             self._withdraw(identifier)
+            claim.retried |= reconnect
             self.reports[identifier] = claim.when, renewed, claim
             self.reports.move_to_end(identifier, last=False)
             return True
@@ -447,22 +515,37 @@ class PhoneDesk:
             if not self.closed.is_set():
                 return self.claims.capture(plan, self.states, self.topics).identifier
 
+    def same_target(self, plan, target, states):
+        """调度锁内只读同会话状态复核。未收到归类事件的在途项可能同类，不能据此自动选择另一项。"""
+        with self.lock:
+            if self.closed.is_set() or target not in self.states or target not in states:
+                return False
+            if any(key not in self.states and state in {"queued", "running", "paused", "needs_input"}
+                   for key, state in states.items()):
+                return False
+            current = {key: states[key] for key in self.states if key in states}
+            return self.claims.capture(plan, current, self.topics).identifier == target
+
     def version(self, identifier):
         """取这项任务当前的事件标记。同名、同内容的其他任务不影响主动查询。"""
         with self.lock:
             return None if self.closed.is_set() else self.versions.get(identifier)
 
-    def seen(self, identifier, state, version=None):
-        """主动查到终态与完成回调可能同时发生，先记下已读再撤回重复投递。"""
+    def seen(self, identifier, state, version=None, *, guard=None, revision=None):
+        """处理手动已读或瞬时进度。排队、运行和控制提示只在对应版本未变时允许播放。"""
         with self.lock:
             if (self.closed.is_set() or identifier in self.removed
                     or version is not None and version is not self.versions.get(identifier)
+                    or guard is not None and (identifier not in self.states
+                                              or not self._accept_revision(identifier, revision))
                     or self.states.get(identifier) in {"completed", "partial", "deferred", "cancelled"} - {state}):
                 return False
-            if state in {"completed", "partial", "needs_input", "failed", "deferred", "no_answer", "paused"}:
+            if (state in {"completed", "partial", "needs_input", "failed", "deferred", "no_answer", "paused"}
+                    or guard is not None and self.states.get(identifier) != state):
                 self._track(identifier, state)
                 self._withdraw(identifier)
-            return True
+            marker = self.versions.get(identifier)
+        return guard is None or guard.bind_validity(lambda: self.versions.get(identifier) is marker)
 
 
 class PhoneWork:
@@ -479,6 +562,7 @@ class PhoneWork:
         self._owner = object()
         self._bindings = {}
         self._withdrawn = OrderedDict()
+        self._checked = OrderedDict()
         self.table_reads = {}
         self.prior = self.website = None
         self._prior_access = ()
@@ -550,8 +634,12 @@ class PhoneWork:
 
     def close(self):
         """清除本次连接上的待执行计划，已提交工作不再依赖这个对象。"""
+        reconnect = self._alive()
         self.closed.set()
         with self.lock:
+            if reconnect:
+                self._release_checked(closing=True)
+            self._checked.clear()
             self.plans.clear()
             self._bindings.clear()
             self._withdrawn.clear()
@@ -563,6 +651,9 @@ class PhoneWork:
     def retract(self):
         """撤销尚未补齐的城市、网站选择及前一轮指代，不向后台调度器发控制指令。"""
         with self.lock:
+            for _, claim, _ in self._checked.values():
+                claim.reserved = False
+            self._checked.clear()
             self.pending_city = self.website = self.prior = self.recent = None
             self._prior_access = ()
             self.turn += 1
@@ -748,9 +839,39 @@ class PhoneWork:
                     self._bindings.pop(expired, None)
         return plan
 
+    def _release_checked(self, *, closing=False):
+        """持连接锁归还被打断或断流时尚未播放的结果，只转交文字，不把连接或音频留在工作台。"""
+        for key, (guard, claim, local) in tuple(self._checked.items()):
+            if claim.current() and not claim.delivered:
+                if guard.report_authorized is not None and not guard.report_authorized(reconnect=closing):
+                    claim.active = False
+                elif not closing and not guard.is_set():
+                    continue
+                else:
+                    # 百炼先发字幕再整段入队。短断重建后只重合成声音，字幕不能重复。
+                    if self.desk.cloud_voice and guard.submitted:
+                        claim.displayed = True
+                    self.desk.return_report(claim, local, reconnect=closing)
+            self._checked.pop(key)
+
+    def transfer_checked(self, guard):
+        """把尚未出声的状态查询交给同一连接已有的单句缓冲。连接对象和声音始终不进入工作台。"""
+        claim = guard.report_claim
+        with self.lock:
+            pending = self._checked.get(claim.identifier) if claim else None
+            if (not pending or pending[0] is not guard or pending[1] is not claim or not self._alive()
+                    or guard.is_set() or claim.delivered or not claim.current() or guard.first_audible is None):
+                return None
+            self._checked.pop(claim.identifier)
+            return pending[2] or Receipt(str(claim.line), claim.line, claim.status)
+
     def next_report(self):
-        """音频线程只取一个已经准备好的短回执，不操作磁盘和模型。"""
-        return self.desk.next_report() if self._alive() else None
+        """空闲时只取一个已经准备好的短回执，不操作磁盘和模型。"""
+        with self.lock:
+            if self._alive():
+                self._release_checked()
+                return self.desk.next_report()
+        return None
 
     def report_current(self, line):
         """在实际补读前再次检查所选服务、会话和是否已主动听过结果。"""
@@ -762,6 +883,10 @@ class PhoneWork:
         if claim is None or claim.delivered:
             guard.set()
             return False
+        return self._bind_claim(claim, guard)
+
+    def _bind_claim(self, claim, guard):
+        """主动查询和后台通知都绑定原签发对象及当前授权，回调不能重新挑选一条同文回执。"""
 
         def current():
             """声卡先于接收线程观察到撤权时，旧签发永久作废。单纯设备短断仍可归还文字。"""
@@ -770,12 +895,13 @@ class PhoneWork:
             return claim.current()
 
         guard.report_claim = claim
-        return guard.bind_validity(current)
+        # 前台已有采集检查。先撤销签发，不能让已失效的设备检查短路，重连时又认领旧回执。
+        return guard.bind_validity(current, first=True)
 
     def return_report(self, guard, local=None):
         """仅连接轮换或断流调用。主动停止、已播放和跨授权的结果不能再次入队。"""
         guard.set()
-        return (self._alive() and not guard.consumed
+        return (self._alive() and not guard.played_report
                 and (guard.report_authorized is None or guard.report_authorized(reconnect=True))
                 and self.desk.return_report(guard.report_claim, local))
 
@@ -838,7 +964,7 @@ class PhoneWork:
             else:
                 verified = table is not None and table[0] is guard and type(evidence) is str and table[1] == evidence
                 result = await asyncio.to_thread(self._execute, plan, evidence, stopped, *token[1:],
-                                                 verified_table=verified, binding=binding)
+                                                 verified_table=verified, binding=binding, playback=guard)
         except asyncio.CancelledError:
             # asyncio 取消等待并不会停止 to_thread 中的工作，受理前还要通知它放弃计划。
             abandoned.set()
@@ -862,7 +988,7 @@ class PhoneWork:
             return failure()
         return result if self._alive() and not guard.is_set() else failure()
 
-    def _execute(self, plan, evidence, stopped, when, turn, follow, *, verified_table=False, binding=None):
+    def _execute(self, plan, evidence, stopped, when, turn, follow, *, verified_table=False, binding=None, playback=None):
         """明确区分前台即时回执、可控后台任务和本次会话的任务控制。"""
         if stopped():
             return failure()
@@ -871,7 +997,7 @@ class PhoneWork:
                 self._remember(turn, pending=(when, plan.text))
             return receipt("needs_input", plan.prompt, public=True)
         if plan.kind == "control":
-            return self._control(plan, stopped, binding)
+            return self._control(plan, stopped, binding, playback)
         if plan.kind in {"local", "website", "memory"} and self.desk.model not in LOCAL_MODELS:
             return receipt("needs_input", "这项操作需要切到本地任务大脑。", public=True)
         if plan.kind == "memory":
@@ -1046,7 +1172,7 @@ class PhoneWork:
             return None
         return checked
 
-    def _control(self, plan, stopped, binding):
+    def _control(self, plan, stopped, binding, playback):
         """目标、会话和状态在修改之前再次校验，拒绝将普通‘停’解释成撤回任务。"""
         from src.brain.agent.task_manager import TaskManager
         if plan.scope[1] == "overview":
@@ -1071,7 +1197,8 @@ class PhoneWork:
         if not target or self.desk.version(target) is None:
             return receipt("needs_input", "没有唯一对应的任务，请在任务列表里指定。", public=True)
         manager = self.host.start_tasks()
-        _, wanted = control_filters(plan.text)
+        request = task_request(plan.text)
+        wanted = request.state
         for attempt in range(3):
             version = self.desk.version(target)
             if stopped():
@@ -1083,14 +1210,34 @@ class PhoneWork:
             expected = {"expected_state": wanted} if wanted and not attempt else {}
             if action != "status" and isinstance(manager, TaskManager):
                 expected["should_stop"] = stopped
+                # 明说“刚才”的任务已按开口时的交办次序绑定。泛称或状态限定才须二次核对是否仍然唯一。
+                if not binding.pending and (wanted or request.reference != "latest"):
+                    expected["same_target"] = lambda states: self.desk.same_target(plan, target, states)
             result = manager.phone_status(target, self.desk.session, action, **expected)
             if not result:
                 break
             status = result["status"]
             if stopped():
                 return failure()
-            if self.desk.seen(target, status, version):
-                return _brief(status, result)
+            reply = _brief(status, result)
+            if _announced(status, result):
+                if not callable(getattr(playback, "bind_validity", None)):
+                    return failure()
+                with self.lock:
+                    if not self._alive() or stopped(wait=False):
+                        return failure()
+                    claim = self.desk.check_report(target, version, reply, result.get("phone_revision"))
+                    if claim is None:
+                        continue
+                    playback.receipt_only = True
+                    self._bind_claim(claim, playback)
+                    if claim.reserved:
+                        self._checked[target] = (playback, claim, None if self.desk.cloud_voice else reply)
+                        while len(self._checked) > 12:
+                            self._checked.popitem(last=False)
+                    return reply
+            elif self.desk.seen(target, status, version, guard=playback, revision=result.get("phone_revision")):
+                return reply
         if self.desk.version(target) is not None:
             return receipt("needs_input", "这项任务的进度刚有更新，请在任务列表里查看。", public=True)
         return receipt("needs_input", "这次会话里找不到对应的任务。", public=True)

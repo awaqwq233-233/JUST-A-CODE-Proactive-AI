@@ -110,6 +110,7 @@ class TaskSpeechQueue:
         """绑定任务来源和轻量状态回调，不打开设备或创建网络连接。"""
         self.pipeline, self.callbacks, self.clock = pipeline, callbacks, clock
         self.pending = self.active = self._held = None
+        self._accepted = None
         self.seen, self.guards = deque(maxlen=64), deque(maxlen=64)
         self.counters = Counter()
 
@@ -274,6 +275,7 @@ class TaskSpeechQueue:
                 if job:
                     self._notify("cancelled", job, "session_changed")
             self.pending = self.active = self._held = None
+            self._accepted = None
             self.guards.clear()
 
     def next_input(self, ready, remaining):
@@ -294,6 +296,13 @@ class TaskSpeechQueue:
             if self.active or not self.pending:
                 return None
             job = self.pending
+            # 拦下本地旧声不会取消引擎中已受理的合成。保持收音，等终包后再用唯一合成位。
+            if self._accepted:
+                _, generation, until = self._accepted
+                if generation == job.generation and now < until:
+                    self.counters["wait_for_voice"] += 1
+                    return None
+                self._accepted = None
             required = 5 if job.purpose in {"visual", "greeting"} else 15
             if job.long_count:
                 # 每组最少占一次上行；没有足够轮次时不启动注定无法交付的整列。
@@ -443,10 +452,18 @@ class TaskSpeechQueue:
     def event(self, event, *, accurate=True):
         """要求准确文字与非静音原生 PCM；完成表示收到全部音频，不代替听感验收。"""
         with self.pipeline.lock:
-            job = self._current(event.get("id"))
+            identifier, state = event.get("id"), event.get("state")
+            # 即使用户已插话，仍须消费已发送那段的受理和终包。只保留编号、代次和有界等待。
+            if state == "accepted" and not self._accepted:
+                sent = self.active
+                if sent and sent.identifier == identifier and isinstance(sent.cancellation, PhoneGuard):
+                    self._accepted = (identifier, sent.generation, min(sent.deadline, self.clock() + 10))
+            elif state in ("completed", "error") and self._accepted and self._accepted[0] == identifier:
+                self._accepted = None
+            job = self._current(identifier)
             if not job:
                 return
-            if event.get("state") == "accepted":
+            if state == "accepted":
                 self._notify("started", job)
                 return
             if self._complete(job, event):

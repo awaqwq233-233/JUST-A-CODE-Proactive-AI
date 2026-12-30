@@ -466,8 +466,11 @@ class _Conversation:
                 elif turn.pending_text:
                     self.playback_history.publish_model(turn.guard, turn.pending_text)
             if turn.notice:
-                reread = turn.notice[0] if turn.guard.repeat_model is not None else None
+                notice = turn.notice
+                reread = notice[0] if turn.guard.repeat_model is not None else None
                 turn.deliver_pending_notice()
+                if self.idle and turn.guard.report_claim is not None:
+                    self.idle.keep_checked(self, turn.guard, notice)
                 if reread and not turn.cancelled():
                     self.playback_history.remember(turn.guard, "", reread)
             if turn.check:
@@ -722,6 +725,13 @@ class _Conversation:
                 self._drop_withdrawn(turn)
         if turn.handles_task:
             turn.guard.bind_validity(self._task_connected)
+            if getattr(turn.plan, "kind", "") == "control":
+                # 一次性的状态查询或控制没有可恢复的执行断点。查库返回前被插问也不能让用户续它。
+                turn.guard.receipt_only = True
+                if self.idle:
+                    voice = self.client.voice
+                    turn.guard.report_authorized = lambda *, reconnect=False: (
+                        self.idle._authorized(self) and self.client.voice == voice)
         # 检索资格只取完整的原始语句。不能把否定、转述或工具尾句切掉，再拿局部问句发图。
         if bound and turn is self.turn and not (failed or stop or switch or numeric or turn.handles_task or turn.recalling):
             turn.confirm_brand(text)
@@ -1009,13 +1019,14 @@ class _Conversation:
         self._unbound.clear()
         self._unbound_until = None
         self._outstanding.clear()
-        work, self.work = self._session_work, None
-        self._session_work = self._work_factory = None
+        # 未听的主动进度查询还要核对原工作台和授权。关闭后再解绑，不能凭新连接的同意归还旧文字。
+        work = self._session_work
         if work is not None:
             try:
                 work.close()
             except Exception:
                 self.client.count(phone_work_close_failed=1)
+        self.work = self._session_work = self._work_factory = None
 
     def _check_input(self):
         """取包等待期间也可能断流。已失效连接的旧声音不得上行，非传输类错误继续直接失败。"""

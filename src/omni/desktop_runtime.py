@@ -359,7 +359,8 @@ class GatewayRuntime:
             desk.event(state, detail)
         if state == "stage_status":
             return
-        detail = {key: value for key, value in detail.items() if key not in ('phone_session', 'phone_summary')}
+        detail = {key: value for key, value in detail.items()
+                  if key not in ('phone_session', 'phone_summary', 'phone_revision')}
         DesktopCallbacks(self).on_task_event(state, detail)
         pipeline = self._desktop_pipeline()
         if pipeline:

@@ -198,8 +198,9 @@ class LiveDevices:
                     guard.consumed += count
                     if guard.answer_copy is not None:
                         guard.answer_copy.played = guard.consumed
-                    # 旧连接正在退出时，归还的文字也必须知道本次回调是否已经交付首块。
-                    if count and guard.report_claim is not None:
+                    # 首块可能全是静音。即使连接正在退出，也只把交付了有效声音的文字标为已听。
+                    if (count and guard.report_claim is not None and guard.first_audible is not None
+                            and guard.consumed > guard.first_audible):
                         guard.report_claim.delivered = True
             else:
                 # 前缀与原余音在同一次回调无缝衔接。单独计量，原始交付游标不能倒退或越过下一项。
@@ -342,8 +343,9 @@ class LiveDevices:
             pcm, cancellation = samples if isinstance(samples, tuple) else (samples, None)
             ready_at = self._clock() + (0 if complete else self.playback_prebuffer_seconds)
             if isinstance(cancellation, PhoneGuard):
-                if (cancellation.relation or cancellation.cloud_reply) and cancellation.first_audible is None:
-                    # 知识追问和延长收尾都需要已出声。入队线程分块找首个非静音样本，声卡只需推进游标。
+                if (cancellation.first_audible is None
+                        and (cancellation.relation or cancellation.cloud_reply or cancellation.report_claim is not None)):
+                    # 回执、知识追问和延长收尾都需要已出声。入队线程分块找首个非静音样本，声卡只推进游标。
                     for offset in range(0, len(pcm), 24000):
                         voiced = np.abs(pcm[offset:offset + 24000]) > .001
                         if voiced.any():

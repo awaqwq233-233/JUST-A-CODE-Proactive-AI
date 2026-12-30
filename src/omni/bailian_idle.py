@@ -4,6 +4,8 @@ from dataclasses import dataclass
 import queue
 import time
 
+import numpy as np
+
 from .bailian_prompt import NarrationGuard
 from .bailian_protocol import MAX_IMAGE_BYTES
 from .phone_cloud import CloudReply
@@ -21,6 +23,13 @@ class _UnheardReport:
     pcm: object = None
     prepared: bool = False
     displayed: bool = False
+    foreground: object = None
+    voice: str = ""
+
+    @property
+    def guard(self):
+        """借用主动查询时仅引用当轮播放标记，不持有它的图像、转写或回答对象。"""
+        return self.owner.guard if self.owner is not None else self.foreground
 
 
 class PhoneIdle:
@@ -58,6 +67,20 @@ class PhoneIdle:
             return False
         return True
 
+    def keep_checked(self, session, guard, notice):
+        """同连接的主动查询若还没出声，借用唯一未听栏保留已核验单句，不重申请语音。"""
+        line, pcm, kind = notice
+        claim = guard.report_claim
+        if (self._unheard or not claim or kind != "phone_work_reply" or line is not claim.line
+                or not valid_cloud_line(line) or not isinstance(pcm, np.ndarray)
+                or pcm.ndim != 1 or pcm.dtype != np.float32 or not 0 < guard.submitted == len(pcm) <= 24 * 24000):
+            return
+        transfer = getattr(session.work, "transfer_checked", None)
+        if callable(transfer) and transfer(guard):
+            claim.displayed = True
+            self._unheard = _UnheardReport(line, claim.when, pcm=pcm, prepared=True, displayed=True,
+                                           foreground=guard, voice=session.client.voice)
+
     def cancel(self, *, keep_unheard=False):
         """开口让出声卡。尚未交付的结果等空闲再说，已出声、明确停播和退出的结果均不可复活。"""
         self._epoch += 1
@@ -65,9 +88,9 @@ class PhoneIdle:
         self._local_hold = None
         turn, self.reply = self.reply, None
         pending = self._unheard
-        if pending and (not keep_unheard or pending.owner.guard.consumed):
+        if pending and (not keep_unheard or pending.guard.played_report):
             self._unheard = None
-            if pending.owner is not turn:
+            if pending.owner and pending.owner is not turn:
                 pending.owner.close()
         if turn:
             if self._unheard and pending.owner is turn and pending.gate and pending.gate.requested:
@@ -87,7 +110,7 @@ class PhoneIdle:
         if pending and self.reply and pending.owner is self.reply:
             guard = self.reply.guard
             guard.paused = True
-            if not guard.is_set() and 0 < guard.consumed < guard.submitted:
+            if not guard.is_set() and guard.played_report and guard.consumed < guard.submitted:
                 self.quiet_since = None
                 pending.pcm = None
                 return guard
@@ -114,9 +137,9 @@ class PhoneIdle:
         pending = self._unheard
         try:
             if (pending and session.client._view_allowed() and self._current(session, pending)
-                    and not pending.owner.guard.consumed):
+                    and not pending.guard.played_report):
                 give_back = getattr(session.work, "return_report", None)
-                if callable(give_back) and give_back(pending.owner.guard):
+                if callable(give_back) and give_back(pending.guard):
                     session.client.count(phone_work_report_returned=1)
         finally:
             self.cancel()
@@ -132,6 +155,7 @@ class PhoneIdle:
     def _current(self, session, pending):
         """手动询问过结果、任务状态改变、授权撤回或超时后，即使已有声音也不得再播。"""
         if (self._unheard is not pending or not self._authorized(session) or not valid_cloud_line(pending.line)
+                or session.client.voice != pending.voice
                 or not 0 <= time.monotonic() - pending.claimed <= 240):
             return False
         check = getattr(session.work, "report_current", None)
@@ -149,11 +173,12 @@ class PhoneIdle:
         if now - self.quiet_since < 1 or not callable(next_report) or not session._task_connected():
             return None
         if pending := self._unheard:
-            if pending.owner.guard.consumed or not self._current(session, pending):
-                pending.owner.close()
+            if pending.guard.played_report or not self._current(session, pending):
+                if pending.owner:
+                    pending.owner.close()
                 self._unheard = None
             else:
-                return pending if pending.owner.check.done() else None
+                return pending if pending.foreground is not None or pending.owner.check.done() else None
         try:
             report = next_report()
             if report is None:
@@ -167,17 +192,20 @@ class PhoneIdle:
             session.client.count(phone_work_invalid_receipt=1)
             self.quiet_since = None
             return None
-        self._unheard = _UnheardReport(line, now)
+        self._unheard = _UnheardReport(line, now, voice=session.client.voice)
         return self._unheard
 
     def poll(self, session, *, onset=None):
         """每个手机音频包最多接手一个请求。管理播报时只看状态，不等待合成或播放。"""
-        if self._unheard and not self._authorized(session):
+        if self._unheard and (not self._authorized(session) or self._unheard.voice != session.client.voice):
             # 暂时让出声卡时 owner 不在 reply 中。撤权必须立即销毁副本，不能等下一次空闲才检查。
             owner, self._unheard = self._unheard.owner, None
             if self.reply is owner:
                 self.reply = None
-            owner.close()
+            if owner:
+                owner.close()
+        if self._unheard and self._unheard.foreground and self._unheard.guard.played_report:
+            self._unheard = None
         if onset is not None:
             guard = self.opening()
             if guard and not any(guard in group for group in session.interruption.reviews.values()):
@@ -187,8 +215,8 @@ class PhoneIdle:
         if self.reply:
             if self._unheard and self._unheard.owner is self.reply:
                 guard = self.reply.guard
-                if guard.consumed:
-                    # 声卡已拿到整段，不再保留补播副本。直到最后一个样本，仍须按原凭据撤销余音。
+                if guard.played_report:
+                    # 首个有效样本已交付，不再保留补播副本。直到最后一个样本，仍须按原凭据撤销余音。
                     self._unheard.pcm = None
                 if guard.consumed and guard.consumed >= guard.submitted:
                     self._unheard = None
@@ -216,8 +244,10 @@ class PhoneIdle:
         self.reply = CloudReply(session.client, session.devices, None, None, False)
         if kind == "report":
             self.reply.guard.receipt_only = True
-            self.reply.guard.report_authorized = lambda *, reconnect=False: self._authorized(session)
-            payload.owner = self.reply
+            voice = session.client.voice
+            self.reply.guard.report_authorized = lambda *, reconnect=False: (
+                self._authorized(session) and session.client.voice == voice)
+            payload.owner, payload.foreground = self.reply, None
             bind = getattr(session.work, "bind_report", None)
             if callable(bind) and bind(payload.line, self.reply.guard) is False:
                 self.cancel()

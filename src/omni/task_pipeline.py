@@ -516,7 +516,7 @@ class TaskPipeline:
         opening = self._phone_candidates.pop(sequence)
         pending = self._pending_report
         if (question and pending and pending.guard in self.interruption.reviews.get(sequence, ())
-                and not pending.guard.consumed and pending.guard.recoverable()):
+                and not pending.guard.played_report and pending.guard.recoverable()):
             # 当前开口确实截住了尚未听到的报告。主动让路不消耗合成失败次数。
             pending.attempts -= 1
             self.counters["phone_report_deferred"] += 1
@@ -684,16 +684,22 @@ class TaskPipeline:
                 return work
 
     def report_audio(self, guard, samples=None):
-        """仅缓存当前签发且完整入队的单句原声，最多 24 秒，播出首个样本后不再返回。"""
+        """仅缓存当前签发且完整入队的单句原声，最多 24 秒，播出有效样本后不再返回。"""
         with self.lock:
             pending = self._pending_report
             claim = guard.report_claim
+            complete = (isinstance(samples, np.ndarray) and samples.ndim == 1 and samples.dtype == np.float32
+                        and 0 < guard.submitted == len(samples) <= 24 * 24000)
+            if (complete and claim and guard is self.response_guard
+                    and (not pending or pending.guard.played_report or not pending.current(self.phone_work))):
+                # 前台主动查结果也只占这一个缓存位，不能挤掉另一项仍有效的未听通知。
+                transfer = getattr(self.phone_work, "transfer_checked", None)
+                if callable(transfer) and (report := transfer(guard)):
+                    pending = self._pending_report = _PendingReport(self.phone_work, report, guard, 1)
             if (not pending or pending.guard is not guard or not claim or claim.delivered
-                    or guard.consumed or guard.is_set() or not pending.current(self.phone_work)):
+                    or guard.is_set() or not pending.current(self.phone_work)):
                 return None
-            if (samples is not None and pending.pcm is None and isinstance(samples, np.ndarray)
-                    and samples.ndim == 1 and samples.dtype == np.float32
-                    and 0 < guard.submitted == len(samples) <= 24 * 24000):
+            if complete and pending.pcm is None:
                 pending.pcm = samples.copy()
                 pending.pcm.flags.writeable = False
             return pending.pcm
@@ -723,7 +729,7 @@ class TaskPipeline:
                 return None
             pending = self._pending_report
             self._pending_report = None
-            if (pending and not pending.guard.consumed and pending.attempts < 2
+            if (pending and not pending.guard.played_report and pending.attempts < 2
                     and pending.current(self.phone_work)):
                 report, attempts = pending.report, pending.attempts
             else:
@@ -919,7 +925,7 @@ class TaskPipeline:
         with self.lock:
             self.playback_history.expire()
             if pending := self._pending_report:
-                if pending.guard.consumed:
+                if pending.guard.played_report:
                     pending.pcm = None
                 if not pending.current(self.phone_work):
                     # 界面删除、补件或撤权可能发生在合成后、实际出声前。只撤销这条报告的音频。

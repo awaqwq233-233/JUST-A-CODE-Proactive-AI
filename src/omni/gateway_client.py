@@ -159,6 +159,14 @@ class GatewayClient(VoiceClient):
         from .phone_receipt import Receipt, failure
         from .phone_work import PhoneWork
         sequence, guard, work, plan, evidence = dispatch
+        source, voice, native = self._pipeline, self._speech, self._native
+
+        def authorized(*, reconnect=False):
+            """仅同次授权可接回还没听到的终态。短断时工作台已解绑，主动停止和切换入口都算撤权。"""
+            return (self._phone_authorized() and self.phone_work_factory is self._initial_work_factory
+                    and source is not None and not source.stopped.is_set()
+                    and self._speech is voice and self._native is native
+                    and (reconnect or self._pipeline is source and source.phone_work is work))
 
         def active():
             """只在受理前检查当前开口。提交成功后，后台任务不再依赖前台话轮或声卡。"""
@@ -169,6 +177,8 @@ class GatewayClient(VoiceClient):
 
         if not guard.bind_validity(lambda: self._view_current(devices)) or not active():
             return
+        if getattr(plan, "kind", "") == "control":
+            guard.report_authorized = authorized
         try:
             if isinstance(work, PhoneWork) and work.may_read_table(plan):
                 with self._pipeline.lock:
@@ -1037,11 +1047,12 @@ class GatewayClient(VoiceClient):
               and time.monotonic() - self._last_assistant_output >= 1.2 and self._side_idle(devices)
               and (report := self._pipeline.side_turn())):
             sequence, text, guard = report
-            source = self._pipeline
+            source, voice, native = self._pipeline, self._speech, self._native
 
             def authorized(*, reconnect=False):
                 """短断退还文字时管线已解绑工作台，任务来源已在解绑处核实。"""
                 return (self._phone_authorized() and self.phone_work_factory is self._initial_work_factory
+                        and self._speech is voice and self._native is native
                         and (reconnect or self._pipeline is source and source.phone_work is work))
 
             guard.report_authorized = authorized

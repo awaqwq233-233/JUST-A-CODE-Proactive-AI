@@ -160,6 +160,8 @@ class TaskManager:
             source = record.get('source', {})
             if source.get('kind') == 'phone_voice' and source.get('session'):
                 detail['phone_session'] = source['session']
+                if type(record.get('revision')) is int:
+                    detail['phone_revision'] = record['revision']
                 if state in TERMINAL and record.get('phone_summary'):
                     detail['phone_summary'] = record['phone_summary']
                 if state == 'paused' and not self.closing.is_set():
@@ -187,11 +189,12 @@ class TaskManager:
                 if should_stop is None or not should_stop(wait=False):
                     record = self.store.create(task, inputs, source)
                     self.records[record['task_id']] = record
+                    saved = record.copy()
                     break
             # 取锁期间可能刚有新开口。只在锁外等转写判定，误触释放后重新核验，绝不重做已受理的提交。
             if should_stop():
                 raise AgentRefused('提交前本次语音请求已撤回')
-        self.emit('queued', record, first_enqueue=True)
+        self.emit('queued', saved, first_enqueue=True)
         self._notify()
         return record['task_id']
 
@@ -234,8 +237,9 @@ class TaskManager:
         finally:
             self.lock.release()
 
-    def phone_status(self, task_id, session, action='status', *, expected_state='', should_stop=None):
-        """同锁复核会话及所指状态，防止工作台刚恢复任务时执行过期的“取消暂停的任务”。"""
+    def phone_status(self, task_id, session, action='status', *, expected_state='', should_stop=None,
+                     same_target=None):
+        """同锁复核归属、状态及目标唯一性。限定语只能用同次授权下的编号和状态复核。"""
         with self.lock:
             record = self.records.get(task_id)
             source = (record or {}).get('source', {})
@@ -244,6 +248,12 @@ class TaskManager:
             state = record['status']
             if expected_state and state != expected_state:
                 return {}
+            if same_target is not None:
+                states = {key: item['status'] for key, item in self.records.items()
+                          if item.get('source', {}).get('kind') == 'phone_voice'
+                          and item['source'].get('session') == session}
+                if not same_target(states):
+                    return {}
             if should_stop is not None and should_stop(wait=False):
                 return {}
             if action == 'resume' and state == 'paused' and not self._running(task_id):
@@ -257,6 +267,8 @@ class TaskManager:
                 self.control(task_id, 'pause')
             result = {key: record[key] for key in ('status', 'message', 'report', 'answer', 'phone_summary')
                       if key in record}
+            if type(record.get('revision')) is int:
+                result['phone_revision'] = record['revision']
             if result['status'] == 'paused':
                 result['auto_pause'] = _auto_pause(record)
             return result
@@ -282,7 +294,9 @@ class TaskManager:
             if not self._mark_control(record, action):
                 return action == 'cancel' and record['status'] not in TERMINAL | {'corrupt'}
             self.store.save(record)
-        self.emit(record['status'], record)
+            # 锁外发事件不能读到同一项后来的恢复版本。仅复制顶层，不复制或持久化附件。
+            saved = record.copy()
+        self.emit(saved['status'], saved)
         self._notify()
         return True
 
@@ -322,7 +336,8 @@ class TaskManager:
             record.update(status='queued', control=None, stalls=0, failures=0, message='')
             self.announced_running.discard(task_id)
             self.store.save(record)
-        self.emit('queued', record)
+            saved = record.copy()
+        self.emit('queued', saved)
         self._notify()
 
     def approve_action(self, task_id):
@@ -339,7 +354,8 @@ class TaskManager:
             record.update(status='queued', control=None, message='', stalls=0)
             record.pop('action_request', None)
             self.store.save(record)
-        self.emit('queued', record)
+            saved = record.copy()
+        self.emit('queued', saved)
         self._notify()
 
     def stop_computer_actions(self):
@@ -580,6 +596,7 @@ class TaskManager:
                 record.update(status='needs_input', message=str(error)[:500])
         finally:
             with self.lock:
+                saved = None
                 control = record.get('control')
                 if record['status'] not in TERMINAL:
                     if control:
@@ -594,12 +611,18 @@ class TaskManager:
                     self.active = None
                 if record['status'] == 'queued':
                     if phone and not self.closing.is_set():
-                        # 只有工作线程明确交回的阶段能让运行中任务重新排队。普通迟到的 queued 事件无效。
+                        # 工作线程明确交回本阶段。工作台另可通过新版本的恢复操作重新排队。
                         self.emit('stage_status', record, stage_status='queued')
                     self._notify()
-            if record['status'] in TERMINAL or record['status'] == 'paused':
-                from .browser_tools import close_browser
-                close_browser(record['task_id'])
-            if record['status'] != 'queued' and self.records.get(record['task_id']) is record:
-                self.announced_running.discard(record['task_id'])
-                self.emit(record['status'], record)
+                else:
+                    # 释放资源时允许界面恢复或删除。锁外不能再用已变化的共享记录代表本阶段。
+                    self.announced_running.discard(record['task_id'])
+                    saved = record.copy()
+            if saved is not None:
+                if saved['status'] in TERMINAL or saved['status'] == 'paused':
+                    from .browser_tools import close_browser
+                    close_browser(saved['task_id'])
+                with self.lock:
+                    current = self.records.get(saved['task_id']) is record and record['status'] == saved['status']
+                if current:
+                    self.emit(saved['status'], saved)
