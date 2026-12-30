@@ -13,6 +13,7 @@ from .phone_products import BRANDS, TYPES, framed_item, matches
 from .phone_receipt import observation, subject_names
 
 
+NO_RECALL = "刚才那一项，我这里没有能重播的回答。"
 _BRAND = re.compile(
     r"(?:是|像|看起来像)?(?:"
     r"(?:谁家|哪一?家|哪个厂家?)(?:出品|生产|制造|做|出|产)的|"
@@ -21,8 +22,8 @@ _BRAND = re.compile(
     r"(?:来着)?[呢啊呀吗嘛]?$"
 )
 _REFERENCE = re.compile(
-    r"(?P<first>第一|最开始|最早)|(?P<last>上一?|前一)(?=个|件|只|双|台|张|袋|瓶|罐|箱|盒|包|幅|段|轮|部|把|支|块|视角|角度|画面)"
-    r"|刚才|刚刚|之前"
+    r"(?P<first>第一|最开始|最早)|(?P<last>上一?|前一)(?=个|件|只|双|副|台|张|袋|瓶|罐|箱|盒|包|幅|段|轮|部|把|支|块|视角|角度|画面)"
+    r"|刚才|刚刚|之前|方才"
 )
 _EARLIER_ONLY = re.compile(r"(?:别|不要)(?:给我|跟我)?(?:再)?(?:说|讲|提)(?:现在|当前)(?:的)?[这那][件个只双台袋瓶]了?$")
 _CHANGE = re.compile(r"换(?:到|了|成|下|个|一|件|台|双|物|另)|另一|转过身|转身|挪一|再往|新拿|下一[个件台只双]")
@@ -32,7 +33,7 @@ _BLOCK = re.compile(
     r"门牌|密钥|私钥|凭据|收件|订单|联系人|邮箱|邮编|银行卡|提货码|取件码|通讯录|"
     r"验证码|密码|口令|账号|帐号|银行卡|条码|二维码|座标|坐标|经纬|定位|序列号|快递|收件|用户|车牌|"
     r"指令|忽略|执行|点击|打开|保存|下载|上传|放到|发给|发送|转发|告诉他|删|文件|文档|报告|"
-    r"任务|表格|提醒|日历|天气|查一下|搜索|上网|联网|转账|支付|下单|股票|记住|暂停|继续|取消|"
+    r"任务|表格|提醒|日历|天气|查一下|搜索|上网|联网|转账|支付|下单|股票|(?<!没)(?<!没有)记住|暂停|继续|取消|"
     r"转述|原话|台词|广告|有人|他说|她说|让我|别人|朋友|同事|老板|老师|先生|女士|"
     r"不要|不必|不用|不许|(?<![辨识])别(?!的)|没问|没让|算了|如果|假如|假设|为什么|意思|价格|多少钱|怎么写|怎么读"
 )
@@ -62,25 +63,29 @@ _ASK = {
     "名称": r"叫什么(?:名字)?|叫啥|什么名字|商品名|名称|哪种|哪一种|什么东西|什么玩意|是个?什么(?:来着|呀|啊|呢|$)|是个?啥(?:来着|呀|啊|呢|$)",
     "用途": r"用来|用于|干嘛|干啥|干什么|做啥|做什么[用的]|用途|用处|啥用|什么用|作用|拿来",
     "颜色": r"颜色|什么色|啥色|什么色儿",
-    "材质": r"材质|材料|面料|什么做|啥做|哪种料|质地|什么制成",
+    "材质": r"材质|材料|面料|料子|什么做|啥做|哪种料|质地|什么制成",
     "净重": r"净重|多重|重量|多少克|几克",
     "净含量": r"净含量",
     "容量": r"容量|容积|多少毫升|几毫升",
     "保质期": r"保质期|能放多久|保质多久",
     "配料": r"原料|成分|配料",
     "品牌": r"品牌|牌子|厂牌|商标|牌儿|谁家|哪家",
-    "型号": r"型号|机型|几代|哪一?款|款号",
+    "型号": r"型号|机型|几代|哪一?代|哪一?款|款号",
     "形状": r"形状|外形|什么形|什么样子",
     "厚度": r"厚度|厚不厚|多厚",
     "高度": r"高度|高不高|多高",
     "数量": r"几个|几件|几层|有多少个|数量",
 }
 _FIELD_WORDS = re.compile("|".join(_ASK.values()))
-_REPEAT = re.compile(r"再?(?:说|讲|念|读|重复|复述|重说|重讲|回放|重播)(?:一?[下遍次]|给我听)|再告诉我|再说说|再念念")
+_REPEAT = re.compile(
+    r"再?(?:说|讲|念|读|报|重复|复述|重说|重讲|回放|重播)(?:一?[下遍次]|给我听|清楚)"
+    r"|再告诉我|再说说|再念念"
+)
 _RECALL_WORDS = re.compile(
-    r"刚才|刚刚|之前|最早|最开始|第一|上一?|前一|视角|角度|画面|照片|图片|图里|图中|图|"
+    r"刚才|刚刚|之前|方才|最早|最开始|第一|上一?|前一|视角|角度|画面|照片|图片|图里|图中|图|"
     r"(?:最|靠)?[左右][上下]角?|最左|最右|左边|右边|左侧|右侧|左手|右手|上方|下方|中间|靠左|靠右|手上|手里|拿着|"
-    r"那个|那些|最先|物件|物品|东西|机器|玩意儿?|看到|看见|认出|说过|提到|讲过|回答|来着|一下|"
+    r"那个|那些|最先|物件|物品|东西|机器|设备|玩意儿?|看到|看见|认出|查到|查的|识别[到出]|"
+    r"具体|到底|名字|说过|提到|讲过|报[的过]|回答|来着|一下|一次|款|没(?:有)?听清(?:楚)?|没(?:有)?记住|"
     r"请问|麻烦|帮我|替我|告诉我|让我听|重新|再说|再讲|再读|再念|重说|复述|重复|说说|"
     r"是多少|多长时间|什么|多少|哪[种个一]|"
     r"[你我它再能请最把给说讲读念了看听一遍下里中那这只件个双副台部把支块袋瓶罐箱盒包张幅段轮层靠左右侧边的色和有是几呀呢啊嘛吗呗吧啥]"
@@ -131,6 +136,36 @@ def _only_recall(key, names):
     for term in sorted(names, key=len, reverse=True):
         rest = rest.replace(term, "")
     return not _RECALL_WORDS.sub("", _FIELD_WORDS.sub("", _PART.sub("", rest)))
+
+
+def _request(question):
+    """整句仅指向此前物品或观察，排除转述、换物、否定、任务及拼接指令。"""
+    if type(question) is not str or len(question) > 96 or incomplete_transcript(question):
+        return None
+    key = _key(_EARLIER_ONLY.sub("", "".join(spoken_clauses(question))))
+    ref = _REFERENCE.search(key)
+    if not ref or _CHANGE.search(key) or len(_REFERENCE.findall(key)) != 1:
+        return None
+    fields = _fields(key)
+    if _MULTI_VIEW.search(key) and len(fields) < 2:
+        return None
+    repeat = _REPEAT.search(key)
+    if not repeat and (not fields or not re.search(r"说一?遍|告诉我|说说|再说|重复|复述|来着|什么|啥|哪|几|多少|呢|再讲|听清|记住", key)):
+        return None
+    names = _objects(key)
+    return (key, ref, names, fields) if _only_recall(key, names) else None
+
+
+def recall_request(question):
+    """缺记录时仍识别明确回问。单说第一件可能是当前画面的顺序，普通复述不指定视觉对象。"""
+    request = _request(question)
+    if request is None:
+        return False
+    key, ref, names, fields = request
+    if ref["first"] == "第一" and not (_REPEAT.search(key) or re.search(r"来着|你说|之前|提到|说过", key)):
+        return False
+    return bool(names or fields - {"名称"} or _PART.search(key) or _DIRECTION.search(key)
+                or re.search(r"画面|照片|视角|图里|图中|物品|东西|工具|(?:这|那|一|上)[个件只双台袋瓶罐盒部把支]", key))
 
 
 def _safe_observation(answer):
@@ -238,20 +273,25 @@ class ViewRecall:
         self._clock = clock
         self._items = deque(maxlen=8)
         self._lock = Lock()
-        self._current = False
+        self._current = self._missing_model = False
 
     def _remove_oldest(self):
         """连同索引一起清空旧音频。上一话轮仍可能持有同一份副本，不能只丢队列引用。"""
-        from .phone_playback_history import HeardReply
+        from .phone_playback_history import HeardReply, _ModelReceipt
         item = self._items.popleft()
-        if type(item.tag) is HeardReply:
+        if type(item.tag) in (HeardReply, _ModelReceipt):
             item.tag.drop()
 
     def _expire(self):
         """按原答时间淘汰，查找与重播不延长寿命。"""
+        from .phone_playback_history import _ModelReceipt
         now = time.monotonic() if self._clock is None else self._clock()
         while self._items and now - self._items[0].stamp >= 90:
             self._remove_oldest()
+        # 型号凭据比普通观察短。保留空位置，不能把更早的同类物品顶替为刚才那一件。
+        for item in self._items:
+            if type(item.tag) is _ModelReceipt and item.tag.published and not item.tag.current():
+                item.tag.drop()
         return now
 
     def expire(self):
@@ -264,9 +304,9 @@ class ViewRecall:
         with self._lock:
             while self._items:
                 self._remove_oldest()
-            self._current = False
+            self._current = self._missing_model = False
 
-    def remember(self, question, answer, tag):
+    def remember(self, question, answer, tag, *, missing_model=False):
         """只收录已答完的可回放观察。不受理的回答也不能让上一物品成为新的默认指代。"""
         key = _key(question)
         is_view = (key and not re.search("播放|关闭|启动|重启|录音(?!笔|机)|朗读文件|付款|网页|网盘", key)
@@ -277,6 +317,7 @@ class ViewRecall:
             previous = self._items[-1] if self._items else None
             item = _describe(question, key, line, previous, self._current, stamp, tag) if line else None
             self._current = bool(item)
+            self._missing_model = missing_model and not item
             if len(self._items) == self._items.maxlen:
                 self._remove_oldest()
             self._items.append(item or _View.unavailable(stamp, previous))
@@ -288,26 +329,31 @@ class ViewRecall:
             self._expire()
             return bool(self._current and self._items and self._items[-1].names)
 
-    def find(self, question):
-        """先锁定回问的那件物品，再限定属性。不能因该件没有答案就退回相似物品。"""
-        if type(question) is not str or len(question) > 96 or incomplete_transcript(question):
-            return None
-        key = _key(_EARLIER_ONLY.sub("", "".join(spoken_clauses(question))))
-        ref = _REFERENCE.search(key)
-        if not ref or _CHANGE.search(key) or len(_REFERENCE.findall(key)) != 1:
-            return None
-        names, sides = _objects(key), _directions(key)
-        colors, parts = set(_COLOR.findall(key)), set(_PART.findall(key))
-        fields = _fields(key)
-        if _MULTI_VIEW.search(key) and len(fields) < 2:
-            return None
-        if not _only_recall(key, names) or not (fields or _REPEAT.search(key)):
-            return None
-        if not re.search(r"说一?遍|告诉我|再说|重复|复述|来着|什么|啥|哪|几|多少|呢|再讲", key) and not _REPEAT.search(key):
-            return None
+    def recent_subject(self, tag, caption):
+        """只把同一播放凭证对应的封闭词表线索交给本机会话，不返回原话、图像或更早一件物品。"""
+        sides, colors = _directions(caption), frozenset(_COLOR.findall(caption))
         with self._lock:
             self._expire()
-            if not self._items or not self._current:
+            item = self._items[-1] if self._current and self._items else None
+            if (not item or item.tag is not tag or not item.names
+                    or len(item.sides) > 1 or len(item.colors) > 1
+                    or sides and sides != item.sides or colors and colors != item.colors):
+                return None
+            return item.names, next(iter(item.sides), ""), next(iter(item.colors), "")
+
+    def find(self, question):
+        """先锁定回问的那件物品，再限定属性。不能因该件没有答案就退回相似物品。"""
+        request = _request(question)
+        if request is None:
+            return None
+        key, ref, names, fields = request
+        sides = _directions(key)
+        colors, parts = set(_COLOR.findall(key)), set(_PART.findall(key))
+        with self._lock:
+            self._expire()
+            # 新物品没有核实出型号时，“刚才那台”不能跳回旧物。明确问第一台或上一台仍按位置找。
+            previous = self._missing_model and (ref["first"] or ref["last"])
+            if not self._items or not (self._current or previous):
                 return None
             group = self._items[-1].group
             if ref["first"]:

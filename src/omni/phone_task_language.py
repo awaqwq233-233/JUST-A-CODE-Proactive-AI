@@ -102,6 +102,29 @@ _UNCLEAR = TaskRequest("unclear")
 _NONE = TaskRequest("")
 
 
+_LAST_SPOKEN = r"(?:(?:你?(?:刚才|刚刚|刚)|(?:刚才|刚刚)你)(?:说|播报|读|念|提到|通知)(?:过|了)?|刚才|刚刚|上一?[个条项])"
+_REPORT = (_LAST_SPOKEN + r"的?(?:那一?[个条项次])?(?:(?:(?:后台)?任务|后台工作)的?(?:结果|回执|播报|完成通知|通知)"
+           r"|后台(?:回执|通知|播报))")
+_REPEAT = (r"(?:请你?|麻烦你?|给我|帮我|你能不能|能不能|可以|能){0,3}"
+           r"(?:再(?:说|念|读|讲|播报|播)|重(?:说|念|读|播)|重新(?:说|念|读|播报)|重复|复述)(?:一遍|一次|一下)")
+_MISSED = r"(?:我)?(?:刚才|刚刚)?没(?:有)?听清(?:楚)?"
+
+
+def report_request(text):
+    """整句须明确复听刚才的任务通知。普通重说、转述、指定其他资料或附加指令均不授权。"""
+    if (not isinstance(text, str) or not ("任务" in text or "后台" in text)
+            or not re.fullmatch(r"[\u4e00-\u9fff\s，,。！？!?、]{4,80}", text)):
+        return _NONE
+    body = _COURTESY.sub("", visual_key(text))
+    if re.fullmatch(r"(?:请问)?(?:你(?:刚才|刚刚|刚)|(?:刚才|刚刚)你)(?:说|播报|提到|通知)(?:的|了)?"
+                    r"(?:是)?(?:哪一?[项个条]|什么)(?:后台)?任务(?:已经|已)?(?:完成|做完|做好|结束|处理完)了?[呢呀啊]?", body):
+        return TaskRequest("repeat_report", state="completed", reference="heard")
+    if re.fullmatch(rf"(?:(?:{_MISSED})?(?:把|将)?{_REPORT}(?:(?:{_MISSED})?{_REPEAT}|{_MISSED})|"
+                    rf"(?:{_MISSED})?{_REPEAT}{_REPORT})[吧吗呢啊呀]?", body):
+        return TaskRequest("repeat_report", reference="heard")
+    return _NONE
+
+
 def _subject(prefix, match, action):
     """逐段消费全部指代。未认识的时间、范围或另一条指令不能静默丢掉。"""
     noun = match["name"] or match[0]
@@ -180,6 +203,8 @@ def task_request(text):
     """保留问号作额外保护。缺标点时仍通过谓语、否定和语气词区分已发生的事与直接指令。"""
     if not isinstance(text, str):
         return _NONE
+    if (report := report_request(text)).action:
+        return report
     translated = _ENGLISH.sub(lambda match: _WORDS[match[0].lower()], text)
     key = visual_key(translated)
     if not _NOUN.search(key) and not re.search("pdf|docx|xlsx", key):

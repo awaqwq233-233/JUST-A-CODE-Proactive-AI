@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, Mock
 import numpy as np
 import pytest
 
+from src.brain.agent.durable import DurableTools
 from src.brain.agent.office_output import read_csv_artifact
 from src.brain.agent.phone_delivery import required_files
 from src.brain.model_config import BAILIAN_35B, MODEL
@@ -428,7 +429,7 @@ def test_gateway_rechecks_authority_at_submission(monkeypatch, replace_work):
 def test_accepted_table_survives_frontend_shutdown(lab, monkeypatch, new_permission, cloud_voice):
     """真实调度器已受理时撤销前台，后台仍应写表；只有原工作台授权能在重连后领取终态。"""
     entered, proceed = threading.Event(), threading.Event()
-    rows = [["菜名", "单价"], ["绿茶", "8元"], ["牛奶", "12元"]]
+    rows = [["品名", "单价"], ["绿茶", "8元"], ["牛奶", "12元"]]
     if cloud_voice:
         lab.work.close()
         lab.desk.close()
@@ -472,18 +473,18 @@ def test_accepted_table_survives_frontend_shutdown(lab, monkeypatch, new_permiss
         finally:
             session._cancel_turns()
 
-    def write_table(prompt, execute, should_stop):
-        """只替换模型推理，实际调用工具暂存、核对并发布可回读的 CSV。"""
-        entered.set()
-        assert proceed.wait(4) and not should_stop()
-        evidence = str(prompt["recent_results"])
-        assert "绿茶" in evidence and "12元" in evidence and CAPTION not in evidence
-        create = {"name": "本次菜单.csv", "rows_json": json.dumps(rows, ensure_ascii=False)}
-        assert json.loads(execute("write_table", create))["status"] == "staged"
-        done = {"status": "completed", "answer": "本次菜单已整理好。", "citations": "V1"}
-        assert json.loads(execute("finish", done))["status"] == "staged"
+    execute = DurableTools.execute
 
-    lab.effect = write_table
+    def hold_write(tools, name, args):
+        """只在真实暂存前停一拍，确认来源和原始行列在断开前台后仍保持一致。"""
+        if name == "write_table":
+            assert "V1" in tools.read_ranges and tools.materials.sources["V1"]["text"] == ANSWER
+            assert json.loads(args["rows_json"]) == rows
+            entered.set()
+            assert proceed.wait(4)
+        return execute(tools, name, args)
+
+    monkeypatch.setattr(DurableTools, "execute", hold_write)
     monkeypatch.setattr(lab.manager, "submit", accept)
     try:
         asyncio.run(submit_turn())
@@ -497,7 +498,8 @@ def test_accepted_table_survives_frontend_shutdown(lab, monkeypatch, new_permiss
     assert record["verification"]["passed"] and "本次菜单.csv" in record["publication"]["files"]
     actual = read_csv_artifact(Path(record["report"]).with_name("本次菜单.csv").read_bytes())
     assert actual == {"headers": rows[0], "rows": rows[1:]}
-    assert len(lab.manager.list()) == len(lab.invocations) == 1 and not lab.queries and not lab.taken
+    assert record["source"]["verified_table"] is True
+    assert len(lab.manager.list()) == 1 and not lab.invocations and not lab.queries and not lab.taken
     assert not original_work.next_report()
     report = lab.work.next_report()
     if new_permission:

@@ -20,10 +20,11 @@ from .bailian_voice import selected_voice
 from .dialogue import playback_stop
 from .phone_address import not_addressed, request_text
 from .phone_playback_history import HeardReply, PlaybackHistory
-from .phone_cloud import MAX_REPLY_SECONDS, CloudReply, PhoneImagePreview
+from .phone_cloud import MAX_REPLY_SECONDS, CloudReply, PhoneImagePreview, catalog_voice
 from .phone_dialogue import LONG_COUNT_THRESHOLD, canonical_count, followup_request, number_answer
 from .phone_interrupt import RESUME_CUES, PhoneInterruption
 from .phone_receipt import CloudLine
+from .phone_recall import recall_request
 from .voice_activity import PhoneOnsets
 from .voice_client import VoiceClient
 
@@ -397,7 +398,7 @@ class _Conversation:
                 continue
             if turn.waiting and (self.client.phone_usb or turn.protected):
                 return
-            if turn.guard.paused and (turn.handles_task or turn.brand_narration):
+            if turn.guard.paused and (turn.handles_task or turn.brand_narration or turn.guard.product_question):
                 return
             if not turn.check and turn.pending_brand():
                 if turn.complete and not turn.guard.paused:
@@ -410,8 +411,17 @@ class _Conversation:
                     # 原图已核实，恢复时只请求尚未生成的同音色短句。
                     self._start_check(turn, turn.verify(self._pump))
                 return
+            if turn is self.turn and turn.checked and turn.fields == ("model",) and not turn.handles_task:
+                if turn.notice:
+                    line = turn.notice[0] if turn.notice[2] == "phone_label_evidence" else ""
+                    self.playback_history.publish_model(turn.guard, line)
+                elif turn.pending_text:
+                    self.playback_history.publish_model(turn.guard, turn.pending_text)
             if turn.notice:
+                reread = turn.notice[0] if turn.guard.repeat_model is not None else None
                 turn.deliver_pending_notice()
+                if reread and not turn.cancelled():
+                    self.playback_history.remember(turn.guard, "", reread)
             if turn.check:
                 if not turn.checked:
                     return
@@ -428,8 +438,11 @@ class _Conversation:
             if turn.visual or turn.fields:
                 turn.last_visual = time.monotonic()
                 if turn is self.turn:
+                    if turn.products and turn.guard.submitted and not turn.cancelled():
+                        turn.products.publish(turn.guard, turn.label_evidence)
                     if turn.guard.answer_copy is not None and not turn.cancelled():
-                        self.playback_history.remember(turn.guard, turn.recall_question, turn.caption())
+                        caption = turn.label_evidence if turn.guard.model_receipt else turn.caption()
+                        self.playback_history.remember(turn.guard, turn.recall_question, caption)
                         turn.recall_question = ""
                     turn.observe()
             self.turns.remove(turn)
@@ -501,7 +514,7 @@ class _Conversation:
 
     def _classify(self, turn, text):
         """新视觉问题一经确认即撤掉旧指代。即使缺图、自动回答已取消或查图尚未结束，也不能借用旧物。"""
-        if turn.guard.replay_copy is not None:
+        if turn.recalling:
             turn.visual = False
             turn.frame = turn.brand_frame = turn.search_validity = None
             return True
@@ -513,7 +526,7 @@ class _Conversation:
                     and not turn.guard.manual and turn.brand_frame is None and not turn.superseded):
                 turn.recall_question = text
                 turn.guard.answer_copy = HeardReply()
-        if (self.work is not None and turn is self.turn
+        if (self.work is not None and turn is self.turn and not turn.guard.product_followup
                 and (turn.visual or turn.fields or turn.visual_without_frame or turn.plan_failed)):
             # 分类服务异常时也无法证明这一句没有换物，不能把上一次的物品交给下一条指令。
             # 挂起的旧问题仍可在用户同意后做完自己的事，但不再有权限覆盖新物品的观察。
@@ -619,26 +632,44 @@ class _Conversation:
             forget = getattr(self.work, "forget_followups", None)
             if callable(forget):
                 forget()
+        receipt = None
         if (self.client.phone_usb and turn is self.turn and bound
                 and not (turn.guard.is_set() or stop or failed or switch or numeric or turn.handles_task)):
-            if old := self.playback_history.find(text):
+            old, receipt = self.playback_history.resolve(text)
+            if old:
                 if turn.guard.bind_validity(old.current):
                     turn.guard.replay_copy = old
+            elif receipt:
+                if turn.guard.bind_validity(receipt.current):
+                    turn.guard.repeat_model = receipt
+                    turn.guard.answer_copy = HeardReply()
             elif self.playback_history.brand_reference(text):
                 # 仅给本轮普通视觉解释补主语。confirm_brand 仍然只签原来那句，不另行请示外站。
                 switch = "这是什么牌子"
-        if not (turn.guard.is_set() or stop or failed or numeric or turn.handles_task
-                or turn.guard.replay_copy) and self.work is not None:
+        if (self.client.phone_usb and turn is self.turn and bound and not (turn.guard.is_set() or stop or failed)):
+            turn.products = self.playback_history.products
+            turn.work_allowed = self._task_connected
+            eligible = (not (switch or numeric or turn.handles_task or turn.recalling)
+                        and (self.client.consent_web_search or self.client.consent_reverse_search)
+                        and turn.search_validity is not None and turn.search_validity())
+            if receipt:
+                turn.products.repeat(turn.guard, receipt.origin)
+            else:
+                turn.products.begin(turn.guard, text, enabled=eligible, frame=bool(turn.frame))
+            if not (switch or numeric or turn.handles_task or turn.guard.product_followup or turn.recalling):
+                turn.recall_missing = recall_request(text)
+        if not (turn.guard.is_set() or stop or failed or numeric or turn.handles_task or turn.guard.product_followup
+                or turn.recalling) and self.work is not None:
             turn.plan_task(switch or text)
         if turn.handles_task:
             turn.guard.bind_validity(self._task_connected)
         # 检索资格只取完整的原始语句。不能把否定、转述或工具尾句切掉，再拿局部问句发图。
-        if bound and turn is self.turn and not (failed or stop or switch or numeric or turn.handles_task or turn.guard.replay_copy):
+        if bound and turn is self.turn and not (failed or stop or switch or numeric or turn.handles_task or turn.recalling):
             turn.confirm_brand(text)
         if not stop and (turn.guard.is_set() or turn.handles_task and turn is not self.turn
                          or not self._classify(turn, switch or text)
                          or (failed and self.client.phone_usb)
-                         or (turn.response_cancelled and not turn.handles_task and not turn.guard.replay_copy
+                         or (turn.response_cancelled and not turn.handles_task and not turn.recalling
                              and "等于" not in numeric and not (turn.fields and turn.frame))):
             self._discard(turn)
             self._pump()
@@ -679,7 +710,7 @@ class _Conversation:
                 # 要有同一已提交输入项的完整转写；兼容旧协议的无项号字幕不得扩大音频预算。
                 turn.guard.long_count = (bound and not turn.handles_task and not turn.fields
                                          and len(canonical_count(numeric)) > LONG_COUNT_THRESHOLD)
-                if "model" in turn.fields and not turn.handles_task:
+                if ("model" in turn.fields or turn.guard.product_followup) and not turn.handles_task:
                     turn.guard.topic = "search"
                 turn.guard.interruptible = True
                 if "等于" in numeric:
@@ -688,17 +719,24 @@ class _Conversation:
                 seconds = self.client.session_seconds + 48 if turn.handles_task else 60
                 turn.guard.protect(seconds=MAX_REPLY_SECONDS if turn.streaming_reply or turn.guard.long_count
                                    else seconds, visual=turn.visual)
-            if turn.guard.replay_copy is not None:
-                clip = turn.guard.replay_copy
+            if turn.recalling:
                 turn._discard_primary()
                 turn.complete = True
                 turn.finished.set()
-                pcm = clip.audio()
-                if pcm is not None and not turn.cancelled():
-                    turn.notice = clip.caption, pcm, "phone_visual_recall"
-                    self.client.count(phone_visual_recalls=1)
+                if turn.recall_missing or turn.guard.repeat_model is not None:
+                    if turn.recall_missing:
+                        self.client.count(phone_visual_recall_misses=1)
+                    else:
+                        self.client.count(phone_model_rereads=1)
+                    self._start_check(turn, turn.verify(self._pump))
                 else:
-                    turn.guard.set()
+                    clip = turn.guard.replay_copy
+                    pcm = clip.audio()
+                    if pcm is not None and not turn.cancelled():
+                        turn.notice = clip.caption, pcm, "phone_visual_recall"
+                        self.client.count(phone_visual_recalls=1)
+                    else:
+                        turn.guard.set()
             elif turn.visual_without_frame or turn.fields or turn.handles_task:
                 turn.pending_text = ""
                 self._start_check(turn, turn.verify(self._pump))
@@ -751,7 +789,7 @@ class _Conversation:
         self.client.count(**usage_counts(response.get("usage")))
         turn = next((t for t in self.turns if t.response_id == rid), None)
         self.client.count(responses_done=1)
-        if turn is None or turn.truncated or turn.guard.replay_copy is not None:
+        if turn is None or turn.truncated or turn.recalling:
             return
         status = response.get("status")
         if (status == "completed" and self.client.voice
@@ -782,8 +820,9 @@ class _Conversation:
         """各响应的音频、语音字幕和文本严格按 ID 分流，旧数据不能替新问题作证。"""
         rid = event.get("response_id")
         turn = next((t for t in self.turns if t.response_id == rid), None) if rid else None
-        if (turn is None or turn.complete or turn.cancelled() or turn.checked or turn.visual_without_frame
-                or turn.pending_narration or turn.handles_task and not (turn.needs_caption or turn.fields)):
+        if (turn is None or turn.complete or turn.cancelled() or turn.visual_without_frame
+                or (turn.checked or turn.pending_narration) and not turn.accepting_detail
+                or turn.handles_task and not (turn.needs_caption or turn.fields)):
             return
         kind = event["type"]
         if self.client.phone_usb and kind in ("response.audio.delta", "response.audio.done",
@@ -797,6 +836,11 @@ class _Conversation:
                 return
         elif kind in ("response.audio_transcript.delta", "response.text.delta", "response.audio_transcript.done"):
             text = event.get("transcript" if kind.endswith(".done") else "delta")
+            if (self.client.phone_usb and kind == "response.audio_transcript.done" and text == ""
+                    and (turn.waiting or turn.brand_search) and not (turn.audible or turn.spoken or turn.resume_tail)):
+                # 同一项没有声音、没有字幕增量，末尾的空字幕也不是一段可用的视觉回答。
+                # 最终仍按整句授权决定是否仅为单问品牌复核原图。
+                return
             if not isinstance(text, str) or not text:
                 if self.client.phone_usb and kind.startswith("response.audio_transcript."):
                     turn.voice_invalid = True
@@ -1042,19 +1086,30 @@ class BailianClient(VoiceClient):
 
     async def prompt_audio(self, text, cancelled):
         """仅已授权的手机云端会话按需请求同音色播报。失败保留原字幕与用户的续播决定权。"""
+        def allowed():
+            """原厂答复必须持续持有当前话轮与原始授权，普通任务短句仍然不能脱离任务服务。"""
+            if type(cancelled) is bailian_prompt.NarrationGuard and getattr(cancelled, "catalog_owner", None) is not None:
+                return catalog_voice(self, text, cancelled)
+            return not isinstance(text, CloudLine) or self.phone_work_factory is not None
+
         if (self.phone_usb is not True or self.consent_devices is not True or self.consent_cloud is not True
-                or (isinstance(text, CloudLine) and self.phone_work_factory is None)
+                or getattr(cancelled, "catalog_claimed", False) is True or not allowed()
                 or not self.voice or self._stop.is_set() or cancelled() or not bailian_prompt.permitted(text)):
             return None
+        if type(cancelled) is bailian_prompt.NarrationGuard and getattr(cancelled, "catalog_owner", None) is not None:
+            # 首次通过后立即消费本轮生成资格，不让并发重放重复计费。挂起后恢复会单独创建新门。
+            cancelled.catalog_claimed = True
         key = self.voice, text
         if key in self._prompt_cache:
             self.count(cloud_prompt_cache_hits=1)
             return self._prompt_cache[key]
         try:
             async with asyncio.timeout(bailian_prompt.prompt_timeout(text)), self._prompt_slots:
-                if cancelled() or self._stop.is_set():
+                if cancelled() or self._stop.is_set() or not allowed():
                     return None
                 async with open_socket(self.settings) as ws:
+                    if cancelled() or not allowed():
+                        return None
                     pcm = await bailian_prompt.render(ws, self.voice, text, self.count, cancelled)
         except TimeoutError:
             self.count(cloud_prompt_timeouts=1)
@@ -1062,7 +1117,7 @@ class BailianClient(VoiceClient):
         except (BailianError, WebSocketException, OSError, ValueError):
             self.count(cloud_prompt_errors=1)
             return None
-        if cancelled() or self._stop.is_set():
+        if cancelled() or self._stop.is_set() or not allowed():
             return None
         if pcm is None:
             self.count(cloud_prompt_rejected=1)

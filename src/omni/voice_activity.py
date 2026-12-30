@@ -35,6 +35,17 @@ class VadSegmenter:
         self.response_started = False
         self.speech_started_at = None
         self.completed_sequences = []
+        self.completed_tails = []
+        self._tail_voice = 0
+        self._last_overlap = None
+
+    def _confirmed_tail(self):
+        """只给播报末尾已经接上独立人声的整句做标记，原始重叠标记和任务权限不变。"""
+        if (not self.mobile or not self.overlap or self._last_overlap is None or self.playback_confirm is None
+                or self._tail_voice < 10 or 2 * self._tail_voice <= self.voiced):
+            return False
+        # 最后一个回采块之后另留两个 Silero 窗口。只有干净区间的检测可确认后半句，句末静音不计。
+        return self.playback_confirm(self._last_overlap + .064, self.last_speech_at)
 
     def _mobile_floor(self, frame, level):
         """从前 1.8 秒的电平估计持续背景，用最安静的 5ms 限制句中门槛。"""
@@ -61,6 +72,7 @@ class VadSegmenter:
         blocked = overlap or self.pending_overlap
         results = []
         self.completed_sequences = []
+        self.completed_tails = []
         while len(self.pending) >= 480:
             frame, self.pending = self.pending[:480], self.pending[480:]
             frame_overlap, blocked = blocked, overlap
@@ -84,10 +96,18 @@ class VadSegmenter:
                 self.speech_started_at = ended_at - (len(self.pending) + 480) / 16000
                 self.frames = [f for f, _ in self.pre]
                 self.overlap = False
+                self._tail_voice = 0
+                self._last_overlap = None
                 self.pre.clear()
                 self.response_sequence, self.response_started = 0, False
             self.frames.append(frame.copy())
             self.overlap |= frame_overlap and speech
+            if self.mobile:
+                if frame_overlap:
+                    self._last_overlap = ended_at - len(self.pending) / 16000
+                    self._tail_voice = 0
+                elif speech:
+                    self._tail_voice += 1
             self.voiced += bool(speech)
             if self.voiced >= 10 and not self.response_started:
                 # 播放重叠时只读 VAD 线程已算好的分数。若开头是碰撞声，后半句仍可随时确认。
@@ -111,6 +131,7 @@ class VadSegmenter:
                     results.append((np.concatenate(self.frames), self.overlap,
                                     ended_at - len(self.pending) / 16000))
                     self.completed_sequences.append(self.response_sequence if brief is None else brief)
+                    self.completed_tails.append(bool(brief is None and self._confirmed_tail()))
                 elif self.on_discard:
                     self.on_discard(self.response_sequence, "short_noise" if self.voiced < 10 else "playback_noise")
                 self.frames, self.voiced, self.quiet, self.overlap = [], 0, 0, False

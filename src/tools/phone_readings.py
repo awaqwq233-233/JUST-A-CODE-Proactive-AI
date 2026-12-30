@@ -43,8 +43,8 @@ _POWER = re.compile(
     r"(?:百分之几|百分之多少|百分比(?:是多少)?|多少(?:电|电量|了|百分比)?|几个百分点|(?:进去)?几成|几格|够吗|多满|满了?没(?:有)?|低不低)|"
     r"(?:还剩下|还剩|剩下|剩|还有|有|剩余)(?:电量)?(?:百分之多少|几格|几成|多少|百分之几)(?:的)?(?:电池电量|电量|电)|"
     r"(?:电池)?(?:是不是|有没有|是否|有没|还|有|是)?(?:正在|在)?充电(?:中)?|"
-    r"(?:还|有没有|是不是|有没)?(?:接上|接着|插着|连着)(?:电源|充电器)(?:没有)?|"
-    r"(?:充电器|电源)(?:还|是否|是不是|有没有)?(?:连着|插着|接着|接通|接上|连上)(?:没有)?")
+    r"(?:还|有没有|是不是|有没)?(?:接上|接着|插上|插着|连着)(?:电源|充电器)(?:了?没(?:有)?)?|"
+    r"(?:充电器|电源)(?:还|是否|是不是|有没有)?(?:连着|插着|插上|接着|接通|接上|连上)(?:了?没(?:有)?)?")
 _PROCESSOR = re.compile(
     r"(?:cpu|处理器|中央处理器)(?:的|使用|利用|占用|占了|占|消耗|负载|负荷|工作|使用了|用了|状态|情况|"
     r"资源|水平|率|大概|是|为|有|到|还|高|不高|忙|不忙|百分之|百份之|几成|几|多高|多少|多忙|如何|怎么样|怎样|咋样|了|"
@@ -206,11 +206,18 @@ def _one(key):
         return ("battery",)
     if (owner and re.search(r"电脑|笔记本|主机|计算机|本机|mac", key)
             and (asked or re.search(r"为什么|怎么|为啥|是不是|会不会|是否|原因|[吗呢么]$", key))):
-        if re.fullmatch(r"(?:系统|运行|今天|最近|这会儿?|现在|怎么|为什么|为啥|是不是|会不会|有点|这么|那么|"
+        if re.fullmatch(r"(?:系统|运行|今天|最近|这会儿?|现在|怎么|为什么|为啥|是不是|会不会|有点儿?|这么|那么|"
                         r"变得|变|突然|感觉|总是|一直|特别|很|太){0,6}(?:卡顿?|慢|卡住了)(?:是怎么回事|是什么原因)?", text):
             return ("all",)
         if re.fullmatch(r"(?:是不是|是否)?(?:物理|运行|统一)?内存(?:是不是|是否|快)?(?:不够用?|不足|吃紧|满)", text):
             return ("memory",)
+    if (owner and re.search(r"电脑|笔记本|主机|计算机|本机|mac", key)
+            and re.fullmatch(r"(?:还|已经)?(?:正在|在)充电?(?:中)?(?:了?没(?:有)?)?", text)
+            and (asked or re.search("吗|么|呢|没", key))):
+        return ("battery",)
+    if (owner and re.search(r"电脑|笔记本|主机|计算机|本机|mac", key)
+            and re.fullmatch(r"(?:是|在|是由|由)?(?:靠|用)?(?:什么|哪[个种])供电|供电来源(?:是什么)?", text)):
+        return ("battery",)
     if _POWER.fullmatch(text) and (asked or owner or present or re.search(r"多少|几点|几|没|是否|是不是|充到|低不低|电源|充电器", text)):
         return ("battery",)
     if _MEMORY.fullmatch(text) and (_QUESTION.search(text) or asked or owner):
@@ -226,7 +233,7 @@ def _one(key):
         return ("disk",)
     if _BOOT.fullmatch(text) and re.search(r"开机|上次启动|最近一次启动", text) and re.search(r"时间|时长|多久|几|哪|多长|什么时候", text):
         return ("boot",)
-    if owner and re.fullmatch(r"(?:已经)?(?:开起来|开|运行|启动)(?:已经|有|了)?(?:多久|多长时间)", text):
+    if owner and re.fullmatch(r"(?:已经)?(?:开起来|开着|开|运行|启动)(?:已经|有|了)?(?:多久|多长时间)", text):
         return ("boot",)
     if _OVERVIEW.fullmatch(text) and (owner or re.match("系统|整个系统", text) and (asked or present)):
         return ("all",)

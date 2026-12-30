@@ -21,6 +21,69 @@ class BudgetSpent(AgentRefused):
     """语音续做不能替用户增加任务预算。"""
 
 
+_TOOL_STEPS = {
+    'plan_task': '整理执行计划', 'read_source': '读取资料', 'find_source': '查找资料内容',
+    'compare_sources': '对照资料', 'calculate': '计算结果', 'read_artifact': '检查草稿',
+    'web_search': '检索公开资料', 'read_web_page': '读取网页正文', 'forecast': '查询天气预报',
+    'read_wechat': '读取已授权会话', 'read_wechat_history': '查阅已授权记录', 'system_state': '读取本机状态',
+    'load_table': '读取表格', 'transform_table': '整理表格数据', 'export_table': '生成表格草稿',
+    'write_table': '生成表格草稿', 'write_text': '起草文本', 'write_document': '起草文档',
+    'write_presentation': '制作演示文稿草稿', 'validate_result': '核验结果', 'finish': '核对交付内容',
+    'workspace_read': '读取工作目录', 'stage_edit': '暂存文件修改', 'patch_edit': '暂存局部修改',
+    'commit_edits': '处理文件提交', 'rollback_edits': '处理文件还原', 'workspace_run_code': '处理脚本请求',
+    'browser': '处理浏览器操作', 'desktop': '处理电脑操作',
+}
+
+
+def _tool_activity(record, *, short_read=False):
+    """只读本任务、本阶段的最后一条工具记录。未完成调用须与在途意图一致，参数和输出不进入界面。"""
+    if record.get('status') != 'running' or record.get('control'):
+        return ''
+    checkpoint = record.get('checkpoint')
+    trace = checkpoint.get('trace') if isinstance(checkpoint, dict) else None
+    stage = record.get('stage')
+    if type(stage) is not int or stage < 1 or not isinstance(trace, list):
+        return ''
+    # 专用查询在取得结果后才写工具记录。只能依据实际领取此任务的短查询队列显示类别。
+    if short_read and stage == 1 and not trace and not record.get('pending') and not checkpoint.get('finished'):
+        source = record.get('source')
+        if isinstance(source, dict) and source.get('kind') == 'phone_voice' and source.get('session'):
+            if source.get('job') == 'system':
+                return '短查询 · 本机状态'
+            if source.get('job') == 'web' and source.get('lookup') is True:
+                return '短查询 · 天气预报'
+    if not trace or not isinstance(trace[-1], dict):
+        return ''
+    last = trace[-1]
+    if (type(last.get('stage')) is not int or last['stage'] != stage
+            or last.get('task_id') != record['task_id']):
+        return ''
+    name = last.get('name')
+    if not isinstance(name, str) or name not in _TOOL_STEPS:
+        return ''
+    pending = record.get('pending')
+    if pending is not None:
+        if isinstance(pending, dict) and pending.get('name') == name and last.get('status') == 'started':
+            return '正在' + _TOOL_STEPS[name]
+        return ''
+    if last.get('status') == 'completed':
+        return '上一步 · ' + _TOOL_STEPS[name]
+    if last.get('status') == 'failed':
+        return '上一步未成功 · ' + _TOOL_STEPS[name]
+    return ''
+
+
+def _has_published_word(record):
+    """只根据已发布清单提示另存入口，实际导出仍由宿主重新核对任务、路径和文件哈希。"""
+    if record.get('status') not in {'completed', 'partial'} or not record.get('report'):
+        return False
+    publication = record.get('publication')
+    files = publication.get('files') if isinstance(publication, dict) else None
+    return isinstance(files, dict) and any(
+        isinstance(name, str) and name.endswith('.docx') and '/' not in name and '\\' not in name
+        for name in files)
+
+
 def _auto_pause(record):
     """只向语音通道暴露保存原因的枚举。人工控制有自己的回执，异常正文留在电脑。"""
     if record.get("status") != "paused" or record.get("control"):
@@ -111,15 +174,22 @@ class TaskManager:
             if sum(r['status'] == 'queued' and not self._running(r['task_id']) for r in self.records.values()) >= 5:
                 raise QueueFull('等待队列已满，已有五项排队任务，请等待或取消一项')
 
-    def submit(self, task, inputs=None, source=None):
-        """接受任务后即返回稳定编号，最多五项等待，不向模型自动扩大权限。"""
+    def submit(self, task, inputs=None, source=None, *, should_stop=None):
+        """在入库前验收可撤回的语音请求。锁内只读许可，已受理任务不保留前台回调。"""
         self.start()
-        with self.lock:
-            if self.closing.is_set():
-                raise AgentRefused('程序正在关闭，未接受新任务')
-            self.check_capacity()
-            record = self.store.create(task, copy.deepcopy(inputs), copy.deepcopy(source))
-            self.records[record['task_id']] = record
+        inputs, source = copy.deepcopy(inputs), copy.deepcopy(source)
+        while True:
+            with self.lock:
+                if self.closing.is_set():
+                    raise AgentRefused('程序正在关闭，未接受新任务')
+                self.check_capacity()
+                if should_stop is None or not should_stop(wait=False):
+                    record = self.store.create(task, inputs, source)
+                    self.records[record['task_id']] = record
+                    break
+            # 取锁期间可能刚有新开口。只在锁外等转写判定，误触释放后重新核验，绝不重做已受理的提交。
+            if should_stop():
+                raise AgentRefused('提交前本次语音请求已撤回')
         self.emit('queued', record, first_enqueue=True)
         self._notify()
         return record['task_id']
@@ -131,8 +201,19 @@ class TaskManager:
         try:
             keys = ('task_id', 'request', 'brain_model', 'status', 'answer', 'message', 'report', 'stage', 'plan', 'budget',
                     'created_at', 'updated_at', 'changed_inputs', 'notification', 'order', 'action_request', 'action_scope')
-            return [copy.deepcopy({k: r[k] for k in keys if k in r})
-                    for r in sorted(self.records.values(), key=lambda value: value.get('order', 0))]
+            rows = []
+            for record in sorted(self.records.values(), key=lambda value: value.get('order', 0)):
+                item = copy.deepcopy({k: record[k] for k in keys if k in record})
+                if item.get('status') == 'running' and self._running(record.get('task_id')):
+                    # 新阶段开始到首个工具回执之间，原记录的 message 可能仍是上次排队或重试的原因。
+                    item.pop('message', None)
+                    activity = _tool_activity(record, short_read=record['task_id'] == self.read_active)
+                    if activity:
+                        item['activity'] = activity
+                if _has_published_word(record):
+                    item['can_export_word'] = True
+                rows.append(item)
+            return rows
         finally:
             self.lock.release()
 
@@ -152,7 +233,7 @@ class TaskManager:
         finally:
             self.lock.release()
 
-    def phone_status(self, task_id, session, action='status', *, expected_state=''):
+    def phone_status(self, task_id, session, action='status', *, expected_state='', should_stop=None):
         """同锁复核会话及所指状态，防止工作台刚恢复任务时执行过期的“取消暂停的任务”。"""
         with self.lock:
             record = self.records.get(task_id)
@@ -161,6 +242,8 @@ class TaskManager:
                 return {}
             state = record['status']
             if expected_state and state != expected_state:
+                return {}
+            if should_stop is not None and should_stop(wait=False):
                 return {}
             if action == 'resume' and state == 'paused' and not self._running(task_id):
                 budget = record['budget']
@@ -177,19 +260,26 @@ class TaskManager:
                 result['auto_pause'] = _auto_pause(record)
             return result
 
+    def _mark_control(self, record, action):
+        """持发布锁设置控制标记。单项控制和成批急停都不可覆盖终态或将已有取消降级。"""
+        if (record['status'] in TERMINAL | {'corrupt', 'cancelling'}
+                or record.get('control') == 'cancel'):
+            return False
+        record['control'] = action
+        if self._running(record['task_id']):
+            record['status'] = 'pausing' if action == 'pause' else 'cancelling'
+        else:
+            record['status'] = 'paused' if action == 'pause' else 'cancelled'
+        return True
+
     def control(self, task_id, action):
         """暂停和取消先持久化控制标记，与发布共锁，已交付文件不伪装撤回。"""
         if action not in {'pause', 'cancel'}:
             raise ValueError('不支持的任务控制')
         with self.lock:
             record = self.records[task_id]
-            if record['status'] in TERMINAL | {'corrupt'}:
-                return False
-            record['control'] = action
-            if not self._running(task_id):
-                record['status'] = 'paused' if action == 'pause' else 'cancelled'
-            else:
-                record['status'] = 'pausing' if action == 'pause' else 'cancelling'
+            if not self._mark_control(record, action):
+                return action == 'cancel' and record['status'] not in TERMINAL | {'corrupt'}
             self.store.save(record)
         self.emit(record['status'], record)
         self._notify()
@@ -252,12 +342,30 @@ class TaskManager:
         self._notify()
 
     def stop_computer_actions(self):
-        """立即请求暂停所有拥有桌面或网站权限的任务，正常只读任务不受影响。"""
+        """在同一次发布锁内拦住整批操作，再逐条保存。删除旧记录或界面回调不能中断急停。"""
         from .action_policy import scope
-        for record in list(self.records.values()):
-            selected = scope(record)
-            if selected:
-                self.control(record['task_id'], 'pause')
+        pending, saved, failure = [], [], None
+        with self.lock:
+            for record in self.records.values():
+                if (record['status'] in {'queued', 'running', 'publishing'} and scope(record)
+                        and self._mark_control(record, 'pause')):
+                    pending.append(record)
+            for record in pending:
+                try:
+                    self.store.save(record)
+                except Exception as error:
+                    # 保留内存中的暂停，避免一条坏记录让其他操作继续执行。
+                    failure = failure or error
+                else:
+                    saved.append((record, record['status']))
+        if pending:
+            self._notify()
+        for record, state in saved:
+            # 前一项的回调可能触发删除、取消或恢复。仅通知仍是该状态的同一记录。
+            if self.records.get(record['task_id']) is record and record['status'] == state:
+                self.emit(state, record)
+        if failure:
+            raise AgentRefused('已请求暂停电脑操作，部分暂停状态未能保存，请核对任务列表') from failure
 
     def prioritize(self, task_id):
         """将等待任务移到队首，不抢占当前执行的工具调用。"""

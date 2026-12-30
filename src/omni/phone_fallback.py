@@ -194,6 +194,7 @@ _KINDS = frozenset(TYPES[0].values())
 _COLORS = ("红色", "橙色", "黄色", "绿色", "青色", "蓝色", "紫色", "粉色", "黑色", "灰色", "白色")
 _NO_MARK = "，品牌还不能确认。"
 _MARK = "标识上能辨认出"
+_APPEARANCE_BRAND = "品牌看起来是"
 _SIMILAR = "相似图更像"
 _RIVALS = "相似图里有几款"
 _CLOSE = "外形很接近" + _NO_MARK
@@ -213,6 +214,30 @@ def competing_brand_hint(reading, *, kind=""):
 def web_brand_hint(text):
     """只给联网产生的受限品牌短句绑定检索授权，包含找到竞争款后保留的品类。"""
     return valid_brand_hint(text) and text.startswith((_SIMILAR, _RIVALS))
+
+
+def spoken_brand_hint(text, *, kind=""):
+    """单问品牌而同轮只有语音字幕时，凭完整肯定短句投影出一个厂商名。只允许复述，不用它检索。"""
+    if type(text) is not str or not 1 <= len(text) <= 64:
+        return ""
+    value = unicodedata.normalize("NFKC", text).strip()
+    if not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 \-]+[。.！!]?", value):
+        return ""
+    # 复用产品词表的唯一品牌及系列冲突检查。不能只从长句里挑一个认识的厂家。
+    subject = hint_subject(visual_hint(value))
+    brands = matches(BRANDS, subject)
+    category = product_kind(subject)
+    if len(brands) != 1 or (kind and category and category != kind):
+        return ""
+    # 允许单独的商标、品牌和品类，或一致的品牌与产品系列。标记符不会出现在原句中。
+    value = BRANDS[1].sub("@", value.rstrip("。.！!"))
+    value = TYPES[1].sub("#", value)
+    value = _SERIES.sub("%", value).replace(" ", "")
+    if not re.fullmatch(
+            r"(?:(?:这[个款台部只]?|它)?(?:的?#)?(?:的?(?:品牌|牌子|商标))?(?:是|叫|为|看起来像|看起来是)|"
+            r"标志上能看到|标识上能辨认出)?(?:@%?|%)(?:的?#|的?控制器|的)?", value):
+        return ""
+    return _APPEARANCE_BRAND + brands.pop() + "。"
 
 
 def similar_brand(subject, *, kind=""):
@@ -281,6 +306,8 @@ def valid_brand_hint(text):
     """逐词校验来源与不确定性，不能把品类、颜色或任意印字改成确定的品牌和型号。"""
     if type(text) is not str or len(text) > 64:
         return False
+    if text.startswith(_APPEARANCE_BRAND):
+        return text.endswith("。") and text[len(_APPEARANCE_BRAND):-1] in _BRANDS
     if text.startswith(_RIVALS) and text.endswith(_CLOSE):
         subject = text[len(_RIVALS):-len(_CLOSE)]
         return bool(subject in _KINDS or text == _RIVALS + _CLOSE)

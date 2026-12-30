@@ -12,12 +12,14 @@ from .dialogue import visual_key
 from .phone_brand import brand_question
 from .phone_context import quoted_product_request, reported_speech
 from .phone_dialogue import PhoneGuard, directed_turn, label_fields, matches_calculation, number_answer, visual_turn
-from .phone_fallback import brand_hint, product_fallback, product_terms, valid_brand_hint, visual_hint, web_brand_hint
+from .phone_fallback import (brand_hint, product_fallback, product_terms, spoken_brand_hint, valid_brand_hint,
+                             visual_hint, web_brand_hint)
 from .phone_interrupt import MAX_HOLD
 from .phone_labels import (CUE, NO_FRAME_CUE, SEARCH_CUE, SEARCH_FAILED, SEARCH_MISS, TARGET_CUE, WEB_FAILED, LabelReading,
                            label_answer, matches_labels, read_labels, valid_evidence)
 from .phone_products import BRANDS, matches, product_kind
 from .phone_receipt import failure, observation, valid_cloud_line
+from .phone_recall import NO_RECALL
 from .phone_search import identify
 from .phone_target import target_frame, target_position
 
@@ -27,6 +29,8 @@ PREBUFFER_SAMPLES = 24000 * 1280 // 1000
 # 未听部分包括已经进声卡的余音。每条最多约 8.6 MB 浮点 PCM，已消费部分不再占暂存额度。
 MAX_UNHEARD_SAMPLES = 90 * 24000
 MAX_REPLY_SECONDS = 120
+# 从同款核对返回算起，准备型号短句也消耗这个窗口。挂起或重试不重置等待期限。
+_DETAIL_WINDOW = 5.
 _NO_MODEL = frozenset((CUE, SEARCH_FAILED, SEARCH_MISS, WEB_FAILED))
 _UNCERTAIN = re.compile(r"不确定|不太确定|看不[到清出]|看得不|不知道|不明显|不清楚|不清晰|不容易|"
                         r"没看[到清出]|没(?:有|法)|未(?:能|见|发现)|无法|不能|难以|认不[出清]|辨认不出")
@@ -34,6 +38,26 @@ _BRAND_DETAIL = re.compile(r"[红蓝绿黄紫黑白灰粉橙金银棕]色|[单�
                            r"金属|塑料|玻璃|皮革|木质|圆形|长方|折叠|纹理|外形像|看起来像")
 _BRAND_GUESS = re.compile(r"可能|也许|或许|大概|猜|疑似|貌似|似乎|好像|应该|不一定|未必|不敢|"
                           r"不(?:是|像)|未确认|模糊|或者|还是|仿制|兼容|适配|配件|[？?]")
+
+
+def catalog_voice(client, text, gate):
+    """只有取证协程正交付的同一份原厂回执可以单独合成。重签同文、跨客户端与重复调用均无权复用。"""
+    owner = getattr(gate, "catalog_owner", None)
+    if (type(owner) is not CloudReply or owner.client is not client or owner._catalog_gate is not gate
+            or not owner._catalog or gate.playback is not owner.guard or owner.cancelled()):
+        return False
+    line, access, spec, question, request = owner._catalog
+    if (line is not text or not valid_cloud_line(text) or owner.guard.product_spec is not spec
+            or owner.guard.product_question is not question or owner.search_validity is not access
+            or owner.guard.product_followup is not request or owner.guard.receipt_only
+            or not access or not access() or not (client.consent_web_search or client.consent_reverse_search)):
+        return False
+    if request is not None:
+        from .phone_product_followup import _Request
+        return (type(request) is _Request and question is not None and request.question == question.view
+                and request.model.allowed() and line == request.statement(spec))
+    from .phone_product_question import spec_line
+    return valid_evidence(owner.label_evidence) and line == spec_line(owner.label_evidence, question, spec)
 
 
 def _answered_brand(line, kind):
@@ -143,8 +167,12 @@ class CloudReply:
         self.waiting = True
         self.fields = ()
         self.detail_audio = None
+        self._detail_until = 0.
         self.recall_question = ""
+        self.recall_missing = False
         self.work, self.plan = work, None
+        self.products = self.work_allowed = None
+        self._catalog = self._catalog_gate = None
         self.plan_failed = self.caption_invalid = False
         self.observation_pending = False
         self.foreground = None
@@ -200,6 +228,7 @@ class CloudReply:
         if self.check is not None and not self.check.done():
             self.check.cancel()
         self.frame = self.brand_frame = self.notice = self.pending_narration = self.detail_audio = None
+        self._detail_until = 0.
         self.label_evidence = self.recall_question = ""
         self.table_frame = None
         self.audio.clear()
@@ -216,6 +245,11 @@ class CloudReply:
         self.recall_question = ""
         self.audio.clear()
         self.spoken = self.pending_text = self.resume_tail = ""
+
+    @property
+    def recalling(self):
+        """回问旧物只允许已播过的原声或缺记录提示，两者都不接收当前画面的自动回答。"""
+        return self.guard.replay_copy is not None or self.guard.repeat_model is not None or self.recall_missing
 
     @property
     def handles_task(self):
@@ -275,6 +309,12 @@ class CloudReply:
 
     def classify(self, text):
         """播放期间只放行明确的问句、纠正和招呼。插话识别失败时不触碰其他回答。"""
+        if self.guard.product_followup:
+            if not self.search_validity or not self.guard.bind_validity(self.search_validity):
+                return False
+            self.fields, self.visual = ("material",), True
+            self.last_visual, self.last_view = time.monotonic(), self.view
+            return True
         if (self.image_withheld or self.protected) and not self.handles_task and not directed_turn(text):
             self.client.count(phone_background_ignored=1)
             if self.frame is not None:
@@ -333,6 +373,10 @@ class CloudReply:
             if self.brand_search:
                 if not self.complete and self.samples <= 12 * 24000:
                     return True
+                # 主声正常结束却完全没有可听内容。只有开口时已获准并仍然有效的单问品牌
+                # 才沿原图复核。听得到但缺字幕的回答不能当作空白，更不能据此重发图片。
+                if self.complete and not self.audible and self._brand_allowed() and self.guard.preparing():
+                    return True
                 if (self.complete and self.transcript_done and self.audible and self.audio and line
                         and not _answered_brand(line, self.guard.product_kind)):
                     return True
@@ -374,11 +418,14 @@ class CloudReply:
             # 插话先于首块交付时，余音还没有 submitted 游标；有实际样本才保护到断点的最长期限。
             self.guard.protect(seconds=MAX_HOLD, visual=self.guard.visual)
         self.samples += len(pcm)
-        # 从尾向前，每块都比下一块大两倍以上，避免大量小包占满对象队列或反复复制整段。
+        self._append_compact(pcm)
+        return cut
+
+    def _append_compact(self, pcm):
+        """从尾向前分级合并，每块都比下一块大两倍以上，避免小包占满对象队列或反复复制整段。"""
         while self.audio and len(self.audio[-1]) <= 2 * len(pcm):
             pcm = np.concatenate((self.audio.pop(), pcm))
         self.audio.append(pcm)
-        return cut
 
     def stage(self, pcm):
         """精确核验仍按原有时长和包数整句暂存。普通长答只在需要封口时返回真。"""
@@ -390,11 +437,17 @@ class CloudReply:
         self.samples += len(pcm)
         short = self.waiting or self.fields or self.handles_task
         limit, packets = (12, 128) if short else (30, 384)
-        if self.overflow or self.samples > limit * 24000 or len(self.audio) >= packets:
+        compact = (not self.waiting and self.committed and self.fields == ("model",)
+                   and self.guard.product_question is not None and not self.handles_task)
+        if self.overflow or self.samples > limit * 24000 or (not compact and len(self.audio) >= packets):
             self.overflow = True
             self.audio.clear()
             return False
-        self.audio.append(pcm)
+        if compact:
+            # 同图附答仍限十二秒。只消除供应商切包粒度对已确认复合问题的影响。
+            self._append_compact(pcm)
+        else:
+            self.audio.append(pcm)
         return False
 
     def note_voice_item(self, event):
@@ -418,6 +471,9 @@ class CloudReply:
         short = self.waiting or self.fields or self.calculation or self.needs_caption
         if not (short or self.resume_topic) or not response.get("output"):
             return
+        if (self.client.phone_usb and (self.waiting or self.brand_search)
+                and not (self.spoken or self.resume_tail or self.audible) and self._empty_audio_item(response)):
+            return
         actual = bailian_prompt.final_transcript(response, self.voice_item, self.spoken if short else None,
                                                  limit=512 if short else 8192)
         if not actual or (not short and self.resume_tail and not bailian_prompt.matches(
@@ -428,6 +484,17 @@ class CloudReply:
             self.spoken = actual
             self.transcript_done = True
         self.resume_tail = actual[-64:]
+
+    def _empty_audio_item(self, response):
+        """只认同一输出项的完整空音轨。另一个 ID、多个片段或缺失字段仍按语音校验失败处理。"""
+        if not self.voice_item or not bailian_prompt.valid_part(self.voice_item):
+            return False
+        match response.get("output"):
+            case [{"id": identity, "content": [{"type": "audio", "transcript": ""}]} as item]:
+                return (self.voice_item == (identity, 0, 0) and item.get("role", "assistant") == "assistant"
+                        and item.get("status", "completed") == "completed")
+            case _:
+                return False
 
     def reject_voice(self):
         """撤销的只是主连接生成的音频。保留本输入的转写期限、开口图和独立核验结果。"""
@@ -538,6 +605,11 @@ class CloudReply:
                 self.client.callbacks.on_task_event("visual_unclear", {})
         else:
             self.devices.enqueue_complete_reply(pcm, marker)
+            if (marker is self.guard and marker.answer_copy is not None
+                    and name in ("phone_label_evidence", "phone_visual_recall")):
+                receipt = marker.model_receipt if name == "phone_label_evidence" else marker.repeat_model
+                if receipt is not None and receipt.caption == text:
+                    marker.answer_copy.append(pcm)
             self.client.callbacks.on_audio_chunk(pcm.tobytes())
             self.client.count(**{name + "_samples": len(pcm)})
 
@@ -660,16 +732,28 @@ class CloudReply:
         self.pending_text = answer.text if exact else self.spoken
         return True
 
+    async def _catalog_reply(self, line):
+        """在型号和原厂部件核对通过之后，绑定本轮签发对象与原查询许可。任务接单提示不能使用此通道。"""
+        self._catalog = (line, self.search_validity, self.guard.product_spec, self.guard.product_question,
+                         self.guard.product_followup)
+        return await self._narrate(line, "phone_label_evidence")
+
     async def _narrate(self, text, name, answer=None, *, cancelled=None):
         """插话期间只存已核实的短句。用户拒绝时无需支付一次未请求的播报，也不会重新查图。"""
         cancelled = cancelled or self.cancelled
         gate = bailian_prompt.NarrationGuard(cancelled, self.guard)
+        if self._catalog and self._catalog[0] is text:
+            gate.catalog_owner = self
+            self._catalog_gate = gate
         try:
             pcm = None if gate() else await self.client.prompt_audio(text, gate)
         except Exception:
             # 播报通道异常不能被外层当成查图失败，取消任务仍直接向外传播。
             self.client.count(cloud_prompt_errors=1)
             pcm = None
+        finally:
+            if self._catalog_gate is gate:
+                self._catalog_gate = gate.catalog_owner = None
         if cancelled():
             return None
         if gate.deferred:
@@ -801,6 +885,14 @@ class CloudReply:
     async def _verify_brand(self):
         """可辨认的同帧商标优先。明确授权时才尝试单次补查，失败保留原声的有效线索。"""
         frame, self.brand_frame = self.brand_frame, None
+        if not self.audible:
+            # 只在实际开始复核时绑定一次。挂起期间接收多包音频不能给声卡回调反复添加同一授权判断。
+            if (not self.brand_search or not self._brand_allowed() or not self.guard.preparing()
+                    or not self.search_validity or not self.guard.bind_validity(self.search_validity)):
+                return None
+            # 完整语音字幕已答出唯一厂商，只用原音色补读受限名称，不把字幕交给搜图服务。
+            if self.transcript_done and (answer := spoken_brand_hint(self.spoken, kind=self.guard.product_kind)):
+                return await self._brand_voice(answer)
         try:
             if self.guard.product_position:
                 frame = await target_frame(frame, self.guard.product_position, self.client.count,
@@ -830,10 +922,13 @@ class CloudReply:
                     self.client.count(phone_brand_search_errors=1)
             if web_brand_hint(found) and self._brand_allowed():
                 line = found
-            elif (matches(BRANDS, primary) or product_kind(primary) or _BRAND_DETAIL.search(primary)
-                  or not _UNCERTAIN.search(primary)):
+            elif self.audible and (matches(BRANDS, primary) or product_kind(primary) or _BRAND_DETAIL.search(primary)
+                                   or not _UNCERTAIN.search(primary)):
                 return None
         if not valid_brand_hint(line) or self.cancelled():
+            if not self.audible and self.brand_search and self._brand_allowed() and self.guard.preparing():
+                # 与有线索时的同音色短句互斥。不得为同一条失败的短句再发一次合成。
+                return await self._narrate(CUE, "phone_label_cue", cancelled=self._brand_cancelled)
             return None
         return await self._brand_voice(line)
 
@@ -845,13 +940,53 @@ class CloudReply:
         """保留原始音频直到同音色替代确实可用，挂起后仅续读已核对短句。"""
         cancelled = self._brand_cancelled if web_brand_hint(line) else self.cancelled
         result = await self._narrate(line, "phone_label_evidence", cancelled=cancelled)
-        self.brand_narration = self.pending_narration is not None or bool(result and result[1] is not None)
-        if not result or result[1] is None:
+        self.brand_narration = (self.pending_narration is not None
+                                or bool(result and (result[1] is not None or not self.audible)))
+        if not self.brand_narration:
             return None
         return result
 
+    async def _material_reply(self):
+        """同物追问只在本机选择公开资料。无结果时仅保留同帧通过材质外观校验的完整原声。"""
+        from .phone_specs import matches_part
+        if not self.products or not await self._may_start():
+            return None
+        frame, self.frame = self.frame, None
+        line = await self.products.resolve(self.guard, frame, self.work, authorized=self.work_allowed)
+        if self.cancelled():
+            return None
+        if valid_cloud_line(line) and (self.guard.product_spec or self.guard.receipt_only):
+            if self.guard.product_spec is not None:
+                self.client.count(phone_spec_verified=1)
+            if not self.guard.receipt_only:
+                return await self._catalog_reply(line)
+            return await self._narrate(line, "phone_label_evidence")
+        if frame and not (self.image_filtered or self.image_withheld):
+            if not self.complete:
+                try:
+                    async with asyncio.timeout(3):
+                        await self.finished.wait()
+                except TimeoutError:
+                    pass
+            self._collect_detail()
+            if (self.detail_audio and not self.cancelled()
+                    and matches_part(self.guard.product_followup.part, self.detail_audio[0])):
+                self.pending_text = self.detail_audio[0]
+                self.detail_audio = None
+                return None
+            self.detail_audio = None
+        if valid_cloud_line(line) and not self.cancelled():
+            return await self._catalog_reply(line)
+        return await self._narrate(CUE, "phone_label_cue")
+
     async def _verify(self, pump):
         """最终转写到达即并行核对开口图。证据充分时优先保留与之逐字相符的云端原声。"""
+        if self.guard.repeat_model is not None:
+            return await self._narrate(self.guard.repeat_model.caption, "phone_visual_recall")
+        if self.recall_missing:
+            return await self._narrate(NO_RECALL, "phone_visual_recall_miss")
+        if self.guard.product_followup:
+            return await self._material_reply()
         if self.visual_without_frame:
             self.client.count(phone_visual_no_frame=1)
             return await self._narrate(NO_FRAME_CUE, "phone_no_frame_cue")
@@ -888,7 +1023,23 @@ class CloudReply:
                 if self.cancelled():
                     return None
                 if frame is None:
-                    cue = TARGET_CUE if self.guard.product_position == "unclear" else CUE
+                    unclear = self.guard.product_position == "unclear"
+                    # 仅景深或序号无法裁切时，保留本次已送主声的只读附答。筛查失败、缺图或
+                    # 另一轮的内容不得复用，不重新取图，也不向图搜服务发送任何东西。
+                    if (unclear and self.guard.product_question and access and not self.handles_task
+                            and not (self.guard.manual or self.image_filtered or self.image_withheld)):
+                        if not self.guard.bind_validity(access):
+                            return None
+                        self._detail_until = time.monotonic() + _DETAIL_WINDOW
+                        if not self.complete and not self.guard.paused and not self.guard.suspended:
+                            try:
+                                async with asyncio.timeout(3):
+                                    await self.finished.wait()
+                            except TimeoutError:
+                                pass
+                        if self.cancelled():
+                            return None
+                    cue = TARGET_CUE if unclear else CUE
                     return await self._narrate(cue, "phone_label_cue")
             if (access or self.handles_task) and not await self._may_start():
                 return None
@@ -909,6 +1060,14 @@ class CloudReply:
                     return None
             if self.cancelled():
                 return None
+            if online and self.products and self.fields == ("model",) and not self.handles_task:
+                from .phone_playback_history import stage_model
+                stage_model(self.guard, answer)
+                if self.client.consent_web_search or self.client.consent_reverse_search:
+                    task = self.work if self.work_allowed and self.work_allowed() else None
+                    await self.products.stage(self.guard, answer, frame, task)
+                    if search_cancelled():
+                        return None
             if (online and self.guard.product_question and not self.handles_task
                     and (self.client.consent_web_search or self.client.consent_reverse_search)
                     and not self.guard.manual and not self.guard.paused and not self.guard.suspended):
@@ -922,10 +1081,14 @@ class CloudReply:
                     self.guard.product_spec = spec
                     self.client.count(phone_spec_verified=1)
                     # 按原音色一次读完合并的短答。原查询中只有独立型号可用作之后的物品指代。
-                    return await self._narrate(line, "phone_label_evidence")
-            # 命中证据时立即使用。只剩通用提示时，给同图原声一个短窗口提供品牌和品类。
+                    return await self._catalog_reply(line)
+            # 已有确切候选时并行准备型号语音与同图附答，避免串行等完两段。拒绝复核的图不得借此附答。
+            if (self.guard.product_question and not self.handles_task and not self.guard.manual
+                    and getattr(answer.labels, "status", None) not in {"sensitive", "invalid"}):
+                self._detail_until = time.monotonic() + _DETAIL_WINDOW
+            # 只剩通用提示时，给同图原声一个短窗口提供品牌和品类。
             generic = self.fields == ("model",) and answer.text in _NO_MODEL
-            if (not self.complete and (generic or self.guard.product_question or not answer.search and not self.handles_task)
+            if (not self.complete and (generic or not answer.search and not self.handles_task)
                     and not self.guard.paused and not self.guard.suspended):
                 try:
                     async with asyncio.timeout(3):
@@ -934,8 +1097,6 @@ class CloudReply:
                     pass
             if self.cancelled():
                 return None
-            if getattr(answer.labels, "status", None) not in {"sensitive", "invalid"}:
-                self._collect_detail()
             if hint := self._same_view_hint(answer):
                 prompt.cancel()
                 self.client.count(phone_label_visual_hint=1)
@@ -947,7 +1108,7 @@ class CloudReply:
                     self.pending_text = hint
                     return None
                 return await self._narrate(hint, "phone_label_evidence")
-            if self.work is not None and valid_evidence(answer.text) and answer.text not in bailian_prompt.FIXED:
+            if (self.work is not None or self.products) and valid_evidence(answer.text) and answer.text not in bailian_prompt.FIXED:
                 self.label_evidence = observation(answer.text)
                 if self.handles_task:
                     # 组合任务的续播主题仍为“回答”。型号核验来源单独交给下一问使用。
@@ -969,6 +1130,25 @@ class CloudReply:
         finally:
             prompt.cancel()
             await asyncio.gather(prompt, return_exceptions=True)
+
+    @property
+    def accepting_detail(self):
+        """等续查决定时仍可接收同一响应号的在途整句。受原有断点寿命与十二秒上限约束，不延长恢复后的等待。"""
+        return bool(self.pending_narration and self._detail_until and not self.complete and not self.cancelled())
+
+    async def _finish_detail(self):
+        """给尚未到齐的原声留出剩余时间。窗口结束直接交付型号，已到齐的有效原声仍可使用。"""
+        remaining = self._detail_until - time.monotonic()
+        if not self.complete and not self.overflow and not self.voice_invalid and not self.cancelled():
+            if remaining > 0:
+                try:
+                    async with asyncio.timeout(remaining):
+                        await self.finished.wait()
+                except TimeoutError:
+                    pass
+            if not self.complete and not self.cancelled():
+                self.client.count(phone_product_detail_timeouts=1)
+        self._collect_detail()
 
     def _collect_detail(self):
         """只复用同轮已核对的整段原声，不能剪词，更不能把任意视觉文字送去二次合成。"""
@@ -993,6 +1173,10 @@ class CloudReply:
                 or self.voice_invalid or self.response_cancelled or self.cancelled()):
             return replacement
         self.client.count(phone_product_details=1)
+        if (name == "phone_label_evidence" and self.guard.model_receipt
+                and self.guard.model_receipt.caption == line):
+            # 只为当前复合答复核实完整展示内容。历史仅记录独立型号，不收录属性声音。
+            self.guard.product_detail = extra
         if pcm is None:
             # 已拿到真实的附问原声时，补读失效也不丢失这段有用的回答。
             self.client.count(phone_product_detail_only=1)
@@ -1023,6 +1207,13 @@ class CloudReply:
                 self.client.count(phone_label_errors=1)
                 self.client.callbacks.on_task_event("reply_audio_failed", {"code": "label_check_failed"})
                 replacement = (CUE, None, "phone_label_cue")
+        else:
+            if replacement and self._detail_until:
+                # 上游可能在补句合成时、等待续查决定时才送齐。附答校验异常不能抹掉已有的型号音频。
+                try:
+                    await self._finish_detail()
+                except Exception:
+                    self.client.count(phone_product_detail_errors=1)
         if self.cancelled():
             if self.guard.receipt_only and self.guard.suspended and not self.client._stop.is_set():
                 # 接单确认比插话迟到时，当前协程退出后移除刚才为它保留的临时断点。
@@ -1032,6 +1223,7 @@ class CloudReply:
         self.notice = self._join_detail(replacement)
         if replacement:
             self.pending_narration = None
-        if self.handles_task or (replacement or self.pending_narration) and not self.brand_narration:
+        if self.handles_task or ((replacement or self.pending_narration) and not self.brand_narration
+                                 and not (self.pending_narration and self._detail_until)):
             self._discard_primary()
         pump()

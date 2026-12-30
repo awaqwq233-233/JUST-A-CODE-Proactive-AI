@@ -64,11 +64,21 @@ struct Entry: Identifiable {
     var report: String = ""
 }
 
+/// 只记住提交时的文字与控件版本，回执无需带回表单、资料或授权范围。
+private struct TaskSubmission {
+    let ticket: String
+    let text: String
+    let panelVersion: UInt
+    let fromPanel: Bool
+    let draftVersion: UInt
+}
+
 @MainActor
 final class Workbench: ObservableObject {
     static let shared = Workbench()
-    static let models = ["qwen/qwen4-35b-a3b", "qwen4-35b-a3b", "qwen4-max"]
-    static let names = ["本地 35B", "云端 35B", "云端 Max"]
+    static let models = ["qwen/qwen4-35b-a3b", "qwen4-35b-a3b", "qwen4-max", "qwen3.5-9b"]
+    static let names = ["本地 35B", "云端 35B", "云端 Max", "本地 9B"]
+    static let localModels: Set<String> = ["qwen/qwen4-35b-a3b", "qwen3.5-9b"]
     static let taskLabels = ["queued":"排队中", "running":"处理中", "paused":"已暂停", "completed":"已完成",
                              "submitted":"已提交", "partial":"部分完成", "failed":"失败", "error":"出现错误",
                              "rejected":"未执行", "needs_input":"等待补充", "cancelled":"已取消", "deferred":"等待云端交接",
@@ -83,7 +93,10 @@ final class Workbench: ObservableObject {
         }
     }
     @Published var panel: Panel? {
-        didSet { syncVisiblePage() }
+        didSet {
+            if oldValue != panel { panelVersion &+= 1 }
+            syncVisiblePage()
+        }
     }
     @Published private(set) var windowVisible = true
     @Published var showTests = false
@@ -112,10 +125,26 @@ final class Workbench: ObservableObject {
     @Published var entries: [Entry] = []
     @Published var logs: [String] = []
     @Published var notice = ""
-    @Published var compose = ""
+    @Published var compose = "" {
+        didSet { if oldValue != compose { draftVersion &+= 1 } }
+    }
     @Published var busy = false
     @Published var quitting = false
-    @Published var connected = false
+    @Published var connected = false {
+        didSet { if !connected { clearSubmission() } }
+    }
+    @Published private var pendingTask: TaskSubmission?
+    @Published private(set) var submissionUncertain = false
+    @Published private(set) var submissionMessage = ""
+    private var panelVersion: UInt = 0
+    private var draftVersion: UInt = 0
+    private var submissionNumber = 0
+    private var submissionTimer: Task<Void, Never>?
+    var submitting: Bool { pendingTask != nil }
+    var canSubmit: Bool { connected && !quitting && !submitting }
+    var submittingThisPanel: Bool {
+        panel == .task && pendingTask?.fromPanel == true && pendingTask?.panelVersion == panelVersion
+    }
     #if NATIVE_PREVIEW
     @Published var previewScheme = ColorScheme.light
     #endif
@@ -183,8 +212,10 @@ final class Workbench: ObservableObject {
     var usesVisionReview: Bool { canVisionReview && visionReviewSelected }
     /// 与查图共用转写条件，授权相互独立。隐藏的选项不参与本次启动。
     var usesPhoneTools: Bool { canSearch && phoneToolsSelected }
+    /// 本机权限由精确模型标识决定，不能再从滑动条位置推断。
+    var localBrain: Bool { Self.localModels.contains(Self.models[brain]) }
     var canStageInputs: Bool {
-        phone ? usesPhoneTools && brain == 0 : !cloudVoice && config.flag("gateway_transcription_enabled")
+        phone ? usesPhoneTools && localBrain : !cloudVoice && config.flag("gateway_transcription_enabled")
     }
     var toolsNotice: Fields {
         phoneToolsNotices.object(cloudVoice ? "bailian" : "gateway").object(Self.models[brain])
@@ -209,7 +240,7 @@ final class Workbench: ObservableObject {
     var mediaNotice: String {
         let media = mediaSummary + (cloudVoice && phone ? "\n手动测试可能另发一张图给百炼" : "")
         guard usesPhoneTools && phase == "live" else { return media }
-        return media + (brain == 0 ? "\n本地任务" : "\n云端任务") + " · 记录保存在 Mac"
+        return media + (localBrain ? "\n本地任务" : "\n云端任务") + " · 记录保存在 Mac"
     }
     private var mediaSummary: String {
         switch searchMode {
@@ -291,14 +322,17 @@ final class Workbench: ObservableObject {
     }
 
     /// 通过继承的私有标准输出管道投递一条指令，不用命令行携带资料或密钥。
-    func send(_ cmd: String, _ data: Fields = [:]) {
-        guard reading else { return }
+    @discardableResult func send(_ cmd: String, _ data: Fields = [:]) -> Bool {
+        guard reading else { return false }
         var object = data
         object["cmd"] = cmd
-        guard var bytes = try? JSONSerialization.data(withJSONObject: object) else { return }
+        guard JSONSerialization.isValidJSONObject(object),
+              var bytes = try? JSONSerialization.data(withJSONObject: object) else { return false }
         bytes.append(10)
+        if cmd == "submit" && bytes.count > 2 * 1024 * 1024 { return false }
         let packet = bytes
         output.async { try? FileHandle.standardOutput.write(contentsOf: packet) }
+        return true
     }
 
     /// 处理有限类型的消息，密钥仅允许输入，不能通过快照回填。
@@ -343,14 +377,7 @@ final class Workbench: ObservableObject {
             if streaming, entries.last?.role == "J.A.C." { entries[entries.count - 1].text += text }
             else { add("J.A.C.", text); streaming = true }
         case "user": add("我", text)
-        case "submitted":
-            panel = nil
-            if text.isEmpty { toast("资料已留给下一项任务") }
-            else {
-                if compose.trimmingCharacters(in: .whitespacesAndNewlines) == text { compose = "" }
-                add("我", text)
-                page = .home
-            }
+        case "submission": receiveSubmission(data)
         case "taskEvent":
             let key = data.text("state")
             if ["running", "queued"].contains(key) { busy = true }
@@ -404,9 +431,10 @@ final class Workbench: ObservableObject {
     func selectBrain(_ index: Int) {
         guard unlocked, index != brain, Self.models.indices.contains(index) else { return }
         let model = Self.models[index]
-        if index > 0 && !confirm("使用百炼 \(model)？",
+        let cloud = !Self.localModels.contains(model)
+        if cloud && !confirm("使用百炼 \(model)？",
             "按用量计费，多步任务可能调用多次。任务文字、粘贴资料、补充说明和必要工具结果会发送给百炼。启用语音任务时，也包括明确任务的转写。\n\n本地文件、微信和长期记忆不会随任务上传。切换会清除待用资料并暂停原云端任务。", "使用" + Self.names[index]) { return }
-        send("brain", ["model":model, "consent":index > 0])
+        send("brain", ["model":model, "consent":cloud])
     }
 
     /// 只有用户确认本次会话需要的所有传输后，才把启动命令交给宿主。
@@ -474,9 +502,80 @@ final class Workbench: ObservableObject {
         } else { send("backend") }
     }
 
-    /// 按当前确认的具体型号提交文本和显式资料。
+    /// 同步领取唯一编号，避免键盘、点击和表单在收到受理回执之前重复提交。
+    func beginSubmission(_ text: String, _ inputs: Fields = [:]) -> Fields? {
+        guard canSubmit else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.isEmpty ? panel == .task && canStageInputs : (2...4000).contains(trimmed.count) else {
+            submissionMessage = "任务须为 2 至 4000 字。"
+            return nil
+        }
+        submissionNumber += 1
+        let ticket = String(submissionNumber)
+        pendingTask = TaskSubmission(ticket: ticket, text: trimmed, panelVersion: panelVersion,
+                                     fromPanel: panel == .task, draftVersion: draftVersion)
+        if trimmed.isEmpty { submissionMessage = "正在留存资料，关闭面板不会撤回。" }
+        else { submissionMessage = panel == .task ? "正在提交，关闭面板不会撤回任务。" : "正在提交任务…" }
+        return ["ticket":ticket, "text":trimmed, "inputs":inputs, "model":Self.models[brain]]
+    }
+
+    /// 管道迟迟没有回执时只查询状态。即使再次超时也不重发可能已经受理的任务。
     func submit(_ text: String, _ inputs: Fields = [:]) {
-        send("submit", ["text":text, "inputs":inputs, "model":Self.models[brain]])
+        guard let request = beginSubmission(text, inputs) else { return }
+        let ticket = request.text("ticket")
+        guard send("submit", request) else {
+            clearSubmission()
+            submissionMessage = "未发出任务，请检查工作台连接及资料大小。"
+            return
+        }
+        submissionTimer = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(4))
+                guard self?.pendingTask?.ticket == ticket else { return }
+                self?.send("submissionStatus", ["ticket":ticket])
+                try await Task.sleep(for: .seconds(6))
+                self?.receiveSubmission(["ticket":ticket, "state":"unknown"])
+            } catch { return }
+        }
+    }
+
+    /// 只响应当前编号。已更改、关闭或重新打开的草稿和面板完全保留，不切走当前页面。
+    func receiveSubmission(_ reply: Fields) {
+        guard let current = pendingTask, current.ticket == reply.text("ticket") else { return }
+        switch reply.text("state") {
+        case "accepted":
+            clearSubmission()
+            if current.text.isEmpty { toast("资料已留给下一项任务") }
+            else {
+                add("我", current.text)
+                if current.panelVersion == panelVersion && current.draftVersion == draftVersion
+                    && compose.trimmingCharacters(in: .whitespacesAndNewlines) == current.text { compose = "" }
+            }
+            if current.fromPanel && panel == .task && current.panelVersion == panelVersion { panel = nil }
+        case "rejected":
+            clearSubmission()
+            submissionMessage = reply.text("reason", "任务未受理，请核对后再试。")
+        case "unknown":
+            submissionUncertain = true
+            submissionMessage = current.text.isEmpty
+                ? "尚未确认资料是否留存。请在下一项任务前重新指定或清除资料。"
+                : "尚未确认是否受理。请先核对后台任务，避免重复提交。"
+        default: break
+        }
+    }
+
+    /// 超时后仅用户明确结束等待才释放同一笔请求，原请求在宿主侧仍受编号去重保护。
+    func finishWaiting() {
+        if submissionUncertain { clearSubmission() }
+    }
+
+    /// 清理临时状态和超时回调，不触碰语音、后台执行器及用户草稿。
+    private func clearSubmission() {
+        submissionTimer?.cancel()
+        submissionTimer = nil
+        pendingTask = nil
+        submissionUncertain = false
+        submissionMessage = ""
     }
 
     /// 由本机存储核验清单及内容，再使用系统保存面板写入选定位置。
@@ -538,19 +637,21 @@ final class PreviewStream: ObservableObject {
 }
 
 /// 独立构造确认框，离屏自检可直接核对布局、取消键和额外授权选项。
-@MainActor func confirmationAlert(_ title: String, _ info: String, _ action: String, accessory: NSView? = nil) -> NSAlert {
+@MainActor func confirmationAlert(_ title: String, _ info: String, _ action: String, accessory: NSView? = nil,
+                                  dismissTitle: String = "取消") -> NSAlert {
     let alert = NSAlert()
     alert.messageText = title
     alert.informativeText = info
     alert.accessoryView = accessory
     alert.addButton(withTitle: action).keyEquivalent = ""
-    alert.addButton(withTitle: "取消").keyEquivalent = "\r"
+    alert.addButton(withTitle: dismissTitle).keyEquivalent = "\r"
     return alert
 }
 
 /// 将默认键交给取消，涉及费用、外发与删除时需要明确点击。
-@MainActor func confirm(_ title: String, _ info: String, _ action: String, accessory: NSView? = nil) -> Bool {
-    confirmationAlert(title, info, action, accessory: accessory).runModal() == .alertFirstButtonReturn
+@MainActor func confirm(_ title: String, _ info: String, _ action: String, accessory: NSView? = nil,
+                        dismissTitle: String = "取消") -> Bool {
+    confirmationAlert(title, info, action, accessory: accessory, dismissTitle: dismissTitle).runModal() == .alertFirstButtonReturn
 }
 
 /// 窗口或表单都能看到操作失败原因。

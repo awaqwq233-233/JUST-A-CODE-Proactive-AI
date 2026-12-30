@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from .boundary import AgentRefused, open_directory
 from .profile import ROOT
-from ..model_config import CLOUD_MODELS, MODEL
+from ..model_config import CLOUD_MODELS, LOCAL_MODELS, MODEL
 
 TERMINAL = {'completed', 'partial', 'cancelled', 'deferred', 'failed'}
 MAX_STATE = 128 * 1024 * 1024
@@ -22,12 +22,12 @@ MAX_STATE = 128 * 1024 * 1024
 
 def check_brain_inputs(model, inputs):
     """新任务和补充资料共用同一限制，云端仅允许直接提供的文字。"""
-    if model == MODEL:
+    if model in LOCAL_MODELS:
         return
     if model not in CLOUD_MODELS:
         raise AgentRefused("未知的大脑模型，请重新选择")
     if any(value for key, value in (inputs or {}).items() if key != "text"):
-        raise AgentRefused("文件、目录和电脑操作范围仅供本地大脑使用，请切回本地 35B")
+        raise AgentRefused("文件、目录和电脑操作范围仅供本地大脑使用，请切回本地 35B 或 9B")
 
 
 def digest(value):

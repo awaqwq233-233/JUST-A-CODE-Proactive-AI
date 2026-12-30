@@ -727,7 +727,7 @@ def test_drag_independent_models_and_cancel(window, monkeypatch, tmp_path):
             config = window._collect_config()
             assert config.omni_backend == backend
             assert config.brain_model == window.runtime.brain_model == model
-            assert window.brain_url_edit.isEnabled() == (index == 0)
+            assert window.brain_url_edit.isEnabled() == (model in gui.LOCAL_MODELS)
             assert window.url_edit.isEnabled() == (option == 0)
     assert not window.runtime.starts
 

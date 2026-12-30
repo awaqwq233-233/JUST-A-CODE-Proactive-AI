@@ -97,6 +97,10 @@ def status_context(fields, text, sample, now):
         # 估计剩余时间不能跟电量百分比相减。“现在呢”要重新询问同样的时长。
         question = "这台电脑还要多久充满" if "充" in text else "这台电脑还能用多久"
         sample = None
+    elif field == "battery" and re.search("供电|电源|充电器", text):
+        question, sample = "这台电脑接上电源了吗", None
+    elif field == "battery" and re.search("在充|充上|充电", text):
+        question, sample = "这台电脑还在充电吗", None
     if field == "disk" and sample and sample.label == "数据盘已用":
         question = "本机硬盘用了多少"
     if field == "memory":
@@ -112,11 +116,11 @@ def status_context(fields, text, sample, now):
 def _system(recent, key, marked):
     """只识别明确承接语，不把‘多少钱、哪个、怎么用’等跨领域省略句误签成本机读取。"""
     field = recent.field
-    topic = key.removesuffix("呢")
+    topic = re.sub(r"(?:来着|呢|啊|呀){1,2}$", "", key)
     if marked and topic in _SUBJECT:
         return Continuation(_STATUS[_SUBJECT[topic]], recent)
-    if field == "time" and topic in {"星期几", "礼拜几", "周几", "几号", "几月几日", "日期", "哪一年"}:
-        return Continuation("今天" + topic, recent)
+    if field == "time" and topic.removesuffix("了") in {"星期几", "礼拜几", "周几", "几号", "几月几日", "日期", "哪一年"}:
+        return Continuation("今天" + topic.removesuffix("了"), recent)
     if recent.sample and recent.sample.percent:
         base, limit = percentage_limit(key)
         if not base and limit is not None:
@@ -131,8 +135,18 @@ def _system(recent, key, marked):
             return Continuation(recent.question, recent, "compare")
     if recent.question and re.fullmatch(r"(?:再|重新)(?:测|查|读|看)(?:一下|下|一遍|一次)|现在呢|这会儿?呢", key):
         return Continuation(recent.question, recent, "compare" if recent.sample else "")
-    if field == "battery" and re.fullmatch(r"(?:还|有|有没有|是不是)?在充电吗?|充上了没|充电状态", topic):
-        return Continuation("这台电脑还在充电吗", recent)
+    if field == "battery":
+        # 询问时长后改问百分比必须重新读取。保留“插上电源”和“正在充电”的区别。
+        power = re.sub(r"^(?:现在|这会儿?|目前|此刻)", "", topic)
+        if re.fullmatch(r"(?:还剩下?|还有|剩下?|有|是|剩余)?(?:百分之(?:几|多少)|几成电?|几格电?|多少个百分点)了?", power):
+            return Continuation(_STATUS[field], recent)
+        charging = re.fullmatch(r"(?:还|已经)?(?:是不是|是否|有没有|有没|有|是)?(?:还|已经)?(?:在|正在|正)?"
+                                r"(?:充电(?:中)?|充着|充上|充)了?(?:没(?:有)?|吗|么|嘛)?", power)
+        if ((charging and (marked or re.search(r"没|吗|么|嘛|是否|是不是", power)))
+                or re.fullmatch(r"充电状态(?:怎么样|如何)?", power)):
+            return Continuation("这台电脑还在充电吗", recent)
+        if re.fullmatch(r"(?:电源|充电器)?(?:还|已经)?(?:接|插|连)(?:上|着|好|通)了?(?:没(?:有)?|吗|么|嘛)", power):
+            return Continuation("这台电脑接上电源了吗", recent)
     if field == "battery" and re.fullmatch(r"(?:还|大概)?(?:能|可以|要|需要)?(?:用|撑|坚持|续航|充电?)?"
                                            r"(?:多久|多长时间|几个?小时|多少(?:个?小时|分钟))(?:能|才能)?(?:充满)?", topic):
         return Continuation("这台电脑还要多久充满" if "充" in topic else "这台电脑还能用多久", recent)
@@ -159,11 +173,17 @@ def _weather(recent, key, marked):
     if not topic and not marked:
         return None
     prefix = key[:topic.start()] if topic else key.removesuffix("呢").removesuffix("的")
-    parts = weather._period(prefix.strip("的,"))
+    if (old.slot and re.fullmatch(r"到" + weather._CLOCK_POINT, prefix)
+            and re.fullmatch(r"\d{1,2}点", old.slot)):
+        prefix = old.slot + prefix
+    parts = weather._period(prefix.strip("的,"), previous=old)
     if parts is None:
         return None
     place, day, slot = parts
-    if place and (place in weather._NEAR or place not in weather._CITIES or place in weather._AMBIGUOUS):
+    compare = bool(topic and weather._PAIR.fullmatch(topic[0]) and len(weather._names(place)) == 2
+                   and all(name in weather._CITIES and name not in weather._AMBIGUOUS for name in weather._names(place)))
+    if place and place not in weather._NEAR and not compare and (
+            place not in weather._CITIES or place in weather._AMBIGUOUS):
         return None
     if not (place or day or slot or topic):
         return None
@@ -174,11 +194,14 @@ def _weather(recent, key, marked):
     if slot and not day and old.when in {"现在", "当前", "此刻", "此时"}:
         when = "今天"
     question = topic[0] if topic else old.topic
-    if weather._PAIR.fullmatch(question) and place:
+    if weather._PAIR.fullmatch(question) and place and not compare:
         question = "天气怎么样"
-    elif weather._PAIR.fullmatch(question) and recent.other and not re.search("哪一?天", question):
+    elif weather._PAIR.fullmatch(question) and not place and recent.other and not re.search("哪一?天", question):
         place = recent.other + "和" + old.place
     result = (place or old.place) + when + hours + question
+    if place and place in weather._NEAR and weather.weather_request(result) == ("weather_city",):
+        # “我这儿呢”仅承接日期和天气问题，主动去掉旧地名，等待用户给出新的地点。
+        return Continuation(result, recent, "location")
     if weather.weather_request(result) == ("web", result):
         return Continuation(result, recent)
     return None
@@ -191,7 +214,8 @@ def followup(recent, text):
     key = normalized_query(text).translate(weather._SIMPLIFIED).replace(" ", "").lower()
     marked = bool((_SHIFT.match(key) and not key.startswith(("那", "还有"))) or key.endswith("呢")
                   or text.rstrip().endswith(("?", "？")))
-    key = _SHIFT.sub("", key, count=1)
+    if key.removesuffix("呢") not in weather._CITIES:
+        key = _SHIFT.sub("", key, count=1)
     if not key:
         return None
     return _weather(recent, key, marked) if recent.job else _system(recent, key, marked)

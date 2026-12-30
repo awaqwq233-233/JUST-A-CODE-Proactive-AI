@@ -1,6 +1,6 @@
 """已授权手机话轮的任务边界。用户原话决定权限，具体查证、计算和制件步骤由既有任务大脑规划。"""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 import unicodedata
 
@@ -29,6 +29,7 @@ class Plan:
     prompt: str = ""
     verified_prior: bool = False
     local_read: tuple = ()
+    heard_report: object = field(default=None, compare=False)
 
     @property
     def background(self):
@@ -72,7 +73,7 @@ _MATERIAL = re.compile(r"文件|目录|工作簿|表格|电子表|附件|资料|
 _WORK_VERB = re.compile(
     r"读取|读一下|阅读|查看|汇总|整理|总结|分析|比较|对比|对照|找出|挑出|选出|列出|列一下|归纳|生成|提取|提炼|处理|统计|筛选|去重|关联|匹配|"
     r"转成|转为|转换|导出|修改|编辑|审阅|翻译|检查|核对|搜索|查找|合并|汇整|整合|拼接|排序|计算|写一|制作|新建|"
-    r"运行测试|填写|点击|输入|编写|改写|修正|校对|校验|输出|制成|存成|存为|保存为"
+    r"运行测试|执行测试|填写|点击|输入|编写|改写|修正|校对|校验|输出|制成|存成|存为|保存为"
 )
 _FIRST_PERSON = re.compile(r"^(?:(?:请你?|帮我|给我|麻烦你?|你能不能|你能|你可以|可以|能不能|能否|能|我?想让你|"
                            r"请帮忙|帮忙|替我|现在|先|贾维斯|jac)){0,4}")
@@ -426,6 +427,10 @@ def plan_turn(text, prior=""):
         return Plan("assistant", text, ("assistant", text), prior=prior)
     if reported_speech(text) or withheld(key):
         return None
+    # 普通“复述”不能调用工具，只允许指向已播报后台结果的完整问句。
+    from .phone_task_language import report_request
+    if (request := report_request(text)).action:
+        return Plan("control", text, ("control", request.action))
     if change := correction(text):
         return _corrected_plan(*change)
     # “要不要带伞”是预报问题。限定到出行说法，不能把“不要联网”或“要不要删除”解释为授权。
@@ -554,6 +559,10 @@ def plan_turn(text, prior=""):
             or device_context(text) or remote_window(key)):
         if query := spoken_research(web_terms(text)):
             return Plan("web", text, ("web", query), lookup=True)
+        if not scope and not lookup:
+            from src.tools.phone_public import venue_query
+            if query := venue_query(text):
+                return Plan("web", text, ("web", query), lookup=True)
     if selected and (produces or _WORK_VERB.search(explicit)) and _request_clause(explicit, text):
         if re.search(CAMERA_VIEW + "|眼前|眼下的画面|这会儿的画面|当前画面|我手[里上]|正对着|拍到的", key) or _PREVIOUS.search(key):
             return clarification(text, "这次要用选好的材料，还是摄像头看到的内容？请分开交给我。")

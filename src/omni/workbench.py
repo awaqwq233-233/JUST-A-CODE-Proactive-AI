@@ -160,8 +160,15 @@ class ModelSlider(QSlider):
         self.position = 0.0
         self.setRange(0, len(choices) - 1)
         self.setPageStep(1)
-        self.setAccessibleName(title)
-        self.setAccessibleDescription("、".join(self.labels))
+        self.title = title
+        self.setContextMenuPolicy(Qt.ActionsContextMenu)
+        self.model_actions = []
+        for index, label in enumerate(self.labels):
+            choice = self.addAction(f"{index + 1} · {label}")
+            choice.triggered.connect(lambda checked=False, key=index: self._choose(key))
+            self.model_actions.append(choice)
+        self.setAccessibleDescription("聚焦后按数字键直达。" + "，".join(a.text() for a in self.model_actions))
+        self._describe(self.value())
         self.setCursor(Qt.PointingHandCursor)
         self.setFixedSize(segment_width * len(choices) + 8, 40)
         self.animation = QVariantAnimation(self)
@@ -174,6 +181,28 @@ class ModelSlider(QSlider):
         """只返回已提交的选项，拖动经过中间档时不触发授权。"""
         return self.keys[self.value()]
 
+    def _describe(self, index):
+        """读屏直接播出当前档位，不要求用户从滑块的数值推断型号。"""
+        self.setAccessibleName(f"{self.title}，当前{self.labels[index]}")
+        for i, action in enumerate(self.model_actions):
+            action.setText(f"{i + 1} · {self.labels[i]}" + ("（当前）" if i == index else ""))
+            action.setEnabled(i != index)
+
+    def _choose(self, index):
+        """数字键与菜单走现有选择和云端授权，禁用期间不能借菜单绕开。"""
+        if self.isEnabled() and index != self.value():
+            self.setValue(index)
+
+    def keyPressEvent(self, event):
+        """只处理无组合键的直达数字，连续按住不重复发起确认。"""
+        index = event.key() - Qt.Key_1
+        if event.modifiers() in (Qt.NoModifier, Qt.KeypadModifier) and 0 <= index < len(self.keys):
+            if not event.isAutoRepeat():
+                self._choose(index)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def _move_thumb(self, position):
         """刷新滑块的连续位置，避免在绘制期间改变模型。"""
         self.position = position
@@ -181,6 +210,7 @@ class ModelSlider(QSlider):
 
     def _snap(self, index):
         """从当前连续位置平滑吸附至选中档位。"""
+        self._describe(index)
         self.animation.stop()
         if not self.isVisible():
             self._move_thumb(float(index))

@@ -94,7 +94,7 @@ struct Preferences: View {
             }
             Section("大脑与百炼") {
                 LabeledContent("当前任务大脑", value: Workbench.models[model.brain])
-                if model.brain == 0 || model.usesVisionReview {
+                if model.localBrain || model.usesVisionReview {
                     TextField("本地大脑地址", text: model.binding("gateway_brain_url", ""))
                         .onSubmit { applyURL() }
                 }
@@ -103,7 +103,7 @@ struct Preferences: View {
             }
         }
         .formStyle(.grouped).disabled(!model.unlocked)
-        .onDisappear { if model.unlocked && model.brain == 0 { applyURL() } }
+        .onDisappear { if model.unlocked && model.localBrain { applyURL() } }
     }
 
     /// 仅向本机地址验证器提交用户填入的 URL。
@@ -254,12 +254,12 @@ struct TaskComposer: View {
             HStack {
                 Text("任务与资料").font(.title2.bold())
                 Spacer()
-                Text("Qwen4 · " + Workbench.names[model.brain]).foregroundStyle(.secondary)
+                Text("Qwen · " + Workbench.names[model.brain]).foregroundStyle(.secondary)
             }.padding(22)
             Form {
                 Section("任务要求") {
                     TextEditor(text: $text).frame(minHeight: 76)
-                    if model.brain != 0 {
+                    if !model.localBrain {
                         Text("任务、粘贴文字和必要工具结果将发送至百炼。文件、微信和电脑操作范围请使用本地大脑。")
                             .foregroundStyle(.secondary)
                     } else if model.canStageInputs {
@@ -270,7 +270,7 @@ struct TaskComposer: View {
                     }
                 }
                 Section("本次资料") {
-                    if model.brain == 0 {
+                    if model.localBrain {
                         HStack {
                             Button("选择文件…") { files = choose("选择文件", multiple: true).prefix(40).map(\.path) }
                             Button("选择目录…") { folders = choose("选择目录", folders: true, multiple: true).prefix(4).map(\.path) }
@@ -284,19 +284,21 @@ struct TaskComposer: View {
                     Text("可粘贴本次要处理的文字").foregroundStyle(.secondary)
                     TextEditor(text: $paste).frame(minHeight: 90)
                 }
-                if model.brain == 0 {
+                if model.localBrain {
                     Section("仅授权本次任务") {
                         Toggle("允许指定范围内的电脑操作", isOn: $actions)
                         if actions { actionOptions }
                     }
                 }
-            }.formStyle(.grouped)
+            }.formStyle(.grouped).disabled(model.submittingThisPanel)
+            SubmissionFeedback().padding(.horizontal, 20)
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(text.isEmpty && model.canStageInputs ? "留给下一项任务" : "发布任务") { submit() }
+                Button(model.submittingThisPanel ? "关闭" : "取消") { dismiss() }.keyboardShortcut(.cancelAction)
+                let empty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                Button(empty && model.canStageInputs ? "留给下一项任务" : "发布任务") { submit() }
                     .buttonStyle(.glassProminent).keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!model.canStageInputs && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .disabled(!model.canSubmit || (!model.canStageInputs && empty))
             }.padding(20)
         }.frame(width: 660, height: 610).onAppear { text = model.compose }
     }
@@ -320,7 +322,7 @@ struct TaskComposer: View {
     /// 只在开启本次授权时传递选择的精确目录、来源、解释器与应用标识。
     func submit() {
         var inputs: Fields = ["text":paste, "files":files, "directories":folders]
-        if model.brain == 0 && actions {
+        if model.localBrain && actions {
             inputs["actions"] = ["workspace":workspace, "edit":edit, "apps":apps,
                                  "origins":origins.split(separator:"\n").map { $0.trimmingCharacters(in:.whitespaces) },
                                  "runtimes":(python ? ["python"] : []) + (node ? ["node"] : [])] as Fields

@@ -6,6 +6,7 @@ import re
 from urllib.parse import urlsplit
 
 from src.omni.phone_receipt import receipt, spoken_units
+from src.tools import phone_camera_specs
 from src.tools.phone_research import can_relay, claims_disagree, focus_quote, quote_claim
 from .action_policy import scope
 from .phone_delivery import delivery_query, needs_file, public_topic
@@ -286,6 +287,11 @@ def _candidate(key, text, title, query, meta, *, preview=False, preferred=False)
     """按原问复核。旧记录缺少查询词时，只允许已有焦点标记、首选简摘或明确引用的完整原句。"""
     if not can_relay(text) or re.search(r"…|\.{3}|[?？]", text) or (title and not can_relay(title)):
         return None
+    if "field_offset" in meta:
+        if (preview or not can_relay(meta.get("title")) or not can_relay(meta.get("source_excerpt"))
+                or not phone_camera_specs.verified_quote(query, meta)):
+            return None
+        return Quote(key, text, False, preferred, True, query, meta["claim"], _origin(meta))
     narration = ""
     if query:
         if not focus_quote(query, text, title):
@@ -299,7 +305,7 @@ def _candidate(key, text, title, query, meta, *, preview=False, preferred=False)
                  query, claim, _origin(meta), narration)
 
 
-def _lines(key, row, ranges, query):
+def _lines(key, row, ranges, query, *, sources):
     """先在原文分句再检查读取范围。网页有截断标记时，末尾不完整的字段不能当作已读规格。"""
     meta, raw = row["provenance"], row["text"]
     if meta["kind"] == "web":
@@ -314,6 +320,22 @@ def _lines(key, row, ranges, query):
                                    preview=quality == "摘要", preferred=prefix + text == meta.get("brief")):
                 yield quote
     elif meta["kind"] == "web_page":
+        url = meta.get("url")
+        if phone_camera_specs.valid_page(url) and url == phone_camera_specs.target_url(query):
+            # 单独引用复读页，必须以这次打开的正文和实际已读范围为准，不能借用上次检索的数字。
+            inputs = meta.get("inputs") or ()
+            index = sources.get(inputs[0], {}).get("provenance", {}) if len(inputs) == 1 else {}
+            if index.get("kind") != "web" or not any(
+                    item.get("id") == meta.get("result_id") and phone_camera_specs.verified_quote(query, item)
+                    for item in index.get("results", ())):
+                return
+            title = row.get("title", "")
+            field = phone_camera_specs.locate(url, title, raw, truncated=bool(meta.get("truncated")))
+            if (field and can_relay(title) and can_relay(field.excerpt)
+                    and _covered(field.start, field.start + len(field.source), ranges)):
+                yield Quote(key, field.excerpt, False, False, True, query,
+                            phone_camera_specs.claim(field.excerpt), _origin(meta))
+            return
         cutoff = len(raw.rstrip()) if meta.get("truncated") else None
         for start, end, text in _sentences(raw):
             if not _covered(start, end, ranges):
@@ -374,7 +396,7 @@ def _omitted_dispute(tools, cited, quotes):
             continue
         query = _query(tools, row["provenance"])
         if query in claims:
-            for other in _lines(key, row, ranges, query):
+            for other in _lines(key, row, ranges, query, sources=tools.materials.sources):
                 if any(claims_disagree(value, other.claim) for value in claims[query]):
                     return True
     return False
@@ -416,7 +438,7 @@ def select_quote(tools, citations, answer=""):
         query = _query(tools, meta)
         if subject and query != subject and not query.startswith(subject + " "):
             continue
-        found = list(_lines(key, row, tools.read_ranges[key], query))
+        found = list(_lines(key, row, tools.read_ranges[key], query, sources=tools.materials.sources))
         if meta.get("conflict") and found:
             conflict.append(key)
         quotes.extend(found)

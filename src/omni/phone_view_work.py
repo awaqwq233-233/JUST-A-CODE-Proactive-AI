@@ -94,11 +94,12 @@ def delivery_view(text):
             columns.append("数量")
         return f"{region}各行的{'、'.join(columns)}是什么？按行读准数字和单位"
     if _inventory(key, source):
+        from .phone_inventory import inventory_scope
         columns = [name for name in _DETAILS if name in key]
         if not columns and "分类" in key:
             columns.append("类别")
         detail = "和各自的" + "、".join(columns) if columns else ""
-        return f"{region}有哪些物品？请逐件列出名称{detail}"
+        return f"{region}有哪些{inventory_scope(source)}？请逐件列出名称{detail}"
     if _WRITING.search(source):
         return f"{region}写了什么？按原顺序读出清楚可见的文字和数字"
     return ""

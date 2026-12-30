@@ -2,7 +2,7 @@
 
 import re
 
-from .dialogue import request_body
+from .dialogue import incomplete_transcript, request_body
 
 
 _NAME = r"(?:牌子|品牌|商标|厂牌|牌儿?|logo)"
@@ -46,6 +46,22 @@ _OPEN = re.compile(r"^(?:来|那就|那(?=请|帮我|我|你)|再)?(?:我?还?�
 _SHAPE = re.compile(r"^(?:直接)?(?:拿|拍|把|用|照着|对着)?(?:[跟和与](?:镜头里|图中|照片上)(?:外形|外观|样子)一样的)?")
 _SELF = re.compile(r"^(?:请问|我?想问(?:一?下)?|我想知道|告诉我)?(?:你们?|您|这个助手|这个系统|这个软件)"
                    r"(?:自己|本身)?(?:是|叫|属于|用的|用)?的?(?=什么|啥|哪|谁家|型号|机型|款号|第?几代)")
+_HOLD = re.compile(
+    r"我(?:现在|正在|正|刚刚?)?(?:用?[左右]手|手[里中上])?"
+    r"(?:(?:举|拿|握|捏|提|拎|托|端|夹|抓)(?:着|住|起来|起|在手[里上中])|指着)"
+    r"(?:的|(?=[这那]))(?!(?:什么|啥|哪|具体|品牌|牌子|型号|机型|款号))(?=[a-z\u4e00-\u9fff])")
+_UNFINISHED = re.compile(r"(?:[,，、;；:：]|和|跟|与|及|或者?|还有|加上|然后|分别|顺便|再帮我|但是|"
+                         r"还有个|还想|我还要|以及|還有|與|還想|分別)[ 。！？.!?]*$")
+
+
+def incomplete_item(text):
+    """保留正常问号、句号和无标点的完整转写。并列连词或未闭合的停顿不能单独批准查图。"""
+    return incomplete_transcript(text) or bool(_UNFINISHED.search(text.rstrip()))
+
+
+def holding_item(key):
+    """明确的第一人称持物动作只表示此刻取景。是否单件、是否需要型号仍由原整句核验。"""
+    return bool(_HOLD.search(key))
 
 
 def assistant_identity(key):
@@ -66,6 +82,9 @@ def _subject(left):
     left = _UNMARKED.sub("", left)
     left = _MARK.sub("", left) or left
     left = _AFTER.sub("", left)
+    if match := _HOLD.match(left):
+        # 只在主语位置统一持物动词。方位、物品名、授权判定及原问仍使用未改写的文字。
+        left = "我手里的" + left[match.end():]
     return _WITHOUT.sub("", left, count=1)
 
 

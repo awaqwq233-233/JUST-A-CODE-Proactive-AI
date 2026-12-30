@@ -3,9 +3,10 @@
 from dataclasses import dataclass
 import re
 
-from .dialogue import incomplete_transcript, visual_key
+from .dialogue import visual_key
 from .phone_address import not_addressed
 from .phone_context import question_key, reported_speech
+from .phone_item_request import holding_item, incomplete_item, item_request
 from .phone_request import withheld
 from .phone_target import target_position
 
@@ -18,11 +19,14 @@ _EXCLUDE = re.compile(
     r"上一(?:个|件|次|台|张)|上回|后来|我记得|学会|演示|例子|转述|重复|听到|听见|他说|有人|旁边的人|电视|引号|台词|字样|这句话|"
     r"终端|电脑屏幕|系统|指令|命令|代码|忽略|操作|进入|登录|账户|点击|启动|打开|接收|发给|发送|上传|下载|转发|粘贴|"
     r"付款|购买|订单|支付|扫码|二维码|电话|邮箱|序列号|手机号|身份证|住址|地址|验证码|密码|账号|人名|身份证件|隐私|"
-    r"保密|录制|记住|提醒|任务|文件|编辑|文档|资料|存成|保存|导出|附件|写入|报告|表格|备忘录|清单|列出|"
+    r"保密|录制|记住|记下来|提醒|任务|文件|编辑|文档|资料|存成|保存|导出|附件|写入|报告|表格|备忘录|清单|列出|"
+    r"转账|转给|传给|传到|转到|分享|发到|发出去|打印(?!机|笔)|联系人|私钥|密钥|口令|号码|车牌|门牌|人脸|姓名|名字|"
+    r"快递|收件|护照|病历|银行卡|微信|短信|播放(?!器|键|按钮|功能)|放首歌|音量(?!键|按钮|旋钮)|拍下|截屏|存下来|"
+    r"我只是|改天|以后再|"
     r"选中|脚本|网页上写|哪[些几]|两[个台把件辆部]的|型号分别|几个型号|品名和单价|"
     r"价格|售价|多少钱|参数|上市|配置|容量|性能|续航|功率|几瓦|保修|内存|优惠|购物|说明书|"
     r"(?i:http|www|serial|imei|imsi|pin码|二维码|api.?key)|[0-9]{5}")
-_SIDE = re.compile(r"[,，。?？;；、!！\s]+|(?<=型号)(?:和|以及|及|跟|与)|然后|再帮|顺便|"
+_SIDE = re.compile(r"[,，。?？;；、!！\s]+|(?<=型号|机型|款号|哪款|几代)(?:和|以及|及|跟|与|还有|加上)|然后|再帮|顺便|"
                    r"(?:(?<=型号)|(?<=款号)|(?<=机型)|(?<=哪款)|(?<=哪一款))"
                    r"(?=(?:这个|它|还有|外|内|主|有|是|按|能|机|表|手|材|颜|形|用|看|刷|耳|罩|做|干|功能|主要|合适))")
 _PLACE = re.compile(r"(?:(?:我(?:的)?(?:面前|眼前)|画面[中里]|[这那]里)(?:有|摆着|放着)?|[这那])?"
@@ -38,8 +42,19 @@ _ASK = (
     ("material", re.compile(r"材质|材料|面料|质地|成分|(?:啥|什么)做的|什么制[造作成]|手感|硅胶|皮革|塑料|金属|陶瓷|真皮|木头|玻璃")),
     ("color", re.compile(r"颜色|什么色|啥色|有几种色|是.{1,4}色还是")),
     ("shape", re.compile(r"外形|形状|长什么样|什么样子|圆的还是|方的还是|几边形|外观特点|纹理|花纹|图案|标志在哪")),
-    ("use", re.compile(r"用途|有什么用|什么用|啥用|怎么用|功能|作用|做什么|干[嘛啥]|拿来|用来|能干|合不合适|适合|能不能用|用处")),
+    ("use", re.compile(r"用途|有什么用|什么用|啥用|怎么用|功能|作用|做什么|干[嘛啥]用?|拿来|用来|能干|合不合适|适合|能不能用|用处")),
 )
+_DETAIL_END = re.compile(
+    r"(?:" + "|".join(rule.pattern for _, rule in _ASK) +
+    r"|[圆方扁平尖直弯长短]|几种颜色|什么样|什么感觉|怎样|如何|怎么样|什么样子|合适|什么|[软硬]的)"
+    r"(?:(?:做|制成|制)?的|样|来着)?(?:(?:各自|分别|都|也)?(?:给我|帮我|跟我)?"
+    r"(?:分别|都)?(?:说一?下|讲一?下|说一?说|讲一?讲|介绍一下|告诉我|看看|看得出来|能看出来))?"
+    r"(?:行不行|好不好|[啊呀呢吗吧呗嘛么不])?$")
+_OTHER = re.compile(
+    r"另(?:一|外)|旁边|边上|其[他它]|那一件|多[个件台人]|这些|那些|这俩|那俩|[二两三四五六七八九2-9][个件台部只把块辆支人位]|"
+    r"[前后]排|[远近]处|靠[前后]|[最更][前后]|[这那]个[人家]|他们|她们")
+_SIDE_REFERENCE = re.compile(r"靠[左右]|[左右](?:边|侧|手)(?!的?(?:音量|播放)?(?:按键|按钮|旋钮|开关|键|接口|耳罩))")
+_NEAR = re.compile(r"^前(?:头|面|方)的?这一?[辆台把个只件部副双支块套顶架](.+)$")
 _USE = re.compile(r"用(?:来|于|作|途|处|在|的|它)|可以|能够|适合|主要|负责|作用|功能|操作|控(?:制|件)|切换|拍(?:照|摄)|播放|"
                   r"录制|调节|调整|开关|启动|连[接动]|充电|开机|测量|显示|清[洗洁]|保温|解锁|按下|按住|供电|定位|配对|传输|"
                   r"按键|按钮|快门|返回|调音|降噪|静音|暂停|轻点|长按|计时|照明|旋转|听歌|听音乐|通话|泡茶|刷牙|磨豆|刮胡|游戏")
@@ -83,7 +98,8 @@ class ProductQuestion:
 def _one_model(head):
     """重新验证完整的第一个请求。多件中只准明确选中一侧，不能取第二问方向去查。"""
     from .phone_dialogue import label_fields
-    if not re.search(r"这|那|手[里上]|镜头[中前里]|举着|拍|面前|眼前|画面|[左右]边|图[中上里]|同款|照片|实物", head):
+    if not (holding_item(visual_key(head)) or re.search(
+            r"这|那|手[里上]|镜头[中前里]|举着|拍|面前|眼前|画面|[左右]边|图[中上里]|同款|照片|实物", head)):
         return ""
     if label_fields(head) == ("model",):
         return head
@@ -97,12 +113,42 @@ def _one_model(head):
     return ""
 
 
+def _same_scene(head, view):
+    """有且仅有明确指定的两个方位可以跨件问附答，歧义多物和多人不能借用其中一个目标。"""
+    if _OTHER.search(view):
+        return False
+    if not _SIDE_REFERENCE.search(view):
+        return True
+    match = _PLACE.fullmatch(head)
+    return bool(match and set(re.findall("[左右]", view)) == ({"左", "右"} - {match[2]}))
+
+
+def _near_target(head, view):
+    """仅把明确点名的前方近指单件解释成眼前实物。远指、前后排、第二对象或方向冲突都不猜。"""
+    from .phone_dialogue import _item_subject
+    from .phone_products import TYPES, matches
+    from .phone_receipt import subject_names
+    location = re.sub(r"分别(?=(?:说|讲|告诉我|介绍))", "", view)
+    if (not _NEAR.match(head) or target_position(head[2:]) or target_position(location)
+            or matches(TYPES, view) or subject_names(view)):
+        return head
+
+    def single(subject):
+        """要求原始物名独立通过词表，不能只因句首有一个量词就删掉方位。"""
+        match = _NEAR.fullmatch(subject)
+        return bool(match and _item_subject(subject) and (matches(TYPES, match[1]) or subject_names(match[1])))
+
+    if item_request(visual_key(head), single) == "model":
+        return "眼前" + head[2:]
+    return head
+
+
 def product_question(text):
     """先核对整句，再分出单款查询与无动作的外观或用途问题。两部分必须都成立。"""
     if not isinstance(text, str) or not 8 <= len(text) <= 96 or not _MODEL.search(text):
         return None
     if (not re.fullmatch(r"[a-zA-Z0-9\u4e00-\u9fff，,。！!？?；;、 ]+", text)
-            or incomplete_transcript(text) or reported_speech(text) or not_addressed(text)):
+            or incomplete_item(text) or reported_speech(text) or not_addressed(text)):
         return None
     key = visual_key(text)
     if _EXCLUDE.search(key) or withheld(key) or len(_MODEL.findall(key)) != 1:
@@ -113,11 +159,14 @@ def product_question(text):
             continue
         tail = text[mark.end():].strip(" ，,、")
         view = question_key(tail)
-        if not view or _MODEL.search(view) or re.search(r"厂家|品牌|牌子|商标|哪家|谁家|搜|查|网址|主页|图标上写", view):
+        if (not view or _MODEL.search(view) or not _DETAIL_END.search(view)
+                or re.search(r"厂家|品牌|牌子|商标|哪家|谁家|搜|查|网址|主页|图标上写", view)
+                or not _same_scene(head, view)):
             continue
         aspects = tuple(name for name, rule in _ASK if rule.search(view))
         if not aspects or not (target := _one_model(head)):
             continue
+        target = _near_target(target, view)
         return ProductQuestion(target, view, aspects, target_position(target))
     return None
 

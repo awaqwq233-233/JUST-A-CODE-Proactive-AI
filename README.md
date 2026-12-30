@@ -2,7 +2,7 @@
 
 A multimodal assistant for voice conversations, visual questions and user-authorized tasks. The current release is a Mac desktop prototype. The confirmed roadmap starts with a chest-mounted Xiaomi MIX 2S and two voice paths, followed by wired DIY glasses and field trials. Screen-aware Mac task execution is a later extension. The installation commands below deploy the existing desktop release on Apple Silicon. [Roadmap](docs/PLAN.md) · [Setup guide](docs/INSTALL.md)
 
-J.A.C. 的目标是随身主动 AI 管家。你看向一件展品时可以直接问“这是什么”。未来，助手也可以先静默核对，等合适的时机讲一句。当前 **Mac 桌面原型** 默认使用本地 MiniCPM，另有 Qwen4 工具任务和长期记忆。工作台可选[百炼实时语音](docs/INSTALL.md#bailian)。两条路径都完成了 Mac 真人纯语音测试和[手机室内音画首测](docs/PLAN.md#phone-av-live)。
+J.A.C. 的目标是随身主动 AI 管家。你看向一件展品时可以直接问“这是什么”。未来，助手也可以先静默核对，等合适的时机讲一句。当前 **Mac 桌面原型** 默认使用本地 MiniCPM，另有可选的 Qwen 任务模型和本机长期记忆。工作台可选[百炼实时语音](docs/INSTALL.md#bailian)。两条路径都完成了 Mac 真人纯语音测试和[手机室内音画首测](docs/PLAN.md#phone-av-live)。
 
 | 开发阶段 | 目标及当前进度 |
 |---|---|
@@ -56,7 +56,7 @@ python3.11 new_computer_download/setup_new_computer.py --only gateway
 python3.11 new_computer_download/setup_new_computer.py --only phone
 ```
 
-本地语音还可以[按需增加同帧复核](docs/INSTALL.md#phone-vision)。仅当你勾选本次许可且本机已有对应模型时，部分提问才会交给 Qwen3.5 9B 看同一张图。默认播放 MiniCPM 的回答，百炼实时语音无需安装这个模型。手机解码使用同一 Python 环境中的独立进程。已有环境可通过 `--only ffmpeg` 单独检查解码能力。
+本地语音还可以[按需增加同帧复核](docs/INSTALL.md#phone-vision)。本机已加载 Qwen3.5 9B 且勾选本次许可时，可用它再看同一张开口图，核对物品、数量、材质和读数。它也能单独作为任务大脑，选择任务模型不会自动打开 9B 看图权限。百炼实时语音无需安装本地语音或复核模型。手机解码使用同一 Python 环境中的独立进程。已有环境可通过 `--only ffmpeg` 单独检查解码能力。用过旧版后台任务的机器请按[安装指南第 20 节](docs/INSTALL.md#wechat-reader)更新 Agent 组件和微信只读助手。
 
 开发者可另行运行[双人语音离线对照](docs/INSTALL.md#phone-separation)。实验使用系统合成音，单独安装分离模型。日常使用本地和百炼语音均可跳过。
 
@@ -66,7 +66,7 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 .cache/m0/venv/bin/python main.py --gui --backend bailian
 ```
 
-工作台的**语音**滑块可选本地 MiniCPM 或云端百炼。**大脑 · Qwen4** 滑块可选本地 35B A3B、云端 35B A3B 或云端 Max。两项独立，常规启动默认本地。停止语音后可以点按或拖动切换。无需打开麦克风，直接在对话区输入文字或从「任务与资料」发布任务。
+工作台的**语音**滑块可选本地 MiniCPM 或云端百炼。**任务大脑** 可选本地 35B A3B、云端 35B A3B、云端 Max 或[本地 9B](docs/INSTALL.md#phone-vision)。两项独立，默认使用本地语音和本地 35B。停止语音后可点按或拖动切换，也可聚焦滑块后用数字键直达各档。无需打开麦克风，直接在对话区输入文字或从「任务与资料」发布任务。
 
 在「百炼配置」填写同一业务空间的 API Host 与 API Key，云端模型共用已忽略的 `secrets/bailian.json`。云端任务经确认后会发送任务文字、粘贴资料和必要工具结果。J.A.C. 在转发前核对任务输入并排除 Harness 自动附加的本机工作目录。云端语音另行确认，启动后持续发送麦克风音频。启用视频时，每次开口向实时语音会话最多发送一张图。手机会先在 Mac 上核对开口，旁人讲话也可能触发。USB 模式的续播确认、算式或型号短句可由已选云端音色补读，可能另计实时用量。[问型号时的联网方式](docs/INSTALL.md#phone-search)单独确认。停止后可在日志核对[实时语音模型费估算](docs/INSTALL.md#omni-budget)。[配置、传输范围及排查](docs/INSTALL.md#bailian)
 
@@ -172,9 +172,9 @@ cmake --build "$JAC_ENGINE_DIR/build" --target llama-omni-server llama-omni-cli 
 .cache/m0/venv/bin/python main.py --gateway --gui
 ```
 
-首次使用本地语音时，打开「设置 → 语音服务 → 后端路径设置」，选择第 3 步的 Demo、引擎和模型目录。点击顶部「启动后端」，等后端就绪。首页可切换输入来源和耳机。「设置 → 输入与输出」提供设备刷新、摄像头、Mac 麦克风与增益，「语音服务」提供转写和参考音频。点击「启动语音」后按 macOS 提示授权。历史任务和结果在左侧「后台任务」。Qt 兼容界面和可选桌面控制见[安装指南](docs/INSTALL.md#mac-workbench)。
+首次使用本地语音时，打开「设置 → 语音服务 → 后端路径设置」，选择第 3 步的 Demo、引擎和模型目录。点击顶部「启动后端」，等后端就绪。首页可切换输入来源和耳机。「设置 → 输入与输出」提供设备刷新、摄像头、Mac 麦克风与增益，「语音服务」提供转写和参考音频。点击「启动语音」后按 macOS 提示授权。左侧「后台任务」显示正在执行的步骤、进度和交付文件。暂停可直接操作，取消前核对选中的任务。Qt 兼容界面和可选桌面控制见[安装指南](docs/INSTALL.md#mac-workbench)。
 
-在首页选择「USB 手机后摄与麦克风」，保留本地转写或选择百炼语音。在设置的 **问型号时** 选择[联网方式](docs/INSTALL.md#phone-search)。启动语音时确认本次授权。对准单个物品，直接问“这是什么型号”“这是什么手柄”或“这部手机是哪一款”。系统取开口时的一张照片，不要求物品上有文字、Logo 或包装。
+在首页选择「USB 手机后摄与麦克风」，保留本地转写或选择百炼语音。在设置的 **问型号时** 选择[联网方式](docs/INSTALL.md#phone-search)。启动语音时确认本次授权。对准单个物品，直接问“这是什么型号”“这是什么手柄”或“这部手机是哪一款”。系统取开口时的一张照片，不要求物品上有文字、Logo 或包装。对有可核对型号的同一物品，还可接着问“后盖什么材质”“那边框呢”。画面变化时会重新判断所指对象。
 
 **取景和测试。** 首页显示 MIX 2S 实时画面。展开「测试工具」才会出现「识别当前画面」和「识别物品型号」。手动测试读取点击时的画面，沿用本次会话的授权。百炼每次测试可能另发一张图并产生费用。
 

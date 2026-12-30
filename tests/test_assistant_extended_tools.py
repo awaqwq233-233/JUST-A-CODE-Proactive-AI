@@ -151,11 +151,56 @@ def test_web_pages_require_observed_search_result(tmp_path):
     assert any(s['provenance'].get('url') == 'https://example.com/info' for s in tools.materials.sources.values())
 
 
-def test_unverified_wechat_paging_not_exposed(tmp_path, monkeypatch):
-    """未实机验收的翻页既不提供给模型，也不能从Python接口绕过。"""
+def test_retired_wechat_history_not_exposed(tmp_path, monkeypatch):
+    """旧任务仍能显示名称，已移除的工具无法注册、重放或经 Python 参数触发原生程序。"""
+    from src.brain.agent.capabilities import REGISTRY
+    from src.brain.agent.task_manager import _TOOL_STEPS
     from src.tools import wechat
     tools = task_tools(tmp_path, '总结微信「测试群」的消息')
+    assert 'read_wechat_history' in _TOOL_STEPS and 'read_wechat_history' not in REGISTRY
     assert 'read_wechat_history' not in {s['function']['name'] for s in tools.schemas()}
+    with pytest.raises(AgentRefused, match='不在本次授权范围'):
+        tools.execute('read_wechat_history', {'chat': '测试群', 'pages': 2, 'refresh': False})
+    monkeypatch.setattr(wechat, 'check_wechat', lambda *args: pytest.fail('无效页数不能检查微信状态'))
+    for pages in (2, 6, 0, True, 1.0, '1', None):
+        with pytest.raises(AgentRefused, match='不支持历史翻页'):
+            wechat.read_wechat('测试群', '总结微信「测试群」的消息', pages=pages)
+
+
+def test_wechat_single_read_keeps_exact_name_and_repeated_messages(monkeypatch):
+    """单次读取只传完整会话名，保留已加载重复消息和非完整历史标记。"""
+    from src.tools import wechat
+    calls = []
+
+    def native(args, should_stop):
+        """返回合成快照，绝不启动辅助程序或微信。"""
+        calls.append(args)
+        return {'chat': '合成群', 'messages': [{'text': '重复'}] * 2, 'complete_history': False}
+
     monkeypatch.setattr(wechat, 'check_wechat', lambda *args: {'supported': True, 'accessibility': True, 'running': True})
-    with pytest.raises(AgentRefused, match='尚未完成实机验收'):
-        wechat.read_wechat('测试群', '总结微信「测试群」的消息', pages=2)
+    monkeypatch.setattr(wechat, 'native_request', native)
+    data = wechat.read_wechat('合成群', '将微信合成群的聊天内容整理成表格')
+    assert calls == [['--read', '合成群']]
+    assert data['messages'] == [{'text': '重复'}, {'text': '重复'}]
+    assert data['complete_history'] is False and data['captured_at'] > 0
+
+
+def test_agent_self_test_rejects_obsolete_reader_before_native_start(tmp_path, monkeypatch):
+    """模拟旧版构建标记，自检和运行时均不得加载旧工具或申请系统权限。"""
+    from types import SimpleNamespace
+    from new_computer_download import prepare_agent
+    from src.tools import wechat
+    monkeypatch.setattr(prepare_agent, 'CACHE', tmp_path / '.cache/agent')
+    _, _, target, marker, _ = prepare_agent.wechat_reader_files()
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b'synthetic')
+    marker.write_text('outdated', encoding='utf-8')
+    monkeypatch.setattr(prepare_agent.subprocess, 'check_output', lambda *a, **kw: pytest.fail('不应启动旧程序'))
+    with pytest.raises(RuntimeError, match='适配器尚未构建或已过期'):
+        prepare_agent.self_test()
+    monkeypatch.setattr(wechat, 'ROOT', tmp_path)
+    monkeypatch.setattr(wechat, 'BINARY', target)
+    monkeypatch.setattr(wechat, 'sys', SimpleNamespace(platform='darwin'))
+    monkeypatch.setattr(wechat, 'native_request', lambda *args: pytest.fail('运行时不能启动旧程序'))
+    status = wechat.check_wechat()
+    assert not status['supported'] and '--only agent' in status['reason']

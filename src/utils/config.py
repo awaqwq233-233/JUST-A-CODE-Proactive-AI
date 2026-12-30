@@ -1,7 +1,7 @@
 """工作台会话选项。百炼密钥独立保存在本机，云端授权仅限当前启动。"""
 import os
 from dataclasses import dataclass
-from src.brain.model_config import BRAIN_LABELS, CLOUD_MODELS, MODEL, local_endpoint
+from src.brain.model_config import BRAIN_LABELS, CLOUD_MODELS, LOCAL_MODELS, MODEL, SMALL_MODEL, local_endpoint
 
 
 def phone_tools_notice(model, voice):
@@ -12,9 +12,11 @@ def phone_tools_notice(model, voice):
         scope = ("任务转写、粘贴文字和必要工具结果会发给百炼，按用量计费，多步任务可能多次调用。"
                  "云端大脑不能读取本地文件、微信和长期记忆，也不能操作电脑。")
     else:
-        hint = "本地 35B 可联网。在「后台任务 → 任务与资料」选择资料和操作范围。"
+        hint = f"{label} 可联网。在「后台任务 → 任务与资料」选择资料和操作范围。"
         scope = "本地大脑可使用你为本次任务授权的资料和 Mac 受限工具。电脑操作仍需单独授权。"
-        if voice != "bailian":
+        if model == SMALL_MODEL:
+            scope += "请在 LM Studio 预先加载本地 9B。仅选择它处理任务不会启用 9B 看图复核，也不会自动改用 35B。"
+        elif voice != "bailian":
             scope += "未勾选本次 9B 复核时，已加载且空闲的本机 35B 还会复核部分视觉提问的同一帧，不自动加载模型。"
     scope += ("\n\n问物品价格、规格等时可自动联网。公开搜索可使用你问的检索词，必要时到科普中国或相关机构官网核实。"
               "从画面只提取受限的物名、材质、品牌或已核对的型号作为关键词。语音和搜图按各自的授权传输。")
@@ -22,7 +24,7 @@ def phone_tools_notice(model, voice):
         scope += ("\n\n百炼还可能收到公开查询的简答，以及你问到的时间、电量、CPU、内存、数据盘容量、开机时间和时长，用于同音色播报并计费。"
                   "涉及本机私有资料时只播报状态，正文请在 Mac 查看。")
     return dict(title="本次允许用手机语音下达任务？", hint=hint,
-                body=f"由 Qwen4 · {label}（{model}）处理明确的语音任务。按需联网，任务请求和结果保存在 Mac 任务中心。\n\n" + scope)
+                body=f"由 Qwen · {label}（{model}）处理明确的语音任务。按需联网，任务请求和结果保存在 Mac 任务中心。\n\n" + scope)
 
 
 @dataclass
@@ -81,8 +83,10 @@ class Config:
             raise ValueError("请仅在 USB 手机语音中单独确认本次任务授权")
         if self.omni_backend == "gateway" and self.gateway_transcription_enabled is not True:
             raise ValueError("本地手机语音任务需要开启转写与视觉问答")
-        if self.brain_model not in (MODEL, *CLOUD_MODELS):
+        if self.brain_model not in (*LOCAL_MODELS, *CLOUD_MODELS):
             raise ValueError("未知的任务大脑，请重新选择")
+        if self.brain_model in LOCAL_MODELS and not local_endpoint(self.gateway_brain_url):
+            raise ValueError("本机任务需要 LM Studio 回环地址，例如 http://127.0.0.1:12345")
 
     def validate_phone_search(self):
         """品牌核对仅可附加在本次已授权的唯一检索方式上，不单独开启传输。"""

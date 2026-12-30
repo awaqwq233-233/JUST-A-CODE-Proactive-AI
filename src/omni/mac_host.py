@@ -130,6 +130,8 @@ class MacHost(QObject):
         self.last_view = self.last_state = None
         self.last_overview = {}
         self.preview_at = self.frame_started = None
+        self.submission_number = 0
+        self.submission = {}
 
     def run(self, executable):
         """启动原生子进程，启动失败时关闭后端控制器并报告，避免两个窗口并发控制设备。"""
@@ -191,6 +193,10 @@ class MacHost(QObject):
             elif self.stop_backend:
                 self.stop_backend = False
                 self.backend.stop()
+        elif kind == '_submission':
+            if self.submission.get('state') == 'pending' and self.submission.get('ticket') == data['ticket']:
+                self.submission = data
+                self.send('submission', data)
         elif kind == '_voice':
             self.voice_busy = False
             self.send('voiceSelection', data)
@@ -287,12 +293,36 @@ class MacHost(QObject):
             if self.voice_busy:
                 raise ValueError('请等待音色操作完成')
             self.configure(cmd, msg)
-        elif cmd in {'submit', 'docs', 'memory', 'devices'}:
-            if cmd == 'submit':
-                if msg.get('model') != self.runtime.brain_model:
-                    raise ValueError('任务模型已变化，请重新核对')
-                msg = dict(msg, model=self.runtime.brain_model)
+        elif cmd in {'submit', 'submissionStatus'}:
+            self.submit_command(msg)
+        elif cmd in {'docs', 'memory', 'devices'}:
             self.worker.submit(self.background, msg)
+
+    def submit_command(self, msg):
+        """一条管道按顺序签收编号。仅缓存最后一笔的状态，重复或查询包都不能再次创建任务。"""
+        ticket = msg.get('ticket')
+        if (not isinstance(ticket, str) or not 1 <= len(ticket) <= 18 or ticket.startswith('0')
+                or not ticket.isascii() or not ticket.isdecimal()):
+            raise ValueError('任务提交协议已变化，请重新打开工作台')
+        if ticket == self.submission.get('ticket'):
+            self.send('submission', self.submission)
+            return
+        if msg['cmd'] == 'submissionStatus' or int(ticket) <= self.submission_number:
+            # 查询先于原包到达时封存该号，避免用户核对完「未受理」后才创建旧任务。
+            self.submission_number = max(self.submission_number, int(ticket))
+            self.send('submission', {'ticket': ticket, 'state': 'unknown'})
+            return
+        self.submission_number = int(ticket)
+        if self.submission.get('state') == 'pending':
+            self.send('submission', {'ticket': ticket, 'state': 'rejected', 'reason': '上一项请求仍在处理中，请稍后再试。'})
+            return
+        self.submission = {'ticket': ticket, 'state': 'pending'}
+        try:
+            if msg.get('model') != self.runtime.brain_model:
+                raise ValueError('任务模型已变化，请重新核对')
+            self.worker.submit(self.background, msg)
+        except Exception as error:
+            self.dispatch('_submission', dict(ticket=ticket, state='rejected', reason=str(error)[:240]))
 
     def configure(self, cmd, msg):
         """凭据只按需读取，保存留空时沿用原密钥，云端大脑和语音分别授权。"""
@@ -368,6 +398,8 @@ class MacHost(QObject):
             elif cmd == 'submit':
                 from src.brain.agent.action_policy import authorize
                 from src.brain.agent.task_store import check_brain_inputs
+                if not msg.get('ticket') or self.closing:
+                    raise ValueError('本次任务提交已失效，请重新核对')
                 inputs, text = msg['inputs'], msg['text'].strip()
                 check_brain_inputs(msg['model'], inputs)
                 authorize(inputs.get('actions'))
@@ -376,11 +408,20 @@ class MacHost(QObject):
                 if text:
                     if not 2 <= len(text) <= 4000:
                         raise ValueError('任务须为 2 至 4000 字')
-                    if not self.runtime.submit_task(text, inputs, expected_model=msg['model']):
+                    ticket = msg['ticket']
+
+                    def receipt(reason):
+                        """记忆排队不代表已入库。异步回调只持有编号，拒绝时让原表单保留输入。"""
+                        reply = dict(ticket=ticket, state='accepted')
+                        if reason is not None:
+                            reply.update(state='rejected', reason=reason[:240] or '任务未受理，请核对后再试。')
+                        self.event.emit('_submission', reply)
+
+                    if not self.runtime.submit_task(text, inputs, expected_model=msg['model'], on_receipt=receipt):
                         raise ValueError('任务未接受，请查看连接日志')
                 else:
                     self.runtime.set_task_inputs(inputs)
-                self.event.emit('submitted', text)
+                    self.event.emit('_submission', dict(ticket=msg['ticket'], state='accepted'))
             elif cmd == 'control':
                 manager = self.runtime.tasks
                 if manager is None or not manager.ready.is_set():
@@ -399,7 +440,10 @@ class MacHost(QObject):
                 self.runtime.start_memory().request(op, **msg['values']).result(timeout=15)
                 self.event.emit('notice', '记忆变更已保存')
         except Exception as error:
-            self.event.emit('error', str(error))
+            if msg.get('cmd') == 'submit' and msg.get('ticket'):
+                self.event.emit('_submission', dict(ticket=msg['ticket'], state='rejected', reason=str(error)[:240]))
+            else:
+                self.event.emit('error', str(error))
 
     def start(self):
         """后台启动语音，失败时走同一停止和清理流程。"""

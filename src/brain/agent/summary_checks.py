@@ -176,9 +176,9 @@ def _column(header, rows, total, index):
     return Sum(label, unit, amount, written)
 
 
-def _price_total(task, headers, rows, total):
-    """只在明确要求总价且只有一列带币种的逐项价格时复算。不推测数量、税费或折扣。"""
-    if (not task or not total or len(headers) != 2
+def _price_column(task, headers):
+    """只接受明确要求总价、单一物名与一列逐项价格的请求。不推测数量、税费或折扣。"""
+    if (not task or len(headers) != 2
             or not re.search(r"合计|总计|总价|总额|加起来|一共多少钱", task)
             or re.search(r"数量|单价|均价|税|折扣|优惠|运费|小计|净额|去掉|排除|不[要含算]", task)
             or not re.fullmatch(r"物品|商品(?:名(?:称)?)?|项目(?:名称)?|品名|名称|物件|品项|物料|产品", _clean(headers[0]))):
@@ -186,10 +186,60 @@ def _price_total(task, headers, rows, total):
     header = _clean(headers[1])
     if not re.fullmatch(r"(?:价格|价钱|售价)(?:\((?:人民币)?元\))?", header):
         return None
-    result = _column(re.sub("^(价格|价钱|售价)", "金额", header), rows, total, 1)
+    return re.sub("^(价格|价钱|售价)", "金额", header)
+
+
+def _price_total(task, headers, rows, total):
+    """有币种的实际明细和表底合计才可参与正式验收和口述。"""
+    if not total or not (header := _price_column(task, headers)):
+        return None
+    result = _column(header, rows, total, 1)
     if result and result.unit == "元" and result.declared is not None:
         return result
     return None
+
+
+def price_footer(task, rows, criteria):
+    """只规范语音新建的简单总价表，保留明细与原单位。导出、指定布局或含分组的表格不经过重排。"""
+    from .boundary import AgentRefused
+    from .table_tools import MAX_ROWS, checked_rows
+    if (not isinstance(rows, list) or not 3 <= len(rows) <= MAX_ROWS
+            or not all(isinstance(row, list) for row in rows) or len(rows[0]) not in {2, 3}
+            or criteria.get("required_columns") or "expected_rows" in criteria
+            or re.search(r"原样|照抄|不[做需用必]|无需|别|禁止|不加|不列|不要|不求|不计|取消|"
+                         r"逐[个行项]|各自|分别|分[组类]|每[件行项种]|按[年月日类]|累计|合计列|总计列|"
+                         r"格式不变|三列|3列|口头|只说|币种|美元|欧元|日元|港币|万元|人民币以外", task)):
+        return rows
+    table = checked_rows(rows)
+    headers, details = table["headers"], table["rows"]
+    if not (header := _price_column(task, headers[:2])):
+        return rows
+    repeated = len(headers) == 3
+    if repeated and not re.fullmatch(r"(?:合计|总价|总额|总计)(?:\((?:人民币)?元\))?", _clean(headers[2])):
+        return rows
+    grouped = summary_rows(table)
+    if not grouped or grouped[2] or len(grouped[1]) != len(details):
+        return rows
+    if not (amount := _column(header, details, None, 1)) or amount.unit not in {"元", ""}:
+        return rows
+    if abs(amount.value) >= 10 ** 12 or amount.value.as_tuple().exponent < -2:
+        return rows
+    if repeated:
+        # 有些模型把同一个总额写进每行。只有确实重复且逐项复算一致，才能消掉冗余列。
+        totals = {_quantity(row[2], amount.unit) for row in details}
+        if len(totals) != 1 or None in totals or (not amount.unit and "元" in headers[2]):
+            return rows
+        if amount.value not in totals:
+            raise AgentRefused("每行重复的合计与价格明细不符。请保留明细及原币种，合计只写在最后一行。")
+    elif not amount.unit:
+        return rows
+    # 无单位只能移动已有的相同数值，不能凭空加币种。文本里的元移到合计值，表头有单位则用数值。
+    value = format(amount.value.normalize(), "f")
+    if amount.unit and "元" not in header:
+        value += amount.unit
+    else:
+        value = int(value) if "." not in value else float(value)
+    return [headers[:2], *(row[:2] for row in details), ["合计", value]]
 
 
 @dataclass(frozen=True, repr=False)

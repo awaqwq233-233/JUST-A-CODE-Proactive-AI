@@ -10,12 +10,13 @@ from .bailian_usage import usage_counts
 from .phone_dialogue import matches_calculation, number_answer
 from .phone_interrupt import RESUME_CUES
 from .phone_receipt import observation, valid_cloud_line
+from .phone_recall import NO_RECALL
 
 
 # 仅这几条固定句允许在一次启动内复用。检索结果、画面文字和算式均不留存。
 FIXED = frozenset((*RESUME_CUES.values(), phone_labels.CUE, phone_labels.TARGET_CUE, phone_labels.NO_FRAME_CUE,
                    phone_labels.SEARCH_CUE, phone_labels.SEARCH_MISS, phone_labels.SEARCH_FAILED,
-                   phone_labels.WEB_FAILED))
+                   phone_labels.WEB_FAILED, NO_RECALL))
 _CALCULATION = re.compile(r"([0-9]{1,2}(?:加上?|减去?|乘以?|除以?)[0-9]{1,2})等于负?[0-9]{1,4}。")
 
 

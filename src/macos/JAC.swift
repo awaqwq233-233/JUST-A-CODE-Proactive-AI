@@ -73,13 +73,18 @@ struct JACApp: App {
     /// 自检不初始化窗口或设备。双击缓存中的应用包时交给项目解释器启动宿主。
     @MainActor static func main() throws {
         if CommandLine.arguments.contains("--check") {
-            precondition(Workbench.models.count == 3 && Workbench.names.count == 3)
-            for i in 0...2 { precondition(ModelTrack.index(CGFloat(50 + i * 100), width: 300, count: 3) == i) }
+            let count = Workbench.models.count
+            precondition(count == 4 && Workbench.names.count == count && Set(Workbench.models).count == count)
+            for i in Workbench.models.indices {
+                precondition(ModelTrack.index(CGFloat(50 + i * 100), width: CGFloat(100 * count), count: count) == i)
+            }
             let model = Workbench()
+            model.receive("brain", "qwen3.5-9b")
+            precondition(model.localBrain && Workbench.names[model.brain] == "本地 9B")
             model.receive("brain", "qwen4-max")
             model.receive("delta", "测")
             model.receive("delta", "试")
-            precondition(model.brain == 2 && model.entries.count == 1 && model.entries[0].text == "测试")
+            precondition(model.brain == 2 && !model.localBrain && model.entries.count == 1 && model.entries[0].text == "测试")
             #if NATIVE_PREVIEW
             NativePreview.verifyVoiceSearch()
             #endif

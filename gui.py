@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout,
     QScrollArea, QStackedWidget, QLineEdit, QFileDialog, QSplitter, QDialog, QDialogButtonBox, QMessageBox)
 
 from src.utils.config import Config, phone_tools_notice
-from src.brain.model_config import MODEL as LOCAL_BRAIN, BRAIN_LABELS, CLOUD_MODELS
+from src.brain.model_config import MODEL as LOCAL_BRAIN, BRAIN_LABELS, CLOUD_MODELS, LOCAL_MODELS
 from src.omni.desktop_runtime import DesktopRuntime, phone_notices
 from src.omni.backend_control import BackendController, load_profile, save_profile
 from src.omni.bailian_config import BailianConfig, MODEL
@@ -120,7 +120,7 @@ class AssistantDialog(QDialog):
         cloud = brain_model in CLOUD_MODELS
         if cloud:
             hint.setText(f'Qwen4 · {BRAIN_LABELS[brain_model]}　任务、粘贴文字与必要工具结果将发给百炼。\n'
-                         '如需处理文件、微信、长期记忆或电脑操作范围，请先切回本地 35B。')
+                         '如需处理文件、微信、长期记忆或电脑操作范围，请先切回本地 35B 或 9B。')
         elif not allow_staging:
             hint.setText('可直接发布文字任务。预留语音任务资料前，请先在「设置 → 语音」开启相应任务功能。')
         hint.setWordWrap(True)
@@ -387,8 +387,8 @@ class MainWindow(QMainWindow):
         self.voice_switch.setValue(int(self.config.omni_backend == "bailian"))
         models.addWidget(self.voice_switch)
         models.addSpacing(16)
-        models.addWidget(self._label("大脑 · Qwen4", "modelLabel"))
-        self.brain_switch = ModelSlider("Qwen4 大脑", BRAIN_LABELS, 94)
+        models.addWidget(self._label("任务大脑", "modelLabel"))
+        self.brain_switch = ModelSlider("Qwen 任务大脑", BRAIN_LABELS, 94)
         models.addWidget(self.brain_switch)
         models.addStretch()
         self.bailian_btn = QPushButton("百炼配置")
@@ -827,7 +827,7 @@ class MainWindow(QMainWindow):
         self._sync_vision_review()
         self.voice_switch.setToolTip(MODEL if cloud else "本机 Gateway · MiniCPM-o-4_5")
         self.brain_switch.setToolTip("任务模型 · " + self.brain_switch.currentData() +
-                                     "\n本地 35B 由 LM Studio 提供，云端 35B A3B 和 Max 由百炼提供。")
+                                     "\n本地 35B 或 9B 由 LM Studio 提供，云端 35B A3B 和 Max 由百炼提供。")
         owned = hasattr(self, "backend") and self.backend.owned
         self.backend_config_btn.setEnabled(not cloud and self.voice_switch.isEnabled() and not owned)
         if self._stop_error:
@@ -1250,7 +1250,7 @@ class MainWindow(QMainWindow):
         """发布显式文字任务或设置下一项语音任务资料，执行仍由后台负责。"""
         model = self.brain_switch.currentData()
         if self.source_combo.currentData():
-            staging = self._phone_tools_selected() and model == LOCAL_BRAIN
+            staging = self._phone_tools_selected() and model in LOCAL_MODELS
         else:
             staging = self.voice_switch.currentData() == "gateway" and self.transcription_chk.isChecked()
         dialog = AssistantDialog(self, brain_model=model, allow_staging=staging)

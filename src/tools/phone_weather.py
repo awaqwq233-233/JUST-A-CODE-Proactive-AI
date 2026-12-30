@@ -86,7 +86,7 @@ _AMBIGUOUS = {
     "青海海南州": "你想查青海海南州的哪个城市？",
 }
 _NEAR = {"", "我这里", "我这儿", "我这边", "这边", "这里", "这儿", "我这", "本地", "当地", "附近", "外面",
-         "所在城市", "我所在的城市", "当前位置", "我现在的位置"}
+         "所在城市", "我所在的城市", "当前位置", "我现在的位置", "我现在这个地方", "我所在的地方"}
 _SEPARATOR = re.compile(r"和|跟|与|还有|以及|、|,")
 _PREFIX = re.compile(
     r"^" + PREFIX + r"(?:请问|问一下|问问|问|你?能不能|你?可以|你?能|我?想(?:知道|听听|听|看看|了解|问一下|问问)|你知道|告诉我|"
@@ -98,8 +98,10 @@ _PREFIX = re.compile(
 _QUESTION = re.compile(
     r"(?:天气(?:预报|情况|状况|预报情况)?(?:怎么样|如何|怎样|是什么|好不好|咋样|好吗|情况如何|会怎么样|咋样了)?|"
     r"(?:天气|气温)?(?:会不会|会|要|有没有|是否会|是不是会)?(?:降温|升温|变冷|变热|回暖|降低|升高)(?:吗|么|了|多少度?)?|"
-    r"(?:最高|最低)(?:气温|温度)?和(?:最高|最低)(?:气温|温度)?(?:分别)?(?:是|有)?(?:多少度?|几度)|"
-    r"(?:最高|最低|室外)?(?:气温|温度)(?:有|是|会有|会是)?(?:几度|多少度?|高不高|怎么样|如何)?|"
+    r"(?:最高|最低)(?:气温|温度|温)?(?:和|跟|与|以及|、|,)?(?:最高|最低)(?:气温|温度|温)?"
+    r"(?:分别|各自|各)?(?:是|有|为|会有|能到)?(?:多少度?|几度)|"
+    r"(?:(?:最高|最低)(?:气温|温度|温)|(?:室外)?(?:气温|温度))"
+    r"(?:有|是|为|会有|会是|能到|能有)?(?:几度|多少度?|高不高|怎么样|如何)?|"
     r"(?:气温|温度)?(?:有|是|大概|大约|会有|(?:能|会|可能)?(?:升到|降到|达到|暖到|冷到))?(?:几度|多少度)|"
     r"(?:天气|外面)?(?:会|是不是)?(?:冷不冷|热不热|冷吗|热吗)|"
     r"(?:出门|室外|外面|天气)?(?:到底)?(?:下不下(?:雨|雪)|"
@@ -152,6 +154,7 @@ _DESTINATION = re.compile(
 _CLOCK_POINT = r"(?:凌晨|早上|早晨|上午|中午|下午|傍晚|晚上|夜里)?(?:\d{1,2}|[零一二两三四五六七八九十]{1,3})(?:点钟?|时)(?:整)?"
 _SPAN = re.compile(rf"(?:从)?(?P<start>{_CLOCK_POINT})(?:[至到~\-](?P<next>次日)?(?P<end>{_CLOCK_POINT}))?(?:左右|前后)?")
 _MINUTES = re.compile(r"(?:半|[一三]刻|[0-5]?\d分)(?:左右|前后)?")
+_NEXT_DAY = {"": "明天", "今天": "明天", "今日": "明天", "明天": "后天", "明日": "后天", "后天": "大后天", "后日": "大后天"}
 _PAIR = re.compile(r"(?:天气|气温|温度)?(?:哪个(?:地方|城市)?|哪边|哪儿|哪里|谁|哪一天|哪天)(?:天气|气温|温度)?"
                    r"(?:比较|更|最|会)?(?:冷|热|暖和?|凉快|高|低|容易下雨|可能下雨|风大|风更大|"
                    r"(?:下雨|降雨|降水)的?(?:概率|几率)(?:更)?(?:高|大))(?:一?点|一些|些)?(?:呢|吗|呀)?$")
@@ -223,8 +226,10 @@ def slot_bounds(slot):
     return start, end
 
 
-def _period(where):
+def _period(where, *, previous=None):
     """只认完整日期、时段或一个连续区间。无法顺序解释的时刻不得落回全天预报。"""
+    # “我现在的位置”里的“现在”修饰地点，不能剥掉后把其余字误当成城市。
+    where = where.replace("我现在这个地方", "我这里").replace("我现在的位置", "我这里")
     where = re.sub(r"(?:今天晚上|今晚)(?:至|到)(?:明早|明天早上)(?!\d|[一二三四五六七八九十])", "今天18点到次日9点", where)
     where = re.sub(r"(?:明天晚上|明晚)(?:至|到)后天早上(?!\d|[一二三四五六七八九十])", "明天18点到次日9点", where)
     where = where.replace("今晚", "今天晚上").replace("明晚", "明天晚上").replace("今早", "今天早上").replace("明早", "明天早上")
@@ -239,6 +244,7 @@ def _period(where):
     elif len(dates) > 1:
         return None
     where = _DAY.sub("", where)
+    explicit_clock = bool(re.search(r"(?<!\d)\d{2}:\d{2}(?!\d)", where))
     where = re.sub(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)", r"\1点\2分", where)
     # “明晚上海六点”与“上海明晚六点”同义。只移动已知城市，绝不从地址或用户指代取地点。
     if (part := _SLOT.match(where)) and (clock := _SPAN.search(where, part.end())):
@@ -248,8 +254,22 @@ def _period(where):
     slot = ""
     if span := _SPAN.search(where):
         start = _point(span["start"])
-        if start is None or start >= 24:
+        if start is None:
             return None
+        # 下午五点之后追问“六点呢”指同一天下午。明确换日、早晨、补零的时刻和跨夜均不沿用。
+        if (not explicit_clock and previous and previous.slot and (not dates or dates[0] == previous.when)
+                and 1 <= start <= 12
+                and re.fullmatch(r"(?:[1-9]\d?|[一二两三四五六七八九十]{1,2})(?:点钟?|时)整?", span["start"])):
+            lower, upper = slot_bounds(previous.slot)
+            if (12 <= lower < upper <= 24 and (start < 12 or lower >= 18)) or previous.slot == "中午" and start <= 3:
+                start += 12
+        if start == 24:
+            # 夜里十二点在次日。无法从一个简单相对日期推出次日时保留澄清，不拿当天中午的数据作答。
+            when = dates[0] if dates else previous.when if previous else ""
+            if (span["end"] or when not in _NEXT_DAY
+                    or not re.fullmatch(r"(?:晚上|夜里)?(?:十二|12)(?:点钟?|时)整?", span["start"])):
+                return None
+            dates, start = [_NEXT_DAY[when]], 0
         slot = f"{start}点"
         end_offset = span.end()
         if span["end"]:
@@ -262,10 +282,15 @@ def _period(where):
                 slot_bounds(slot)
             except ValueError:
                 return None
-        elif minutes := _MINUTES.match(where, end_offset):
-            # 数据只有整小时分辨率。分钟问题报明覆盖区间，绝不声称拿到了逐分实测值。
-            slot += f"到{start + 1}点"
-            end_offset = minutes.end()
+        else:
+            # 数据只有整小时分辨率。分钟问题报明覆盖区间，“以后”截至当日午夜。
+            if minutes := _MINUTES.match(where, end_offset):
+                end_offset = minutes.end()
+            if where[end_offset:] in {"以后", "之后"}:
+                slot += "到24点"
+                end_offset = len(where)
+            elif minutes:
+                slot += f"到{start + 1}点"
         where = where[:span.start()] + where[end_offset:]
     slots = _SLOT.findall(where)
     if len(slots) + bool(slot) > 1:
@@ -321,6 +346,12 @@ def _parse(text):
     text = re.sub(r"([这下])个(?=周|礼拜|星期)", r"\1", text)
     text = re.sub(r"[一二三四五六七八九十]{1,3}(?=[月日号])", _calendar_number, text)
     text = re.sub(r"(?:未来|接下来)(?:一|1)(?:个)?(?:周|星期)", "未来7天", text)
+    if shift := re.match(r"^(?:那么?|还有),?", text):
+        # 去掉明确承接词后再区分问题和陈述。不能因为多了一个“那”就把“明天下雨”视作查询。
+        rest = text[shift.end():]
+        if (_SPAN.match(rest) or _SLOT.match(rest) or _DAY.match(rest) or re.match(r"\d{1,2}:\d{2}", rest)
+                or any(rest.startswith(place) for place in _NEAR if place)):
+            text = rest
     query = _PREFIX.sub("", text).strip(",")
     query = _spoken_forecast(query)
     query = re.sub(r"明天(?:会)?比今天(?:更)?(冷|热|暖和|凉快)(?:一?点|一些)?吗$",
@@ -707,6 +738,13 @@ def _voice(request, reports):
             return f"{span}，{_wind(speed, scale=True)}。"
     parts = []
     for report in reports:
+        if "最高" in request.topic or "最低" in request.topic:
+            # 只问温度时无需额外播报降水概率，尤其是两个“最高”容易听混。
+            values = {"最高": report.high, "最低": report.low}
+            keys = dict.fromkeys(re.findall(r"最高|最低", request.topic))
+            detail = "，".join(f"{name}{_degrees(values[name])}度" for name in keys)
+            parts.append(_label(report) + detail)
+            continue
         if report.night:
             daily = (f"{_label(report)}白天{report.sky}，最高{_degrees(report.high)}度，"
                      f"夜间{report.night}，最低{_degrees(report.low)}度")
@@ -717,9 +755,6 @@ def _voice(request, reports):
             parts.append(daily)
             continue
         temperature = _temperature(report.low, report.high)
-        if ("最高" in request.topic) != ("最低" in request.topic):
-            temperature = (f"最高{_degrees(report.high)}度" if "最高" in request.topic
-                           else f"最低{_degrees(report.low)}度")
         phrase = f"{_label(report)}{report.sky}，{temperature}"
         if "风" in request.topic:
             phrase += "，" + _wind(report.wind, report.period == "当前预估", scale=True)

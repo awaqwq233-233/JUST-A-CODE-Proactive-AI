@@ -20,7 +20,7 @@ from .media import LiveDevices
 from .phone_dialogue import LONG_COUNT_THRESHOLD
 from .phone_native import NativeVoice, bound_long_count, calculation_word, count_words, readback, spoken_equation
 from .voice_client import GatewayCallbacks, VoiceClient
-from src.brain.model_config import MODEL
+from src.brain.model_config import MODEL, SMALL_MODEL
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PROMPT = (
@@ -262,9 +262,16 @@ class GatewayClient(VoiceClient):
             with self._lock:
                 self._reply = (self._reply + value)[-8192:]
             self.callbacks.on_text_delta(value)
+            history = getattr(self._pipeline, "playback_history", None)
+            if (self.phone_usb and history and getattr(guard, "topic", "") == "search"
+                    and guard is self._pipeline.response_guard):
+                history.publish_model(guard, value)
+                history.products.publish(guard, value)
         else:
             if complete and hasattr(devices, "enqueue_complete_reply"):
                 devices.enqueue_complete_reply(value, guard)
+                if getattr(guard, "report_claim", None) is not None:
+                    self._pipeline.report_audio(guard, value)
             elif guard is not None and (self._pipeline is not None or hasattr(devices, 'enqueue_task_output')):
                 devices.enqueue_task_output(value, guard)
             else:
@@ -347,9 +354,12 @@ class GatewayClient(VoiceClient):
                 or not self._permitted_at_capture(guard, "review")
                 or self.consent_vision_review is not self._dedicated_review):
             return None
-        if self._dedicated_review:
-            return self._reviewer
         work = getattr(self._pipeline, "phone_work", None)
+        if self._dedicated_review:
+            if (self.brain_model == SMALL_MODEL and work is not None
+                    and not getattr(work, "local_vision_available", lambda: False)()):
+                return None
+            return self._reviewer
         if self.brain_model != MODEL or not getattr(work, "local_vision_available", lambda: False)():
             return None
         if self._reviewer is None:
@@ -378,7 +388,9 @@ class GatewayClient(VoiceClient):
                 return
         reviewer = self._local_review(guard) if warrants_review(question, caption) else None
         if reviewer:
-            second = await reviewer.inspect(jpeg, question, lambda: self._local_review(guard) is None)
+            from .phone_inventory import package_review
+            extra = {"packaged": True} if package_review(question, caption) else {}
+            second = await reviewer.inspect(jpeg, question, lambda: self._local_review(guard) is None, **extra)
             if (replacement := reviewed_line(question, second, caption)) and self._bind_review(guard):
                 caption = replacement
                 self.count(phone_local_reviewed=1)
@@ -416,6 +428,45 @@ class GatewayClient(VoiceClient):
                 return
         self._offer_caption(identifier, caption, devices, guard)
 
+    def _material_work(self, work):
+        """查图授权不等于任务授权。只有原启动工厂和同一连接的工作实例可以补查公开网页。"""
+        return (work is not None and self._pipeline is not None and self._pipeline.phone_work is work
+                and self._initial_work_factory is not None and self.phone_work_factory is self._initial_work_factory)
+
+    async def _material_reply(self, request, devices):
+        """同物追问优先取厂家字段。换景或无字段时仅在本机复查新图，不把画面补发给搜索服务。"""
+        from .phone_labels import CUE, readout_text
+        from .phone_product_question import detail_answer, spec_notice
+        from .phone_receipt import valid_cloud_line
+        from .phone_specs import matches_part
+        sequence, guard, _, jpeg = request
+        pipe = self._pipeline
+        if not guard.product_followup or guard.is_set() or guard.manual or pipe.response_guard is not guard:
+            return
+        work = pipe.phone_work
+        line = await pipe.playback_history.products.resolve(
+            guard, jpeg, work, authorized=lambda: self._material_work(work))
+        if guard.is_set() or self._stop.is_set():
+            return
+        text = str(line) if valid_cloud_line(line) else ""
+        if text and guard.product_spec is not None:
+            spec_notice(self.callbacks, guard.product_spec)
+            self.count(phone_spec_verified=1)
+        elif jpeg and not guard.receipt_only and not guard.paused and not guard.suspended and pipe.response_guard is guard:
+            extra = await self._inspect_product(sequence, jpeg, guard, detail=guard.product_question)
+            detail = detail_answer(guard.product_question, extra)
+            text = detail if matches_part(guard.product_followup.part, detail) else text or CUE
+        if not text or guard.is_set() or self._stop.is_set():
+            guard.generating = False
+            return
+        guard.product_speech = readout_text(text)
+        self._deliver_output("text", text, devices, guard)
+        if self._remaining_inputs >= 5:
+            self._speech.offer_reply(f"visual:{sequence}:short", guard.product_speech, guard, handoff=True)
+        else:
+            guard.generating = False
+            self.callbacks.on_task_event("reply_audio_failed", {"code": "evidence_voice_missing"})
+
     async def _identify(self, request, devices):
         """只核对已确认的开口画面。转写、音画上行和已入队的声音都不等此协程。"""
         from .phone_labels import CUE, SEARCH_CUE, TARGET_CUE, fixed_label_notice, needs_code_speech
@@ -425,8 +476,16 @@ class GatewayClient(VoiceClient):
         from .phone_labels import SEARCH_MISS, SEARCH_FAILED, WEB_FAILED
         from .phone_fallback import product_fallback, product_terms
         sequence, guard, fields, jpeg = request
-        enabled = self._permitted_at_capture(guard, "search") and self._search_current() and any(self._search_method)
+        material = fields == ("material",) and bool(guard.product_followup)
+        enabled = ((self._permitted_at_capture(guard, "search") or material and guard.catalog_at_opening)
+                   and self._search_current() and any(self._search_method))
         if not guard.bind_validity(lambda: self._view_current(devices) and (not enabled or self._search_current())):
+            return
+        if material:
+            if enabled:
+                await self._material_reply(request, devices)
+            else:
+                guard.set()
             return
         caption = None
         signal = asyncio.Event()
@@ -539,6 +598,12 @@ class GatewayClient(VoiceClient):
             prompt.cancel()
             await asyncio.gather(prompt, return_exceptions=True)
         if not cancelled():
+            history = getattr(self._pipeline, "playback_history", None)
+            if history and enabled and fields == ("model",) and not guard.manual and guard.work_plan is None:
+                from .phone_playback_history import stage_model
+                stage_model(guard, answer)
+                work = self._pipeline.phone_work
+                await history.products.stage(guard, answer, jpeg, work if self._material_work(work) else None)
             if getattr(answer.labels, "status", None) not in {"sensitive", "invalid"}:
                 await extra_detail(answer)
             if self._pipeline.finish_label(request, answer) is False:
@@ -580,6 +645,9 @@ class GatewayClient(VoiceClient):
         tail = self._remaining_inputs < 5
         if pcm is not None:
             self._deliver_output("audio", pcm, devices, guard, complete=True)
+            if guard.model_receipt and guard.answer_copy is not None:
+                guard.answer_copy.append(pcm)
+                self._pipeline.remember_playback(guard, text)
             metric = "phone_label_fixed_replies" if fixed_label_notice(text) else "phone_code_replies"
             self.count(**{"phone_label_tail_replies" if tail else metric: 1})
         elif not tail:
@@ -905,14 +973,27 @@ class GatewayClient(VoiceClient):
             else:
                 literal = readout_text(text) if guard.topic == "search" else text
                 self._speech.offer_reply(f"visual:{sequence}:short", literal, guard, handoff=guard.topic == "search")
-        elif (work and time.monotonic() - self._last_assistant_output >= 1.2 and self._side_idle(devices)
+        elif (work and self.phone_work_factory is self._initial_work_factory
+              and time.monotonic() - self._last_assistant_output >= 1.2 and self._side_idle(devices)
               and (report := self._pipeline.side_turn())):
             sequence, text, guard = report
-            guard.report_authorized = self._phone_authorized
-            if not guard.bind_validity(lambda: self._view_current(devices)):
+            source = self._pipeline
+
+            def authorized(*, reconnect=False):
+                """短断退还文字时管线已解绑工作台，任务来源已在解绑处核实。"""
+                return (self._phone_authorized() and self.phone_work_factory is self._initial_work_factory
+                        and (reconnect or self._pipeline is source and source.phone_work is work))
+
+            guard.report_authorized = authorized
+            if not guard.bind_validity(lambda: self._view_current(devices) and authorized()):
                 return
             self._deliver_output("text", text, devices, guard)
-            if self._work_voice(f"visual:{sequence}:report", text, guard, devices):
+            pcm = self._pipeline.report_audio(guard) if guard.report_claim else None
+            if pcm is not None:
+                self._deliver_output("audio", pcm, devices, guard, complete=True)
+                guard.generating = False
+                self.count(phone_work_report_reused=1)
+            elif self._work_voice(f"visual:{sequence}:report", text, guard, devices):
                 self.count(phone_work_reports=1)
 
     async def _receive(self, ws, devices, costs, gate=None, visual=None) -> str:

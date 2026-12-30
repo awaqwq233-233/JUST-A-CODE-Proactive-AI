@@ -16,6 +16,7 @@ _USED = re.compile(r"占用|用量|已用|用了|占了|使用情况|用掉|用�
 _RATE = re.compile(r"占用率|使用率|百分之|占比|用了几成")
 _IDLE = re.compile(r"空闲|余量|还剩|富余")
 _BATTERY = re.compile(r"电池电量：(\d{1,3})%(?:（(放电中|已接入电源，未充电|已接入电源|充电中)）)?")
+_SUPPLY = re.compile(r"电源|充电器|供电")
 _DURATION = re.compile(r"多久|多长时间|几个?小时|多少(?:个?小时|分钟)")
 _PAGES = re.compile(
     r"^内存：(?:活跃与有线页合计约 \d{1,6}\.\d GiB / )?共 (\d{1,6}\.\d) GiB(?:（不含压缩等类别，macOS）)?"
@@ -307,7 +308,8 @@ def read_status(field, question=""):
     labels = {"time": "时间", "battery": "电量", "cpu": "CPU负载", "memory": "内存"}
     if field not in (*labels, "all"):
         raise ValueError("未知系统字段")
-    raw = get_system_info({"info_type": field})
+    supply = field == "battery" and _SUPPLY.search(question)
+    raw = get_system_info({"info_type": field, "supply": True} if supply else {"info_type": field})
     snapshot = "" if field == "memory" and _memory_estimate(raw) else _load_snapshot(field)
     raw = "\n".join(part for part in (raw, snapshot) if part)
     parts, missing = [], []
@@ -319,6 +321,19 @@ def read_status(field, question=""):
             else:
                 missing.append(label)
     status = "completed" if not missing else "partial" if parts else "no_answer"
+    if field == "battery" and parts and (battery := _BATTERY.search(raw)):
+        # 放电不能证明电源线已拔，已接入电源也不保证正在充电。只回答系统明确给出的状态。
+        charging = re.search(r"充电(?!器)|在充|充上", question)
+        if supply and battery[2] not in {"已接入电源，未充电", "已接入电源"}:
+            sources = re.findall(r"^供电来源：(外接电源|电池)$", raw, re.M)
+            if len(sources) == 1:
+                parts.append("目前由" + sources[0] + "供电")
+            elif battery[2] != "充电中":
+                parts.append("系统没有说明是否已接入电源")
+                status = "partial"
+        if charging and battery[2] in {None, "已接入电源"}:
+            parts.append("系统没有说明是否正在充电")
+            status = "partial"
     if field == "memory" and parts and _AVAILABLE.search(question) and not _memory_estimate(raw):
         status = "partial"
     if missing:

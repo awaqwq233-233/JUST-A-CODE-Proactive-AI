@@ -11,7 +11,7 @@ import pytest
 from test_gateway_gui_restart import wait_gui, window
 from test_macos_workbench import host
 import gui
-from src.brain.model_config import BRAIN_LABELS, CLOUD_MODELS, MODEL
+from src.brain.model_config import BRAIN_LABELS, CLOUD_MODELS, LOCAL_MODELS, MODEL
 from src.omni.mac_host import settings_for_start
 from src.utils.config import Config, phone_tools_notice
 
@@ -119,7 +119,7 @@ def test_qt_vision_review_is_a_single_local_session(window, credentials, monkeyp
     window._safe_stop_runtime()
     wait_gui(lambda: not window._stopping)
     assert not review.isChecked() and not window.config.phone_vision_review and not window._collect_config().phone_vision_review
-    assert window.brain_url_edit.isEnabled() == (model == MODEL)
+    assert window.brain_url_edit.isEnabled() == (model in LOCAL_MODELS)
 
 
 @pytest.mark.parametrize("change", [
@@ -147,10 +147,10 @@ def test_native_tool_activation_bound_to_approved_brain(host, credentials, monke
     monkeypatch.setattr(instance, "start", lambda: starts.append(instance.config))
     monkeypatch.setattr(instance, "background", lambda _: None)
     cloud = service == "bailian"
-    if model != MODEL:
+    if model in CLOUD_MODELS:
         with pytest.raises(ValueError):
             instance.command({"cmd": "brain", "model": model, "toolsConsent": True})
-        instance.command({"cmd": "brain", "model": model, "consent": True})
+    instance.command({"cmd": "brain", "model": model, "consent": model in CLOUD_MODELS})
     changes = dict(omni_backend=service, gateway_phone_usb=True, gateway_transcription_enabled=not cloud,
                    phone_web_search=True, phone_tools=True, phone_tools_consent=True, brain_model="ignored")
     launch = dict(cmd="start", config=changes, consent=cloud, webConsent=True, toolsBrain=model)
@@ -171,7 +171,7 @@ def test_native_tool_activation_bound_to_approved_brain(host, credentials, monke
     cfg = starts[0]
     assert cfg.phone_tools is cfg.phone_tools_consent is cfg.web_search_consent is True
     assert cfg.brain_model == model and cfg.bailian_consent == cloud
-    assert bool(credentials) == (cloud or model != MODEL)
+    assert bool(credentials) == (cloud or model in CLOUD_MODELS)
     instance.phase = "idle"
     with pytest.raises(ValueError, match="单独"):
         instance.command(launch)
@@ -274,20 +274,20 @@ def test_qt_separate_per_launch_consent(window, credentials, monkeypatch, servic
     assert window.config.phone_tools_consent and not window.phone_tools_chk.isEnabled()
     assert not any((window.config.phone_web_search, window.config.phone_image_search, window.config.phone_reverse_search))
     window._update_status()
-    assert ("本地任务" if model == MODEL else "云端任务") in window.privacy_label.text()
+    assert ("本地任务" if model in LOCAL_MODELS else "云端任务") in window.privacy_label.text()
     window._safe_stop_runtime()
     wait_gui(lambda: not window._stopping)
     assert not window._collect_config().phone_tools_consent
     window._toggle_run()
     assert window.runtime.starts == 1 and calls == (["voice", "tools"] if cloud else ["tools"]) * 3
-    assert bool(credentials) == (cloud or model != MODEL)
+    assert bool(credentials) == (cloud or model in CLOUD_MODELS)
     assert len(reviews) == 3
     for title, body, default in reviews:
         assert default == gui.QMessageBox.No and "手机语音" in title
         assert body == phone_tools_notice(model, service)["body"]
         assert all(part in body for part in (model, "联网", "Mac 任务中心"))
         assert ("任务转写" in body and "多次调用" in body) == (model in CLOUD_MODELS)
-        assert ("受限工具" in body and "单独授权" in body) == (model == MODEL)
+        assert ("受限工具" in body and "单独授权" in body) == (model in LOCAL_MODELS)
         assert "价格、规格等时可自动联网" in body and "公开搜索可使用你问的检索词" in body
         assert "受限的物名、材质、品牌或已核对的型号" in body and "语音和搜图按各自的授权传输" in body
         assert ("时间、电量、CPU、内存、数据盘容量、开机时间和时长" in body and "只播报状态" in body) == cloud
@@ -614,6 +614,7 @@ def test_task_center_selection_and_background_speech(window):
     dialog.actions["pause"].click()
     wait_gui(lambda: not dialog.pending)
     dialog.items.setCurrentItem(dialog.items.topLevelItem(1))
+    dialog.confirm_cancel = lambda record: record["task_id"] == "queued"
     dialog.actions["cancel"].click()
     wait_gui(lambda: not dialog.pending)
     assert controls == [("run", "pause"), ("queued", "cancel")]
@@ -646,6 +647,7 @@ def test_parallel_task_summary_and_target(window):
     assert dialog.selected() == "run"
     dialog.items.setCurrentItem(dialog.items.topLevelItem(1))
     assert dialog.selected() == "weather"
+    dialog.confirm_cancel = lambda record: record["task_id"] == "weather"
     dialog.actions["cancel"].click()
     wait_gui(lambda: not dialog.pending)
     assert controls == [("weather", "cancel")]

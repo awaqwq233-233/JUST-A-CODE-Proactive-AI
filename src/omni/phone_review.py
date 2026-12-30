@@ -8,14 +8,15 @@ import re
 import time
 
 from src.brain.lm_studio import BrainError, LMStudioClient
-from src.brain.model_config import MODEL
+from src.brain.model_config import MODEL, SMALL_MODEL
 from .phone_answer import refine_answer
+from .phone_inventory import grouped_review, inventory_answer, inventory_prompt, inventory_question, preserves_count
 from .phone_measurement import (ITEM_UNITS, compound, evidence_for, grounded, label_total, partial_count, readout,
                                 specific_gap)
 from .phone_products import BRANDS, TYPES, matches, product_code
 
 
-VISION_MODEL = "qwen3.5-9b"
+VISION_MODEL = SMALL_MODEL
 
 
 _PRODUCT = (
@@ -76,7 +77,8 @@ def warrants_review(question, caption):
         return False
     if "多少钱" in question and not compound(question):
         return False
-    return bool(evidence_for(question) or compound(question) or _COUNT.search(question) or _OBSERVE.search(question) or _UNCERTAIN.search(caption)
+    return bool(inventory_question(question) or grouped_review(question) or evidence_for(question) or compound(question)
+                or _COUNT.search(question) or _OBSERVE.search(question) or _UNCERTAIN.search(caption)
                 or refine_answer(question, caption, caption)[1])
 
 
@@ -267,7 +269,7 @@ def _review_readout(rule, text, question, caption):
 
 def _keeps_answer(question, caption, candidate):
     """换答前保存已答清的属性，避免把活动时段说成未知、把设备系列猜成具体版本。"""
-    if not candidate:
+    if not candidate or not preserves_count(question, caption, candidate):
         return False
     if (_MODEL_TIER.search(candidate) and not _MODEL_TIER.search(question + caption)
             and not re.search(r"型号|版本|哪款|读出|写的|文字|翻译", question)):
@@ -314,6 +316,8 @@ def _keeps_answer(question, caption, candidate):
 
 def reviewed_line(question, text, caption=""):
     """复核只采纳能保留原问关键信息的短答，空串表示继续使用首答。"""
+    if inventory_question(question):
+        return inventory_answer(text, caption, question)
     candidate = _review_candidate(question, text, caption)
     return candidate if _keeps_answer(question, caption, candidate) else ""
 
@@ -325,6 +329,9 @@ def _review_candidate(question, text, caption):
     if rule := evidence_for(question):
         return _review_readout(rule, text, question, caption)
     line = text.strip().replace("**", "")
+    if re.match(r'^(?:\[\s*[\[{"\]]|\{\s*"|```)', line):
+        # 只有读数和清单入口有结构化协议。普通话轮不能把模型输出的内部格式读给用户。
+        return ""
     if compound(question) and "\n" in line:
         # 只接受一份顺序完整的短清单。先逐行检查，不能只播放第一项，或把任意后续指令混入原答案。
         items = [item.strip() for item in line.splitlines() if item.strip()]
@@ -361,7 +368,7 @@ class LocalReview:
         self.next_attempt = 0.
         self.busy = False
 
-    async def inspect(self, jpeg, question, cancelled, *, product=False, trademark=False):
+    async def inspect(self, jpeg, question, cancelled, *, product=False, trademark=False, packaged=False):
         """轻量请求可随打断撤销。连接检查、生成、解析都不会让音频或 WebSocket 接收线程等待磁盘。"""
         if (self.busy or product and trademark or time.monotonic() < self.next_attempt or cancelled()
                 or not isinstance(jpeg, bytes) or not 32 <= len(jpeg) <= 524288 or not jpeg.startswith(b"\xff\xd8")):
@@ -379,7 +386,9 @@ class LocalReview:
                 compact = product and self.model == VISION_MODEL
                 rule = evidence_for(question) if not product and not trademark else None
                 prompt = (TRADEMARK_PROMPT if trademark else _PRODUCT_COMPACT if compact else _PRODUCT if product
-                          else _INTERIOR if rule and rule.topic == "内部" else _READOUT if rule else _ANSWER)
+                          else inventory_prompt(question, packaged) if inventory_question(question)
+                          else _INTERIOR if rule and rule.topic == "内部" else _READOUT if rule
+                          else grouped_review(question) or _ANSWER)
                 reply = await self.client.acomplete(
                     [{"role": "system", "content": prompt},
                      {"role": "user", "content": content}], temperature=0, max_tokens=72 if trademark or compact else 120,

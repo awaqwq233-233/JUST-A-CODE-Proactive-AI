@@ -28,13 +28,14 @@ struct Tasks: View {
                 Text("插话和停止语音都不会暂停任务。").foregroundStyle(.secondary)
                 Spacer()
                 if model.busy && model.pendingTasks == 0 {
-                    Button("取消当前操作", systemImage: "xmark.circle") { model.send("cancel") }
+                    Button("取消前台操作", systemImage: "xmark.circle") { model.send("cancel") }
+                        .help("只取消当前语音操作，已提交的后台任务继续执行。")
                 }
                 if let path = model.lastReport {
                     Button("最近报告", systemImage: "doc.text") { NSWorkspace.shared.open(URL(fileURLWithPath: path)) }
                 }
                 Button("停止电脑操作", systemImage: "stop.circle", role: .destructive) {
-                    control("stopActions")
+                    control("stopActions", id: "")
                 }.buttonStyle(.glass)
                 Button("任务与资料", systemImage: "square.and.pencil") { model.panel = .task }
                     .buttonStyle(.glassProminent).disabled(!model.connected).help("任务与资料 ⌘N")
@@ -61,8 +62,9 @@ struct Tasks: View {
                                 Text(item.text("request", "任务记录")).lineLimit(2).fontWeight(.medium)
                                 Text((Workbench.taskLabels[state] ?? state) + " · " + item.modelLabel)
                                     .font(.caption).foregroundStyle(.secondary)
-                                if state == "running" && !item.text("message").isEmpty {
-                                    Text(item.text("message")).font(.caption).lineLimit(1)
+                                let step = item.text("activity", item.text("message"))
+                                if state == "running" && !step.isEmpty {
+                                    Text(step).font(.caption).lineLimit(1)
                                 }
                             }.padding(.vertical, 6).tag(item.taskID)
                         }
@@ -88,24 +90,28 @@ struct Tasks: View {
     func detail(_ item: Fields) -> some View {
         let budget = item.object("budget")
         let status = item.text("status")
+        let activity = status == "running" ? item.text("activity") : ""
         let resumable = ["paused","needs_input","failed"].contains(status)
         let active = ["running","queued","publishing"].contains(status)
         return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Text(item.text("request")).font(.title2.bold()).textSelection(.enabled)
-                Text("Qwen4 · " + item.modelLabel + "    " + (Workbench.taskLabels[status] ?? status))
+                Text("Qwen · " + item.modelLabel + "    " + (Workbench.taskLabels[status] ?? status))
                     .font(.headline).foregroundStyle(.indigo)
+                if !activity.isEmpty {
+                    Text(activity).fontWeight(.medium)
+                }
                 HStack(spacing: 20) {
                     Text("阶段 \(item["stage"] as? Int ?? 0)")
                     Text("工具调用 \(budget["used_calls"] as? Int ?? 0)/\(budget["calls"] as? Int ?? 0)")
                     Text("执行 \(Int(budget["used_seconds"] as? Double ?? 0)) 秒")
                 }.monospacedDigit().foregroundStyle(.secondary)
-                if !item.text("message").isEmpty && item.text("message") != item.text("answer") {
+                if activity.isEmpty && !item.text("message").isEmpty && item.text("message") != item.text("answer") {
                     Text(item.text("message")).textSelection(.enabled)
                 }
                 if let request = item["action_request"] as? Fields {
                     Text(request.text("detail")).textSelection(.enabled)
-                    Button("核对并确认操作") { approve(request) }.buttonStyle(.glassProminent)
+                    Button("核对并确认操作") { approve(request, id: item.taskID) }.buttonStyle(.glassProminent)
                 }
                 if !item.text("answer").isEmpty {
                     Text(item.text("report").isEmpty ? "任务反馈" : "任务结果").font(.headline)
@@ -113,21 +119,27 @@ struct Tasks: View {
                 }
                 if !item.text("report").isEmpty {
                     ReportLinks(path: item.text("report"))
-                    if ["completed","partial"].contains(status) {
+                    if ["completed","partial"].contains(status) && item.flag("can_export_word") {
                         Button("另存 Word…") { model.send("docs", ["id":item.taskID]) }
                     }
                 }
                 HStack {
                     if active {
-                        Button("暂停") { control("pause") }
-                        Button("取消任务") { control("cancel") }
+                        Button("暂停") { control("pause", id: item.taskID) }
+                        Button("取消任务…", role: .destructive) {
+                            let title = String(item.text("request").prefix(80))
+                            if confirm("取消这项任务？", title + "\n\n取消后无法继续，已执行的操作不会撤回。", "取消任务",
+                                       dismissTitle: "保留任务") {
+                                control("cancel", id: item.taskID)
+                            }
+                        }
                     }
-                    if status == "queued" { Button("移到队首") { control("prioritize") } }
+                    if status == "queued" { Button("移到队首") { control("prioritize", id: item.taskID) } }
                     if resumable {
-                        Button("继续") { control("resume") }.buttonStyle(.glassProminent)
+                        Button("继续") { control("resume", id: item.taskID) }.buttonStyle(.glassProminent)
                         Button("补充资料") { extra = true }
                         Button("增加 30 分钟 / 120 次") {
-                            if confirm("延长任务预算？", "继续执行可能增加模型用量。", "延长并继续") { control("extend") }
+                            if confirm("延长任务预算？", "继续执行可能增加模型用量。", "延长并继续") { control("extend", id: item.taskID) }
                         }
                     }
                 }
@@ -140,7 +152,7 @@ struct Tasks: View {
                 }
                 Divider()
                 Button("删除记录", role: .destructive) {
-                    if confirm("删除这个任务的恢复记录？", "已交付的文件仍保留在结果目录。", "删除") { control("delete") }
+                    if confirm("删除这个任务的恢复记录？", "已交付的文件仍保留在结果目录。", "删除") { control("delete", id: item.taskID) }
                 }.disabled(active || ["pausing", "cancelling"].contains(status))
                 Text(item.taskID).font(.caption.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
             }.frame(maxWidth: .infinity, alignment: .leading).padding(10)
@@ -148,13 +160,12 @@ struct Tasks: View {
     }
 
     /// 始终按稳定任务编号操作，避免列表重排改动目标。
-    func control(_ action: String) {
-        model.send("control", ["id":selected ?? "", "action":action])
+    func control(_ action: String, id: String) {
+        model.send("control", ["id":id, "action":action])
     }
 
     /// 截图含定位标记时，必须加载原预览并显示准确目标后才能授权。
-    func approve(_ request: Fields) {
-        guard let id = selected else { return }
+    func approve(_ request: Fields, id: String) {
         var imageView: NSImageView?
         if let preview = request["preview"] as? Fields {
             guard let image = NSImage(contentsOfFile: preview.text("path")),
@@ -202,7 +213,7 @@ struct Supplement: View {
         VStack(alignment: .leading, spacing: 16) {
             Text("补充资料 · " + record.modelLabel).font(.title2.bold())
             TextEditor(text: $note).frame(height: 105)
-            if record.text("brain_model", Workbench.models[0]) == Workbench.models[0] {
+            if Workbench.localModels.contains(record.text("brain_model", Workbench.models[0])) {
                 Button("选择补充文件…") { files = choose("选择补充文件", multiple: true).map(\.path) }
                 Text(files.joined(separator: "\n")).font(.caption)
                 Toggle("确认使用更改后的文件，重新计算受影响的结果", isOn: $refresh)

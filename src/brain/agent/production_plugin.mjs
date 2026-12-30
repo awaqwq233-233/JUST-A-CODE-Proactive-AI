@@ -47,8 +47,10 @@ export function apply(ctx) {
   /** 缓冲整个流，校验 finish 与整批参数后才让 Harness 执行任何工具。 */
   ctx.on('llm/stream', async function* (options, next) {
     const cloud = ['qwen4-35b-a3b', 'qwen4-max'].includes(config.model);
-    if (options.provider !== (cloud ? 'jac-bailian' : 'jac-local')
-        || options.model !== (cloud ? config.model : 'qwen/qwen4-35b-a3b')
+    const local = ['qwen/qwen4-35b-a3b', 'qwen3.5-9b'].includes(config.model);
+    if ((!local && !cloud) || options.provider !== (cloud ? 'jac-bailian' : 'jac-local')
+        || options.model !== config.model
+        || (config.model === 'qwen3.5-9b' && options.reasoningEffort !== 'off')
         || options.reasoningEffort !== process.env.JAC_BRAIN_REASONING_EFFORT
         || options.maxTokens !== Number(process.env.JAC_MAX_TOKENS)
         || ++steps > config.max_steps) throw new Error('JAC model contract or step budget');

@@ -25,9 +25,21 @@ def explicit_chat_names(instruction):
     quoted = re.findall(r'[「“"]([^」”"\n]{2,120})[」”"]', tail)
     if quoted:
         return list(dict.fromkeys(quoted))
-    match = re.match(r'(?:里面|里|中|内|的)?[：:\s]*([^，。；\n]{2,120}?)(?=(?:里面的|里的|中的|里面|里|中|的)(?:已加载消息|聊天记录|聊天信息|消息|内容|文件)|$)', tail)
-    if match and not re.search(r'和|与|、|以及', match[1]):
-        return [match[1]]
+    suffixes = list(re.finditer(r'(?:里面的|里的|中的|内的|里面|里|中|的)(?:已加载消息|聊天记录|聊天信息|聊天内容|消息|内容|文件)', tail))
+    # “甲组的聊天内容研究群里的消息”有两处分界，不能截成另一个已存在的“甲组”。
+    if len(suffixes) > 1:
+        return []
+    if suffixes:
+        suffix = suffixes[0]
+        if suffix[0].endswith('聊天内容') and not re.match(
+                r'(?:$|[，,。；;！？!?\s]|(?:并|再|然后|帮我|给我|进行)?'
+                r'(?:总结|分析|归纳|整理|提取|翻译|汇总|比较|对比|找出|查找)(?:成|为|一下|$|[。！？!?\s]))',
+                tail[suffix.end():]):
+            return []
+        tail = tail[:suffix.start()]
+    name = re.sub(r'^(?:里面|里|中|内|的)?[：:\s]*', '', tail)
+    if re.fullmatch(r'[^，,。；;\n]{2,120}', name) and not re.search(r'和|与|、|以及', name):
+        return [name]
     return []
 
 
@@ -83,8 +95,8 @@ def check_wechat(should_stop=None):
     if not BINARY.is_file():
         return {"supported": False, "reason": "请运行安装器 --only agent 构建微信适配器"}
     marker = ROOT / ".cache/agent/native/wechat-reader.sha256"
-    if not marker.is_file() or marker.read_text().strip() != hashlib.sha256(SOURCE.read_bytes()).hexdigest():
-        return {"supported": False, "reason": "微信适配器需重新构建"}
+    if not marker.is_file() or marker.read_text(encoding="utf-8").strip() != hashlib.sha256(SOURCE.read_bytes()).hexdigest():
+        return {"supported": False, "reason": "微信适配器需重新构建，请运行安装器 --only agent"}
     return {"supported": True, **native_request(['--check'], should_stop)}
 
 
@@ -99,17 +111,13 @@ def read_wechat(chat, instruction, should_stop=None, pages=1):
     if chat not in names:
         raise AgentRefused("会话名被截短或不符，请使用本句完整名称：" + '、'.join(names))
     check_cancelled(should_stop)
+    if type(pages) is not int or pages != 1:
+        raise AgentRefused('微信只读取当前已加载消息，不支持历史翻页。可选择已保存的资料继续。')
     status = check_wechat(should_stop)
     if not status.get("supported") or not status.get("accessibility") or not status.get("running"):
         raise AgentRefused(status.get("reason") or "请登录微信，并给 JACWeChatReader.app 授予辅助功能权限")
-    if pages != 1:
-        raise AgentRefused('微信历史分页尚未完成实机验收，本阶段只读取当前已加载消息；可选择已保存资料继续')
-    if type(pages) is not int or not 1 <= pages <= 6:
-        raise AgentRefused('微信分页须为1–6页')
-    data = native_request(['--read', chat] if pages == 1 else ['--read-pages', chat, str(pages)], should_stop)
+    data = native_request(['--read', chat], should_stop)
     if data.get("chat") != chat or data.get("complete_history") is not False:
         raise AgentRefused(data.get("error", "微信会话核验失败"))
     data["captured_at"] = time.time()
-    if pages > 1:
-        data["scope"] = "有限分页快照，实际读取" + str(data.get("pages_read", 1)) + "页；停止原因：" + data.get("stop_reason", "unknown") + "；未证明覆盖全部历史或指定时间范围，媒体与附件仅为占位"
     return data

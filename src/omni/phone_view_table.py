@@ -199,30 +199,73 @@ def _digits(mask, value):
             _require(bottom - top >= .5 * height)
 
 
-def _fields(line, headers, cells):
+def _fields(line, headers, cells=None):
     """只接受标价、数量或有效日历时刻。保留原始数字精度，不补年份、单位和缺失值。"""
-    left, right = (mask for _, mask in cells)
+    if cells is not None:
+        left, right = (mask for _, mask in cells)
     if headers[0] == "日期":
         when = _WHEN.fullmatch(line)
         _require(when)
         day, year, month, number, clock = when.groups()
         date(int(year[:-1]) if year else 2000, int(month), int(number))
-        _digits(left, day)
-        _digits(right, clock)
+        if cells is not None:
+            _digits(left, day)
+            _digits(right, clock)
         return day, clock
     amount = _AMOUNT.fullmatch(line)
     _require(amount)
     name, symbol, number, unit = amount.groups()
     _require(everyday_object(name) or _GOODS.fullmatch(name))
-    _require(.72 * len(name) <= left.shape[1] / left.shape[0] <= 1.44 * len(name))
+    if cells is not None:
+        _require(.72 * len(name) <= left.shape[1] / left.shape[0] <= 1.44 * len(name))
     _require(not re.match("0[0-9]", number))
     if headers[1] == "数量":
         _require(not symbol and unit != "元" and "." not in number)
     else:
         _require((symbol, unit) in {("¥", ""), ("", "元")} or (not symbol and not unit and "(元)" in headers[1]))
     value = symbol + number + unit
-    _digits(right, value)
+    if cells is not None:
+        _digits(right, value)
     return name, value
+
+
+def _consistent(headers, fields, explicit):
+    """同一个日期可有不同场次，商品各占一行；价格单位必须统一。"""
+    if headers[0] == "日期":
+        _require(len(set(fields)) == len(fields))
+    else:
+        _require(len({key for key, _ in fields}) == len(fields))
+        if headers[1] == "数量":
+            _require(explicit or all(not value.isdigit() for _, value in fields))
+        else:
+            _require(len({re.sub(r"[0-9.]", "", value) for _, value in fields}) == 1)
+
+
+def rows_from_view(task, text):
+    """仅还原本机已复核表的原行列。此处做内容校验，任务调度方另验来源和文件授权。"""
+    if (type(text) is not str or not 1 <= len(text) <= 100 or not text.endswith("。") or not table_request(task)
+            or observation(text) != text or public_observation(text)):
+        return []
+    rows = [line.split("、") for line in text[:-1].split("。")]
+    if not 3 <= len(rows) <= 5 or any(len(row) != 2 for row in rows):
+        return []
+    headers = tuple(rows[0])
+    match = _HEADER.fullmatch("".join(headers)) or _SESSION.fullmatch("".join(headers))
+    if not match or match.groups() != headers:
+        return []
+    key = visual_key(task)
+    asks_price = re.search(r"菜单|菜谱|餐单|饮品单|价格|单价|价钱|售价|价目|报价", key)
+    asks_amount = re.search(r"数量|库存|盘点|清点", key)
+    asks_time = re.search(r"日期|场次|时间|排片|排期|时刻", key)
+    if ((asks_time and headers[0] != "日期") or (asks_amount and headers[1] != "数量")
+            or (asks_price and not re.fullmatch(_PRICE, headers[1]))):
+        return []
+    try:
+        fields = [_fields("".join(row), headers) for row in rows[1:]]
+        _consistent(headers, fields, True)
+    except ValueError:
+        return []
+    return rows if fields == list(map(tuple, rows[1:])) else []
 
 
 def _table(rows, original, compact):
@@ -244,14 +287,7 @@ def _table(rows, original, compact):
         headers = title
     _require(first >= 1 and len(lines) - first >= 2)
     fields = [_fields(line, headers, cells) for line, cells in zip(lines[first:], rows[first:])]
-    if headers[0] == "日期":
-        _require(len(set(fields)) == len(fields))
-    else:
-        _require(len({key for key, _ in fields}) == len(fields))
-        if headers[1] == "数量":
-            _require(match or all(not value.isdigit() for _, value in fields))
-        else:
-            _require(len({re.sub(r"[0-9.]", "", value) for _, value in fields}) == 1)
+    _consistent(headers, fields, match)
     allowed = Counter(lines)
     if match:
         allowed.update(headers)

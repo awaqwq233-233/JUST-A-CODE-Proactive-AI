@@ -637,6 +637,18 @@ class WebSearchClient:
                     seconds = min(3 if article else 6, deadline - time.monotonic() - .2)
                     if seconds <= 0:
                         raise SearchError("读取来源已到时限")
+                    if getattr(policy, "camera_url", "") == item["url"]:
+                        # 机构规范页若已被普通索引选中，只取这一次。正文核验失败不能反用摘要猜重量。
+                        from .phone_sources import camera_document, camera_result
+                        url = item["url"]
+                        response = await self._get(url, min(2.6, seconds), fixed=True, should_stop=policy.should_stop)
+                        check_search_cancelled(policy.should_stop)
+                        page = camera_document(url, *response)
+                        valid = camera_result(url, page, datetime.now().astimezone().isoformat(timespec="seconds"))
+                        if not valid:
+                            raise SearchError("未找到完整机身重量")
+                        item.update(valid, id=item["id"])
+                        return
                     final_url, body, kind = await self._get(item["url"], seconds, fixed=article,
                                                              should_stop=policy.should_stop)
                 else:
@@ -739,14 +751,20 @@ class WebSearchClient:
                 await asyncio.wait({pending}, timeout=.1)
             final_url, body, kind = await pending
             check_search_cancelled(should_stop)
-            charset = re.search(r'charset\s*=\s*["\']?([\w-]+)', kind)
-            try:
-                text = body.decode(charset.group(1) if charset else 'utf-8', errors='strict')
-            except (UnicodeDecodeError, LookupError) as error:
-                raise SearchError('网页编码无法可靠读取') from error
-            page = PageText()
-            page.feed(text)
-            content = '\n'.join(page.parts)
+            from .phone_camera_specs import valid_page
+            if index_url == url and valid_page(url):
+                from .phone_sources import camera_document
+                page = camera_document(url, final_url, body, kind)
+                content = " ".join(page.parts)
+            else:
+                charset = re.search(r'charset\s*=\s*["\']?([\w-]+)', kind)
+                try:
+                    text = body.decode(charset.group(1) if charset else 'utf-8', errors='strict')
+                except (UnicodeDecodeError, LookupError) as error:
+                    raise SearchError('网页编码无法可靠读取') from error
+                page = PageText()
+                page.feed(text)
+                content = '\n'.join(page.parts)
             if len(content) < 40 or re.search(r'验证码|captcha|Access Denied|Just a moment', ' '.join(page.title_parts), re.I):
                 raise SearchError('网页需验证或没有可读取正文')
             return {'url': final_url, 'title': ' '.join(page.title_parts)[:200], 'text': content[:20000],

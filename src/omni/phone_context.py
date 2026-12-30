@@ -3,6 +3,7 @@
 import re
 
 from .dialogue import focused_question, spoken_clauses, visual_key
+from .phone_inventory import count_request, count_scope, inventory_command
 from .phone_schedule import schedule_question
 from .phone_view_only import unsafe_view_request, view_only_question
 
@@ -147,7 +148,7 @@ _VIEW = re.compile(
     r"我(?:们)?(?:现在|这会儿?|此刻)(?:正?在)?(?:经过|路过|站在|(?:一?个)?(?:什么|啥|哪).{0,5}(?:地方|环境|位置))|"
     r"这一带|这片区域|手头还剩|(?:厨房|客厅|房间|卧室|桌子|书架|柜子|冰箱)(?:现在|这层|这格)|"
     r"(?:刚刚?|新)(?:换|放|拿|摆)(?:上来|过来|上去|进去|起来)的|"
-    r"现在的环境|看到|看见|看清|看得清|看得出|辨认|看上去|看起来|看着像"
+    r"现在的环境|看到|看见|看清|看得清|看得出|辨认|看上去|看起来|看着像|这一眼看过去"
 )
 # 物态、邻接、数量各自是独立信号。观察动词须和可见状态或方位成对，不能单凭“你看”要求取景。
 _INSPECT = re.compile(r"(?:[你您](?:看|瞧|瞅)|(?:看|瞧|瞅)(?:一眼|一?[看瞧瞅]|一?下)|(?:检查|留意|观察)一?下)")
@@ -337,11 +338,18 @@ def reported_speech(text):
     tail = len(parts) > 1 and _CALLING_OUT.fullmatch(parts[-1])
     recount = _RECOUNT.match(key) and not any(re.match(r"^(?:请你|你能|你看|贾维斯|麻烦你|我想请你)", p)
                                                 for p in parts[1:])
+    quoted = _QUOTED.search(key)
+    if quoted and ("任务" in key or "后台" in key):
+        # “刚才你说”“我没听清”仅在整句明确复听任务回执时消歧，仍须通过来源与撤回检查。
+        from .phone_task_language import report_request
+        if report_request(text).action:
+            quoted = None
+    request = count_request(key)
     return bool(tail or recount or _OTHER_PERSON.match(text.strip()) or _OTHER_PERSON.match("，".join(parts)) or _VOCATIVE.match(key)
-                or origin and _SPEAKING.match(key, origin.end()) or _QUOTING.search(key) or _QUOTED.search(key)
-                or (_WITHHOLD.match(key) and not re.search(r"只(?:需|想|要|看|说)|但(?:是)?|改成|告诉我|请问|我问的是|而是", key)
+                or origin and _SPEAKING.match(key, origin.end()) or _QUOTING.search(key) or quoted
+                or (_WITHHOLD.match(request) and not re.search(r"只(?:需|想|要|看|说)|但(?:是)?|改成|告诉我|请问|我问的是|而是", key)
                     and not view_only_question(text))
-                or _WITHDRAWN.search(key) or _AFTERWORD.search(key.rstrip("啊呀呢吧吗么哈了")))
+                or _WITHDRAWN.search(request) or _AFTERWORD.search(key.rstrip("啊呀呢吧吗么哈了")))
 
 
 def _storage_question(key):
@@ -458,6 +466,8 @@ def view_question(text):
     if not key:
         return _reading_only(text)
     if schedule_question(text):
+        return key
+    if inventory_command(key) or count_scope(key):
         return key
     if correction := _SIDE_CHANGE.fullmatch(key):
         return correction["side"] + correction["request"]

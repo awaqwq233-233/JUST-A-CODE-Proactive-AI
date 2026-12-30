@@ -29,7 +29,7 @@ def build_preview(directory):
 
 
 class SmokeHost(mac_host.MacHost):
-    """屏蔽业务入口和设备枚举，验证握手、三个模型的授权回执及退出。"""
+    """屏蔽业务入口和设备枚举，验证握手、四个模型的授权回执及退出。"""
 
     def background(self, msg):
         """只返回合成设备列表，不启动恢复调度或长期记忆。"""

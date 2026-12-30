@@ -9,7 +9,7 @@ import time
 
 import httpx
 
-from .model_config import MODEL, REASONING_EFFORTS, local_endpoint, reasoning_effort, supports_brain
+from .model_config import LOCAL_MODELS, MODEL, REASONING_EFFORTS, local_endpoint, reasoning_effort, supports_brain
 
 
 class BrainError(RuntimeError):
@@ -51,10 +51,10 @@ class LMStudioClient:
         if not model or not 0 < timeout <= 300:
             raise ValueError("模型标识不能为空，请求超时须为 0–300 秒")
         self.base_url, self.model = base_url.rstrip("/"), model
-        self.exact_key = exact_key or model == MODEL
+        self.exact_key = exact_key or model in LOCAL_MODELS
         self.timeout, self.transport = timeout, transport
         self.last_usage = {}
-        self.reasoning_effort = reasoning_effort()
+        self.reasoning_effort = reasoning_effort(model)
 
     def require_loaded_model(self):
         """通过原生清单核对目标实例已加载且支持视觉、工具和所选思考档位。"""

@@ -11,7 +11,7 @@ from .bailian_config import BailianConfig
 from .bailian_usage import cost_note
 from .dialogue import voice_event
 from src.utils.context import SharedContext
-from src.brain.model_config import MODEL, CLOUD_MODELS
+from src.brain.model_config import MODEL, LOCAL_MODELS, CLOUD_MODELS
 
 
 def phone_notices():
@@ -289,20 +289,22 @@ class GatewayRuntime:
                 self.task_inputs = inputs
 
     @contextmanager
-    def reserve_phone_inputs(self):
-        """领取后受理失败才原样归还。用户已重新选择、清空或切换大脑时不得覆盖新选择。"""
+    def reserve_phone_inputs(self, *, actions_only=False):
+        """仅操作时保留未引用的资料。受理失败原样归还，用户重新选择、清空或换大脑后不覆盖。"""
         empty = {}
         with self._inputs_lock:
             inputs, model = self.task_inputs, self.brain_model
             if inputs:
                 self.task_inputs = empty
+        restore = inputs
         try:
-            yield inputs
-        except BaseException:
+            yield {"actions": inputs.get("actions")} if actions_only else inputs
+            # 一次授权不跨任务续用，未使用的资料仍可由之后的明确请求领取。
+            restore = {k: v for k, v in inputs.items() if k != "actions"} if actions_only else {}
+        finally:
             with self._inputs_lock:
-                if inputs and self.task_inputs is empty and model == self.brain_model:
-                    self.task_inputs = inputs
-            raise
+                if restore and self.task_inputs is empty and model == self.brain_model:
+                    self.task_inputs = restore
 
     def test_phone_view(self, kind):
         """二级测试菜单不创建新设备，只向同一在听会话提交两种固定请求。"""
@@ -325,7 +327,7 @@ class GatewayRuntime:
 
     def select_brain(self, model):
         """GUI 确认后立即切换新任务的模型，已提交任务仍绑定原模型。"""
-        if model != MODEL:
+        if model not in LOCAL_MODELS:
             if model not in CLOUD_MODELS:
                 raise ValueError("未知的大脑模型")
             BailianConfig.load().validate()
@@ -374,8 +376,8 @@ class GatewayRuntime:
             source.pop('memory_refs', None)
         return self.start_tasks().submit(text, inputs, source)
 
-    def submit_task(self, text, inputs=None, *, expected_model=None):
-        """GUI文字任务进入持久化队列，停止语音不影响执行。"""
+    def submit_task(self, text, inputs=None, *, expected_model=None, on_receipt=None):
+        """返回是否已投递到记忆队列。可选回执在真正受理后才传 None，拒绝时传原因。"""
         selected = inputs if inputs is not None else self.task_inputs
         model = self.brain_model
         if expected_model is not None and expected_model != model:
@@ -385,28 +387,41 @@ class GatewayRuntime:
         def after_memory(result):
             """记忆请求直接交付；其它文字任务保留原授权范围并送入持久任务管理器。"""
             if self.application_closing.is_set():
+                if on_receipt:
+                    on_receipt('程序正在退出，未确认任务受理。')
                 return
             if result.get('handled'):
+                if on_receipt:
+                    if result.get('status') == 'failed':
+                        on_receipt('记忆服务未完成本次请求，请核对后再试。')
+                        return
+                    on_receipt(None)
                 self._memory_event('memory_answer', {'managed': True, 'answer': result.get('answer', '')})
                 return
             try:
                 self._submit_selected(text, selected, {'kind': 'gui', 'memory_refs': [
                     {'id': fact['id'], 'revision': fact['revision']} for fact in result.get('facts', [])]}, model)
             except Exception as error:
-                DesktopCallbacks(self).on_task_event('rejected', {'answer': str(error)})
+                if on_receipt:
+                    on_receipt(str(error))
+                else:
+                    DesktopCallbacks(self).on_task_event('rejected', {'answer': str(error)})
+            else:
+                if on_receipt:
+                    on_receipt(None)
         try:
             from .task_pipeline import route_task
             memory.offer(text, {'kind': 'gui', 'task': model in CLOUD_MODELS or bool(route_task(text))}, after_memory)
             self.task_inputs = {}
             return True
         except Exception as error:
+            if on_receipt:
+                raise
             DesktopCallbacks(self).on_task_event('rejected', {'answer': str(error)})
             return False
 
     def cancel_task(self):
-        """显式取消当前长任务，并撤销当前语音单步动作及待播报音频。"""
-        if self.tasks and self.tasks.active:
-            self.tasks.control(self.tasks.active, 'cancel')
+        """无编号的取消只撤回前台单步操作及其播报。后台任务必须通过任务编号单独控制。"""
         pipeline = self._desktop_pipeline()
         if pipeline:
             if pipeline.on_invalidate:

@@ -5,13 +5,14 @@ from collections import Counter, OrderedDict
 from concurrent.futures import Future
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
+from hashlib import sha256
 import re
 import threading
 import time
 import unicodedata
 from uuid import uuid4
 
-from src.brain.model_config import CLOUD_MODELS, MODEL
+from src.brain.model_config import CLOUD_MODELS, LOCAL_MODELS
 from src.brain.agent.boundary import AgentRefused
 from .phone_plan import clarification, control_filters, plan_turn, selected_material
 from .phone_receipt import (SEARCH_QUEUED, WORK_QUEUED, CloudLine, Receipt, failure, observation, public_observation,
@@ -22,9 +23,16 @@ class _MissingSelection(AgentRefused):
     """引用了尚未提供的资料或未选中的授权对象，不在后台生成空白任务。"""
 
 
+_ACTION_TARGET = re.compile(r"(?:我?(?:已)?授权的(?:目录|文件|应用|窗口|网站)|当前窗口)")
+
+
 def _uses_material(text):
     """引用用户实际提供的材料才领件。泛谈数据、文件格式或查公开资料不会消耗附件。"""
-    return selected_material(re.sub(r"\s", "", text)) or bool(re.search(
+    text = re.sub(r"\s", "", text)
+    # “修改授权的文件”指工作目录中的目标，只有另行提到附件等内容时才领取资料。
+    if _action_keys(text):
+        text = _ACTION_TARGET.sub("", text, count=1)
+    return selected_material(text) or bool(re.search(
         r"(?:根据|把|将|读取|整理|汇总|分析)(?:这|那)份材料|"
         r"(?:从|根据|读取|列出|找出|提取|筛选|计算|对比|汇总|比较)\s*(?:这|那|我选的|选中的)?"
         r"(?:[一二两三四五\d](?:张|份|个))?\s*(?i:csv|excel|xlsx?|word|docx?|pdf|工作簿|工作表)\s*(?:文件|表格)?\s*(?:中|里|内)|"
@@ -32,19 +40,20 @@ def _uses_material(text):
         r"(?:我|刚才|刚刚|之前|已经|本次)(?:刚才|刚刚|已经)?(?:提供|选择|选好|选中|选的|粘贴|贴上|给你|提交)|"
         r"(?:选中|选好|选择|提供|粘贴|添加|上传)的(?:这|那|资料|文件|附件|表格|数据|文档|内容|文字|文本)|"
         r"(?:这|那)(?:一|两|几|三|四)?(?:份|个|段|批|张|些)?(?:资料|附件|文件|表格|电子表|报告|文档|文本|数据|目录|工作簿)|"
-        r"(?:读|读取|把|将|根据|从|核对|整理|分析|对比|汇总|比较)(?:一下)?(?:我的|所选|这两份|两个|两份)?(?:附件|输入文件|粘贴内容)|"
-        r"(?:在|对|操作)(?:我)?(?:已)?授权的(?:目录|文件|应用|窗口|网站)|当前窗口", text))
+        r"(?:读|读取|把|将|根据|从|核对|整理|分析|对比|汇总|比较)(?:一下)?(?:我的|所选|这两份|两个|两份)?(?:附件|输入文件|粘贴内容)", text))
 
 
 def _action_keys(text):
     """仅领取本句点明的授权对象。描述材料中的编辑记录、点击率等不需要操作授权。"""
-    target = r"(?:我?(?:已)?授权的(?:目录|文件|应用|窗口|网站)|当前窗口)"
+    target = _ACTION_TARGET.pattern
     verb = r"(?:操作|修改|编辑|填写|点击|输入|运行测试|执行测试)"
     prefix = r"^(?:请你?|帮我|给我|麻烦你?|能不能|你能|可以|先|现在|在|对|把|将|到){0,6}"
     key = re.sub(r"\s", "", text)
+    if re.search(r"的(?:步骤|流程|原因|方式|方法|用途|作用|风险|注意事项|教程)|(?:结果|效果)如何|会怎样|怎么做", key):
+        return ()
     clause = re.match(prefix + r"(?:" + verb + r"(?:一下)?" + target + r"|" +
                       target + r"(?:里|中|内|上|下|里面|中帮我|上帮我)?(?:请|帮我|给我)?" +
-                      verb + r"(?!率|器|记录|历史|方法|说明|教程|次数|时间))", key)
+                      verb + r"(?!(?:的)?(?:率|器|记录|历史|方法|说明(?!文件|文档)|教程|次数|时间)))", key)
     if not clause:
         return ()
     if "网站" in clause[0]:
@@ -60,14 +69,24 @@ def _local_delivery(line, confirmed):
     line = re.sub(r"^(?:b\s*o\s*s\s*s|老板|主人)[,，！!。]\s*", "", line, flags=re.I)
     line = re.sub(r"^已(?:生成|创建|导出)(?:表格|文档|文本|电子表格|演示文稿)?文件[「《][^」》\r\n]{1,80}[」》]。", "", line)
     line = re.sub(r"^(?:依据|根据|据)(?:资料|来源)?[STFV]\d{1,3}\s*[:：]\s*", "", line)
+    # “清单.xlsx已生成，包含三项”在扩展名和汉字间没有 Unicode 单词边界。
+    # 只移除已确认的开头交付句，后续的限制、范围或实质结论全部保留。
+    line = re.sub(r"^(?:文件\s*)?[\w -]{1,60}\.(?:docx|xlsx|csv|txt|pptx)\s*"
+                  r"已(?:经)?(?:成功)?(?:生成|创建|导出|保存|写入)(?:完毕|完成)?[，,。]?\s*", "", line, flags=re.I)
     line = re.sub(r"(已(?:经)?(?:生成|创建|导出|保存)(?:表格|文档|文件|报告|电子表格|演示文稿)(?:文件)?)"
                   r"[「《“][^」》”\r\n]{1,80}\.(?:docx|xlsx|csv|txt|pptx)[」》”]", r"\1", line, flags=re.I)
     # 只移除整对括号中的单一文件名，括号外的税费、折扣等条件必须一起朗读。
     line = re.sub(r"((?:表格|文档|文件|报告|电子表格|演示文稿)已(?:经)?(?:生成|创建|导出|保存))"
                   r"[（(][\w .-]{1,80}\.(?:docx|xlsx|csv|txt|pptx)[）)]", r"\1", line, flags=re.I)
     line = re.sub(r"((?:依据|根据|来自)(?:粘贴文本|资料|来源|输入文件))[STFV]\d{1,3}(?=[，,。（(]|$)", r"\1", line)
+    if "表格" in confirmed:
+        # 文件类型已有实物回读。只消去独立成句的重复交付词，数量、核算范围和例外原样朗读。
+        line = re.sub(r"^(?:(?:菜单|工具清单|物品清单|商品清单|清单|数据|统计)(?:表格?)?|电子表格|表格)"
+                      r"已(?:经)?(?:成功)?(?:整理成(?:电子)?表格|整理完成|整理好|生成|创建|导出|保存)"
+                      r"(?:[，,。：:]\s*|$)", "", line)
+        line = re.sub(r"^已(?:经)?(?:成功)?整理成(?:电子)?表格(?:[：:，,。]\s*|$)", "", line)
     line = line.strip()
-    if not line or re.search(r"[#*/]|(?i:\.(?:docx|xlsx|csv|txt|pptx)\b)", line) or not can_relay(line):
+    if not line or re.search(r"[#*/]|(?i:\.(?:docx|xlsx|csv|txt|pptx)(?![a-z0-9]))", line) or not can_relay(line):
         return confirmed
     # 用户听到的页数来自最终文件回读，不能以模型的完成宣称或页数估计覆盖它。
     if "页演示文稿" in confirmed and re.search(
@@ -187,17 +206,43 @@ def _topics(plan):
 
 
 @dataclass(slots=True, repr=False)
+class _ReportPlayback:
+    """同一授权内只记最后实际出声的版本。删除、过期后不倒退到更早的另一项任务。"""
+
+    version: object = None
+
+
+@dataclass(slots=True, repr=False)
 class _ReportClaim:
-    """只携带已签发的公开短句和交付状态，不持有连接、语音、工作台或本地正文。"""
+    """持有签发的公开句、版本和本机摘要校验值，不保留连接、语音、工作台或私有正文。"""
 
     identifier: str
     when: float
     line: CloudLine
     status: str
     retried: bool
+    playback: _ReportPlayback
+    version: object
+    local_digest: bytes
     active: bool = True
-    delivered: bool = False
+    _delivered: bool = False
     displayed: bool = False
+
+    @property
+    def delivered(self):
+        """只有声卡交付过样本才算已经播放，合成、字幕和排队都不计入。"""
+        return self._delivered
+
+    @delivered.setter
+    def delivered(self, value):
+        """只在首块样本交付时更新同一工作台的版本指针。回调不加锁、不复制音频。"""
+        if value and not self._delivered:
+            self._delivered = True
+            self.playback.version = self.version
+
+    def repeatable(self):
+        """复述排队后仍须是最后出声的原版本，不能因复听而续期。"""
+        return self._delivered and self.playback.version is self.version and self.current()
 
     def current(self):
         """声卡只读单项状态和最初的有效期，不取任务锁、不遍历收件箱。"""
@@ -218,6 +263,7 @@ class PhoneDesk:
         self.removed = OrderedDict()
         self.versions = {}
         self.topics = {}
+        self.playback = _ReportPlayback()
 
     def open(self):
         """为一个音画连接新建指令和指代空间，已受理任务由应用继续管理。"""
@@ -235,6 +281,7 @@ class PhoneDesk:
             self.removed.clear()
             self.versions.clear()
             self.topics.clear()
+            self.playback.version = None
 
     def _withdraw(self, identifier):
         """持锁撤销同一版本的排队文字和播放资格，其他任务即使同文也不受影响。"""
@@ -323,6 +370,8 @@ class PhoneDesk:
                 if 0 <= time.monotonic() - when <= 240:
                     self.offered[identifier] = _ReportClaim(
                         identifier, when, report.cloud, report.status, previous is not None,
+                        self.playback, self.versions[identifier],
+                        b"" if self.cloud_voice else sha256(report.local.encode("utf-8")).digest(),
                         displayed=bool(previous and previous.displayed))
                     while len(self.offered) > 12:
                         self.offered.popitem(last=False)[1].active = False
@@ -339,6 +388,14 @@ class PhoneDesk:
     def report_current(self, line):
         """只认可本次会话发出的同一摘要。重排或打断都不延长原来的有效期。"""
         return self.claim(line) is not None
+
+    def last_heard(self):
+        """在用户发问时冻结已经出声的签发对象。没有匹配时绝不拿最近提交、排队的任务替代。"""
+        with self.lock:
+            if not self.closed.is_set():
+                return next((item for item in self.offered.values()
+                             if item.repeatable() and self.versions.get(item.identifier) is item.version), None)
+        return None
 
     def return_report(self, claim, local):
         """同次授权重连只归还一次零交付的文字，保留原截止时间，撤销先前的签发身份。"""
@@ -378,7 +435,7 @@ class PhoneDesk:
         """先按会话内已认可的类别和状态限定，不以能否操作来猜测用户说的历史任务。"""
         from .phone_task_language import task_request
         request = task_request(plan.text)
-        if request.action != plan.scope[1]:
+        if request.action != plan.scope[1] or request.action == "repeat_report":
             return None
         with self.lock:
             matches = [key for key, state in self.states.items()
@@ -430,8 +487,9 @@ class PhoneWork:
         self.closed = threading.Event()
         self.lock = threading.Lock()
         self.plans = OrderedDict()
-        self.table_reads = set()
+        self.table_reads = {}
         self.prior = self.website = None
+        self._prior_access = ()
         self.last_view = 0
         self.pending_city = None
         self.recent = None
@@ -440,15 +498,15 @@ class PhoneWork:
     def _alive(self):
         """切换模型后旧授权不能沿用到另一大脑。"""
         return (not self.closed.is_set() and not self.desk.closed.is_set()
-                and self.host.brain_model == self.desk.model and self.desk.model in (MODEL, *CLOUD_MODELS))
+                and self.host.brain_model == self.desk.model and self.desk.model in (*LOCAL_MODELS, *CLOUD_MODELS))
 
     def local_vision_permitted(self):
         """快速复核本机模型许可，只读会话标记，不访问任务表或触发新的网络与磁盘操作。"""
-        return self._alive() and not self.desk.cloud_voice and self.desk.model == MODEL
+        return self._alive() and not self.desk.cloud_voice and self.desk.model in LOCAL_MODELS
 
     def may_read_table(self, plan, *, claim=False):
         """只对仍在待签收队列里的本机制件重读同一张表。语音服务不决定资料去向。"""
-        if (not plan or not self._alive() or self.desk.model != MODEL or plan.kind != "assistant"
+        if (not plan or not self._alive() or self.desk.model not in LOCAL_MODELS or plan.kind != "assistant"
                 or not plan.view or plan.prior or plan.fields or plan.lookup):
             return False
         from .phone_view_table import table_request
@@ -458,7 +516,7 @@ class PhoneWork:
                     or not table_request(plan.text)):
                 return False
             if claim:
-                self.table_reads.add(id(plan))
+                self.table_reads[id(plan)] = None
             return True
 
     async def read_table(self, plan, guard, jpeg):
@@ -477,13 +535,15 @@ class PhoneWork:
             line = await asyncio.to_thread(read_view_table, jpeg, cancelled=cancelled)
         except (OSError, ValueError, RuntimeError, TimeoutError):
             return ""
-        if not line or cancelled():
+        if type(line) is not str or not line or cancelled() or observation(line) != line or public_observation(line):
             return ""
         with self.lock:
             token = self.plans.get(id(plan))
             if not token or token[0] is not plan or time.monotonic() - token[1] > 90:
                 return ""
-        return line if observation(line) == line and not public_observation(line) else ""
+            # 复核只属于这次开口、原计划和完整的逐行文本。普通看图回复没有这项凭据。
+            self.table_reads[id(plan)] = (guard, line)
+        return line
 
     def local_vision_available(self):
         """允许复核开口图的仅是本地语音加本地工具。排队或正在使用大脑的工作优先。"""
@@ -500,12 +560,14 @@ class PhoneWork:
             self.plans.clear()
             self.table_reads.clear()
             self.prior = self.website = self.pending_city = self.recent = None
+            self._prior_access = ()
             self.turn += 1
 
     def retract(self):
         """撤销尚未补齐的城市、网站选择及前一轮指代，不向后台调度器发控制指令。"""
         with self.lock:
             self.pending_city = self.website = self.prior = self.recent = None
+            self._prior_access = ()
             self.turn += 1
             self.last_view = time.monotonic_ns()
 
@@ -515,15 +577,19 @@ class PhoneWork:
             self.pending_city = self.recent = None
             self.turn += 1
 
-    def _current(self, recent, now):
+    def _current(self, recent, now, *, blocking=True):
         """仅在连接和原任务仍有效时允许承接。桌面删除或取消后，即使已签发也不能借用旧地名。"""
         if not recent or now > recent.until or not self._alive():
             return False
         if not recent.job:
             return True
-        with self.desk.lock:
+        if not self.desk.lock.acquire(blocking=blocking):
+            return False
+        try:
             return all(self.desk.states.get(item) in {"queued", "running", "publishing", "completed", "partial"}
                        for item in (recent.job, recent.other_job) if item)
+        finally:
+            self.desk.lock.release()
 
     def _remember(self, turn, *, recent=None, pending=None):
         """迟到的旧任务允许独立完成，但不能把已清除的追问语境写回新一轮。"""
@@ -547,6 +613,19 @@ class PhoneWork:
                 self.turn += 1
             verified = getattr(guard, "topic", "") == "search" or getattr(guard, "verified_view", None) is True
             self.prior = (time.monotonic(), value, verified) if value and self._alive() else None
+            read = getattr(guard, "playback_permissions", None)
+            self._prior_access = read() if self.prior and verified and callable(read) else ()
+
+    def _prior_text(self, now):
+        """在连接锁内复查旧物品的原始许可，防止绕到普通任务继续使用已撤回的查图结果。"""
+        if self.prior and 0 <= now - self.prior[0] < 45:
+            try:
+                if all(test() is True for test in self._prior_access):
+                    return self.prior[1]
+            except (AttributeError, TypeError, RuntimeError):
+                pass
+        self.prior, self._prior_access = None, ()
+        return ""
 
     def _continuation(self, text, pending, recent, now):
         """完整短问必须重新通过原始计划器。这里不执行任务、不更改连接，也不能扩大为其他工具。"""
@@ -560,8 +639,15 @@ class PhoneWork:
                 return plan_turn(query), Continuation(query, Recent(pending[0] + 25, ""), "city")
         if self._current(recent, now):
             from src.tools.phone_followups import followup
-            if picked := followup(recent, text):
+            if recent.field == "public":
+                from src.tools.phone_public import public_followup
+                picked = public_followup(recent, text)
+            else:
+                picked = followup(recent, text)
+            if picked:
                 plan = plan_turn(picked.question)
+                if picked.mode == "location" and plan and plan.kind == "clarify" and plan.prompt == "想查哪个城市的天气？":
+                    return plan, picked
                 if plan and plan.kind == ("web" if recent.job else "system") and not (plan.prior or plan.view):
                     return plan, picked
         return None, None
@@ -584,17 +670,20 @@ class PhoneWork:
             return None
         now = time.monotonic()
         with self.lock:
-            prior = self.prior[1] if self.prior and now - self.prior[0] < 45 else ""
+            prior = self._prior_text(now)
             verified = bool(prior and self.prior[2])
             pending, recent = self.pending_city, self.recent
             self.pending_city = self.recent = None
             self.turn += 1
             turn = self.turn
         plan = plan_turn(text, prior)
+        if plan and plan.scope == ("control", "repeat_report"):
+            plan = replace(plan, heard_report=self.desk.last_heard())
         if plan and plan.prior and verified:
             plan = replace(plan, verified_prior=True)
         follow = None
-        if plan is None or plan.kind == "clarify" and plan.prompt == "想查哪个城市的天气？":
+        if (plan is None or plan.kind == "clarify" and plan.prompt == "想查哪个城市的天气？"
+                or recent and recent.field == "public" and plan.kind == "web" and not (plan.prior or plan.view)):
             candidate, follow = self._continuation(text, pending, recent, now)
             plan = candidate or plan
         return self._issue(plan, now, turn, follow)
@@ -614,7 +703,7 @@ class PhoneWork:
                 self.plans[id(plan)] = (plan, now, self.turn if turn is None else turn, follow)
                 while len(self.plans) > 32:
                     expired, _ = self.plans.popitem(last=False)
-                    self.table_reads.discard(expired)
+                    self.table_reads.pop(expired, None)
         return plan
 
     def next_report(self):
@@ -631,14 +720,21 @@ class PhoneWork:
         if claim is None or claim.delivered:
             guard.set()
             return False
+
+        def current():
+            """声卡先于接收线程观察到撤权时，旧签发永久作废。单纯设备短断仍可归还文字。"""
+            if not self._alive() or guard.report_authorized is not None and not guard.report_authorized():
+                claim.active = False
+            return claim.current()
+
         guard.report_claim = claim
-        return guard.bind_validity(lambda: claim.current() and self._alive())
+        return guard.bind_validity(current)
 
     def return_report(self, guard, local=None):
         """仅连接轮换或断流调用。主动停止、已播放和跨授权的结果不能再次入队。"""
         guard.set()
         return (self._alive() and not guard.consumed
-                and (guard.report_authorized is None or guard.report_authorized())
+                and (guard.report_authorized is None or guard.report_authorized(reconnect=True))
                 and self.desk.return_report(guard.report_claim, local))
 
     def _event(self, state, detail):
@@ -654,7 +750,12 @@ class PhoneWork:
         from src.brain.agent.task_manager import BudgetSpent, QueueFull
         with self.lock:
             token = self.plans.pop(id(plan), None)
-            self.table_reads.discard(id(plan))
+            table = self.table_reads.pop(id(plan), None)
+            access = ()
+            if token and token[0] is plan and plan.prior and plan.verified_prior:
+                if self._prior_text(time.monotonic()) != plan.prior or self.prior[0] > token[1]:
+                    return failure()
+                access = self._prior_access
         if (not token or token[0] is not plan or time.monotonic() - token[1] > 90
                 or guard is None or guard.is_set()):
             return failure()
@@ -662,23 +763,35 @@ class PhoneWork:
         bind = getattr(guard, "bind_validity", None)
         if (callable(bind) and bind(self._alive) is False) or not self._alive():
             return failure()
+        if access and (not callable(bind) or not all(bind(check) is True for check in access)):
+            return failure()
 
         abandoned = threading.Event()
-        def stopped():
-            """受理前给新开口留出短暂转写窗口。只在工作线程等候，提交以后调度器不再接触前台开关。"""
+        def stopped(*, wait=True):
+            """工作线程在锁外等候开口判定，入库与控制持锁时仅复核当前许可。"""
             limit = time.monotonic() + 5
-            while (plan.background and getattr(guard, "paused", False)
+            while (wait and plan.background and getattr(guard, "paused", False)
                    and not getattr(guard, "suspended", False) and not guard.is_set() and self._alive()):
                 if time.monotonic() >= limit or abandoned.wait(.02):
                     return True
-            if token[3] and (self.turn != token[2] or not self._current(token[3].recent, time.monotonic())):
+            now = time.monotonic()
+            if now - token[1] > 90 or (token[3] and (self.turn != token[2]
+                                      or not self._current(token[3].recent, now, blocking=wait))):
                 return True
             return (abandoned.is_set() or not self._alive() or active is not None and not active()
                     or guard.is_set() or getattr(guard, "paused", False)
                     or getattr(guard, "suspended", False))
 
         try:
-            result = await asyncio.to_thread(self._execute, plan, evidence, stopped, *token[1:])
+            if plan.scope == ("control", "repeat_report"):
+                result = await asyncio.to_thread(self._repeat_report, plan, stopped)
+                if result is None:
+                    result = receipt("needs_input", "没有可复听的后台任务回执，请在任务中心查看。", public=True)
+                elif not callable(bind) or not bind(plan.heard_report.repeatable):
+                    return failure()
+            else:
+                verified = table is not None and table[0] is guard and type(evidence) is str and table[1] == evidence
+                result = await asyncio.to_thread(self._execute, plan, evidence, stopped, *token[1:], verified_table=verified)
         except asyncio.CancelledError:
             # asyncio 取消等待并不会停止 to_thread 中的工作，受理前还要通知它放弃计划。
             abandoned.set()
@@ -694,7 +807,7 @@ class PhoneWork:
             return failure()
         return result if self._alive() and not guard.is_set() else failure()
 
-    def _execute(self, plan, evidence, stopped, when, turn, follow):
+    def _execute(self, plan, evidence, stopped, when, turn, follow, *, verified_table=False):
         """明确区分前台即时回执、可控后台任务和本次会话的任务控制。"""
         if stopped():
             return failure()
@@ -704,14 +817,14 @@ class PhoneWork:
             return receipt("needs_input", plan.prompt, public=True)
         if plan.kind == "control":
             return self._control(plan, stopped)
-        if plan.kind in {"local", "website", "memory"} and self.desk.model != MODEL:
+        if plan.kind in {"local", "website", "memory"} and self.desk.model not in LOCAL_MODELS:
             return receipt("needs_input", "这项操作需要切到本地任务大脑。", public=True)
         if plan.kind == "memory":
             return self._memory(plan, stopped)
         if plan.kind in {"local", "website"}:
             return self._action(plan, stopped, when)
         if plan.background:
-            queued = self._queue(plan, evidence, stopped, when, turn, follow)
+            queued = self._queue(plan, evidence, stopped, when, turn, follow, verified_table=verified_table)
             if plan.local_read and queued.status == "queued" and not stopped():
                 # 先把城市天气提交给独立调度器。读数故障、前台插话或撤回都不能再撤销已受理的查询。
                 from src.tools.phone_status import read_requested
@@ -747,12 +860,24 @@ class PhoneWork:
             return receipt(reading.status, answer, public=True)
         return failure()
 
-    def _queue(self, plan, evidence, stopped, when, turn, follow):
+    def _queue(self, plan, evidence, stopped, when, turn, follow, *, verified_table=False):
         """只提交用户指令和必要资料，明确分离可公开观察与私有数据，绝不传 JPEG。"""
+        from src.brain.agent.task_manager import TaskManager
         from src.brain.agent.task_store import check_brain_inputs
-        from src.brain.agent.phone_jobs import requested_chats
-        if plan.kind == "assistant" and requested_chats(plan.text) and self.desk.model in CLOUD_MODELS:
-            return receipt("needs_input", "读取微信会话需要切换到本地任务大脑。", public=True)
+        from src.brain.agent.phone_jobs import CHAT_REFERENCE, requested_chats
+        direct = plan.kind == "assistant" and not (plan.view or plan.prior or plan.lookup)
+        keys = _action_keys(plan.text)
+        targets = _ACTION_TARGET.findall(re.sub(r"\s", "", plan.text))
+        material = plan.kind == "assistant" and not (plan.view or plan.prior) and _uses_material(plan.text)
+        if CHAT_REFERENCE.search(plan.text):
+            if not direct or self.desk.model in CLOUD_MODELS:
+                return receipt("needs_input", "读取微信会话需要单独交给本地任务大脑。", public=True)
+            if keys or not material and not requested_chats(plan.text):
+                return receipt("needs_input", "请单独说出要读取的完整微信会话名和需要处理的消息。", public=True)
+        if targets and (not direct or self.desk.model in CLOUD_MODELS or len(targets) != 1):
+            raise _MissingSelection("请在本地任务大脑里单独指定这次允许操作的范围。")
+        if not keys and any(not target.endswith("文件") for target in targets):
+            raise _MissingSelection("请单独说明要对哪个授权对象执行什么操作。")
         source = {"kind": "phone_voice", "session": self.desk.session, "brain_model": self.desk.model,
                   "utterance_id": uuid4().hex, "job": plan.kind, "lookup": plan.lookup}
         if plan.view or plan.prior:
@@ -765,6 +890,9 @@ class PhoneWork:
                 return receipt("needs_input", "我没能定位到这次要查的物品，请说一下它的名字。", public=True)
             source["view_fact"] = value
             source["public_view"] = value == public
+            if (verified_table and plan.view and not (plan.prior or plan.lookup or plan.fields or public)
+                    and self.desk.model in LOCAL_MODELS and value == evidence and plan.kind == "assistant"):
+                source["verified_table"] = True
         if plan.kind == "web":
             source["query"] = plan.scope[1]
         if plan.kind == "system":
@@ -773,22 +901,21 @@ class PhoneWork:
         if stopped():
             return failure()
         reserve = nullcontext({})
-        material = plan.kind == "assistant" and not (plan.view or plan.prior) and _uses_material(plan.text)
-        if material:
+        if material or keys:
             if hasattr(manager, "check_capacity"):
                 manager.check_capacity()
-            reserve = (self.host.reserve_phone_inputs() if hasattr(self.host, "reserve_phone_inputs")
+            reserve = (self.host.reserve_phone_inputs(actions_only=not material) if hasattr(self.host, "reserve_phone_inputs")
                        else nullcontext(self.host.take_phone_inputs()))
         with reserve as selected:
-            inputs = dict(selected or {})
-            actions = inputs.pop("actions", {}) or {}
-            keys = _action_keys(plan.text)
-            if keys:
-                if self.desk.model in CLOUD_MODELS or not actions.get(keys[0]):
-                    raise _MissingSelection("请在本地任务大脑里选好这次允许操作的范围。")
-                inputs["actions"] = {key: actions[key] for key in keys if key in actions}
+            inputs = dict(selected or {}) if material else {}
+            inputs.pop("actions", None)
             if material and not any(inputs.values()):
                 raise _MissingSelection("还没收到这份资料，请在任务与资料里选择文件或粘贴文字。")
+            if keys:
+                actions = (selected or {}).get("actions") or {}
+                if not all(actions.get(key) for key in keys):
+                    raise _MissingSelection("请在本地任务大脑里选好这次允许操作的范围。")
+                inputs["actions"] = {key: actions[key] for key in keys}
             if self.desk.model in CLOUD_MODELS and any(v for k, v in inputs.items() if k != "text"):
                 raise _MissingSelection("本机文件只交给本地任务大脑，请先切回本地。")
             if any(inputs.values()) and plan.lookup:
@@ -796,18 +923,49 @@ class PhoneWork:
             check_brain_inputs(self.desk.model, inputs)
             if stopped():
                 raise AgentRefused("接单前会话已结束")
-            identifier = manager.submit(plan.text, inputs=inputs, source=source)
+            # 原有同步接收器没有发布锁协议。区分后只提交一次，不能在异常时改参数重投。
+            checks = {"should_stop": stopped} if isinstance(manager, TaskManager) else {}
+            identifier = manager.submit(plan.text, inputs=inputs, source=source, **checks)
             if not identifier:
                 raise AgentRefused("调度器没有受理任务")
         self.desk.accepted(identifier, plan)
         if plan.kind == "web":
             from src.tools.phone_followups import weather_context
-            previous = follow.recent if follow and follow.recent.job else None
-            self._remember(turn, recent=weather_context(plan.text, identifier, when, previous))
+            from src.tools.phone_public import public_context
+            previous = follow.recent if follow and follow.recent.job and follow.mode != "public" else None
+            recent = weather_context(plan.text, identifier, when, previous)
+            if not recent and plan.lookup and not (plan.view or plan.prior or plan.local_read):
+                recent = public_context(plan.scope[1], identifier, when)
+            self._remember(turn, recent=recent)
         return receipt("queued", SEARCH_QUEUED if plan.kind == "web" else WORK_QUEUED, public=True)
+
+    def _repeat_report(self, plan, stopped):
+        """只重读原任务的内存状态。查询不触发工作、不消费通知、也不把复听当成新回执。"""
+        claim = plan.heard_report
+        _, wanted = control_filters(plan.text)
+        if (stopped() or claim is None or not claim.repeatable() or wanted and wanted != claim.status
+                or self.desk.version(claim.identifier) is not claim.version):
+            return None
+        # 生产工作台只查已存在的调度器，不因复听启动线程或恢复任务。
+        manager = self.host.tasks if hasattr(self.host, "tasks") else self.host.start_tasks()
+        if manager is None:
+            return None
+        detail = manager.phone_status(claim.identifier, self.desk.session, "status", expected_state=claim.status)
+        if not detail or detail.get("status") != claim.status or stopped() or not claim.repeatable():
+            return None
+        # 与 TaskManager.emit 的原始播报保持同样的答复回退，不能朗读标题或直接读任务正文。
+        checked = _brief(claim.status, dict(detail, answer=detail.get("answer") or detail.get("message", "")))
+        if checked.cloud != claim.line:
+            return None
+        if self.desk.cloud_voice:
+            return replace(checked, local=str(checked.cloud))
+        if sha256(checked.local.encode("utf-8")).digest() != claim.local_digest:
+            return None
+        return checked
 
     def _control(self, plan, stopped):
         """目标、会话和状态在修改之前再次校验，拒绝将普通‘停’解释成撤回任务。"""
+        from src.brain.agent.task_manager import TaskManager
         if plan.scope[1] == "overview":
             return self.desk.overview()
         target = self.desk.target(plan)
@@ -824,6 +982,8 @@ class PhoneWork:
             # 控制请求只允许执行一次。用户在工作台改了状态时，原编号只能重读，不能重做或换目标。
             action = "status" if attempt else plan.scope[1]
             expected = {"expected_state": wanted} if wanted and not attempt else {}
+            if action != "status" and isinstance(manager, TaskManager):
+                expected["should_stop"] = stopped
             result = manager.phone_status(target, self.desk.session, action, **expected)
             if not result:
                 break
@@ -891,7 +1051,8 @@ class PhoneWork:
         options = ({"local_action": fields} if plan.kind == "local" else
                    {"website_request": fields, "website_selection": selection})
         identifier = uuid4().hex
-        runner = (self.runner_factory or JACBrainTaskRunner)(base_url=self.host.brain_url)
+        runner = (self.runner_factory(base_url=self.host.brain_url) if self.runner_factory
+                  else JACBrainTaskRunner(base_url=self.host.brain_url, model=self.desk.model))
         if stopped():
             return failure()
         result = runner.run(command, should_stop=stopped, publication_lock=threading.RLock(),

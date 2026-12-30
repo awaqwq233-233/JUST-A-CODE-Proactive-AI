@@ -101,6 +101,99 @@ import ScreenCaptureKit
         verifyPhoneTools(settings, notices)
         verifyVisionReview(settings, notices)
         verifyPhoneViews(settings)
+        verifySubmissions(settings)
+        verifyNavigation()
+    }
+
+    /// 不建立管道，模拟连续提交、换页、重复及迟到回执、失去连接和主动关闭。
+    static func verifySubmissions(_ settings: Fields) {
+        let model = Workbench()
+        precondition(!model.canSubmit)
+        model.receive("setup", ["config":settings])
+        model.receive("state", ["phase":"live", "state":"ready"])
+        model.compose = "第一个请求"
+        let first = model.beginSubmission(model.compose)!.text("ticket")
+        precondition(!model.canSubmit && model.canToggleVoice)
+        precondition(model.beginSubmission(model.compose) == nil)
+        model.page = .tasks
+        model.panel = .task
+        model.compose = "改过的文字"
+        model.compose = "第一个请求"
+        model.receive("submission", ["ticket":first, "state":"accepted"])
+        model.receive("submission", ["ticket":first, "state":"accepted"])
+        precondition(model.entries.count == 1 && model.compose == "第一个请求")
+        precondition(model.canSubmit && model.page == .tasks && model.panel == .task)
+        let second = model.beginSubmission("表单任务")!.text("ticket")
+        precondition(model.submittingThisPanel && !model.canSubmit)
+        model.panel = nil
+        model.panel = .task
+        precondition(!model.submittingThisPanel)
+        model.receive("submission", ["ticket":first, "state":"rejected", "reason":"旧错误"])
+        precondition(!model.canSubmit && model.submissionMessage != "旧错误")
+        model.receive("submission", ["ticket":second, "state":"accepted"])
+        precondition(model.panel == .task && model.entries.count == 2)
+        let third = model.beginSubmission("保留草稿")!.text("ticket")
+        model.receive("submission", ["ticket":third, "state":"rejected", "reason":"模拟拒绝"])
+        precondition(model.canSubmit && model.panel == .task && model.submissionMessage == "模拟拒绝")
+        let fourth = model.beginSubmission("关闭后迟到")!.text("ticket")
+        model.receive("submission", ["ticket":fourth, "state":"pending"])
+        model.finishWaiting()
+        precondition(model.submitting)
+        model.receive("submission", ["ticket":fourth, "state":"unknown"])
+        precondition(model.submissionUncertain && !model.canSubmit && model.canToggleVoice)
+        model.finishWaiting()
+        model.panel = nil
+        model.compose = "新的输入"
+        let fifth = model.beginSubmission(model.compose)!.text("ticket")
+        model.receive("submission", ["ticket":fourth, "state":"accepted"])
+        precondition(model.submitting && model.entries.count == 2)
+        model.receive("submission", ["ticket":fifth, "state":"accepted"])
+        precondition(model.compose.isEmpty && model.entries.count == 3 && model.canSubmit)
+        model.panel = .task
+        model.phoneToolsSelected = true
+        let files = model.beginSubmission("", ["text":"已选文字"])!.text("ticket")
+        model.receive("submission", ["ticket":files, "state":"unknown"])
+        precondition(model.submissionUncertain && model.submissionMessage.contains("资料"))
+        model.receive("submission", ["ticket":files, "state":"accepted"])
+        precondition(model.panel == nil && model.entries.count == 3 && !model.submissionUncertain)
+        model.compose = "等待故障恢复"
+        let last = model.beginSubmission(model.compose)!.text("ticket")
+        model.connected = false
+        precondition(!model.submitting && !model.canSubmit)
+        model.receive("submission", ["ticket":last, "state":"accepted"])
+        precondition(model.compose == "等待故障恢复" && model.entries.count == 3)
+        model.connected = true
+        model.quitting = true
+        precondition(!model.canSubmit && model.beginSubmission("退出时不能提交") == nil)
+        model.quitting = false
+        model.submit("管道未连接")
+        precondition(model.canSubmit && model.submissionMessage.contains("未发出"))
+    }
+
+    /// 验证数字直达、不抢组合键、默认保留任务及翻阅历史时不跟随流式增量。
+    static func verifyNavigation() {
+        for count in [2, Workbench.models.count] {
+            for index in 0..<count {
+                precondition(ModelTrack.directIndex(String(index + 1), modifiers: [], count: count) == index)
+                precondition(ModelTrack.directIndex(String(index + 1), modifiers: .numericPad, count: count) == index)
+            }
+            for key in ["0", "10", " ", String(count + 1)] {
+                precondition(ModelTrack.directIndex(key, modifiers: [], count: count) == nil)
+            }
+            for modifiers: EventModifiers in [.command, .control, .option, .shift, [.control,.option]] {
+                precondition(ModelTrack.directIndex("1", modifiers: modifiers, count: count) == nil)
+            }
+        }
+        let alert = confirmationAlert("取消这项任务？", "测试", "取消任务", dismissTitle: "保留任务")
+        precondition(alert.buttons.map(\.title) == ["取消任务", "保留任务"])
+        precondition(alert.buttons.map(\.keyEquivalent) == ["", "\r"] && !alert.window.isVisible)
+        let end = TranscriptViewport(bottom: 800, height: 800)
+        let history = TranscriptViewport(bottom: 450, height: 800)
+        let grown = TranscriptViewport(bottom: 450, height: 960)
+        precondition(!history.follow(after: end, wasFollowing: true))
+        precondition(!grown.follow(after: history, wasFollowing: false))
+        precondition(TranscriptViewport(bottom: 800, height: 960).follow(after: end, wasFollowing: true))
+        precondition(TranscriptViewport(bottom: 957, height: 960).follow(after: grown, wasFollowing: false))
     }
 
     /// 同帧复核只认本次选择，不随工具、检索、设备偏好或过期配置恢复。
@@ -320,9 +413,10 @@ import ScreenCaptureKit
         for cloud in [false, true] {
             model.cloudVoice = cloud
             model.config["gateway_transcription_enabled"] = !cloud
-            for (index, name) in Workbench.models.enumerated() {
+            for name in Workbench.models {
                 model.receive("brain", name)
-                precondition(model.usesPhoneTools && model.canStageInputs == (index == 0))
+                let local = ["qwen/qwen4-35b-a3b", "qwen3.5-9b"].contains(name)
+                precondition(model.usesPhoneTools && model.canStageInputs == local && model.localBrain == local)
                 precondition(model.toolsNotice.text("hint") == name)
                 let expected = (cloud ? "bailian" : "gateway") + name
                 for mode in ModelSearch.allCases where cloud || mode != .image {
@@ -420,6 +514,9 @@ import ScreenCaptureKit
                 model.send("brain", ["model":"qwen4-35b-a3b", "consent":true])
                 try? await Task.sleep(for: .seconds(0.3))
                 guard model.brain == 1 else { exit(6) }
+                model.selectBrain(3)
+                try? await Task.sleep(for: .seconds(0.3))
+                guard model.brain == 3 && model.localBrain else { exit(22) }
                 model.selectBrain(0)
                 try? await Task.sleep(for: .seconds(0.3))
                 guard model.brain == 0 else { exit(7) }

@@ -12,8 +12,8 @@ def _get_time():
     return f"当前时间：{now.strftime('%Y-%m-%d %H:%M:%S')}（本地时区）"
 
 
-def _get_battery(*, estimate=False):
-    """只读 Mac 内置电池这一行。用户追问时长才取系统估计，充满与续航不能互换。"""
+def _get_battery(*, estimate=False, supply=False):
+    """同一次采样只解析内置电池，明确询问时才从固定首行提取供电来源或从电池行读取时间。"""
     if platform.system() == "Darwin":
         try:
             out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5).stdout
@@ -28,6 +28,17 @@ def _get_battery(*, estimate=False):
                     clock = re.fullmatch(r"(\d{1,2}):([0-5]\d)\s+remaining(?:\s+present:\s*true)?", match[3].strip())
                     if clock and (minutes := int(clock[1]) * 60 + int(clock[2])):
                         line += f"，预计剩余{minutes}分钟"
+                if supply:
+                    # 放电的机器也可能接着电源。供电和充电各自按系统报告，未知来源不转述。
+                    rows = out.splitlines()
+                    if (sum(row.lstrip().startswith("Now drawing from") for row in rows) == 1
+                            and len(re.findall(r"^[ \t]*-InternalBattery-", out, re.M)) == 1):
+                        source = {"Now drawing from 'AC Power'": "外接电源",
+                                  "Now drawing from 'Battery Power'": "电池"}.get(rows[0].strip())
+                        if source == "电池" and state and state != "放电中":
+                            return f"电池电量：{int(match[1])}%"
+                        if source:
+                            line += "\n供电来源：" + source
                 return line
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
@@ -110,8 +121,8 @@ def get_system_info(arguments):
     }
     if info_type == "all":
         return "\n".join(fn() for fn in parts.values())
-    if info_type == "battery" and args.get("estimate") is True:
-        return _get_battery(estimate=True)
+    if info_type == "battery" and (args.get("estimate") is True or args.get("supply") is True):
+        return _get_battery(estimate=args.get("estimate") is True, supply=args.get("supply") is True)
     if info_type in parts:
         return parts[info_type]()
     return f"错误：未知的 info_type「{info_type}」，可选 time/battery/cpu/memory/all。"

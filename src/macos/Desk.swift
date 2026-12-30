@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 两至三档原生玻璃滑块，经过中间档不发出指令，释放才确认计费型号。
+/// 原生分档滑块。划过中间档不发指令，键盘和辅助操作可直达任一档。
 struct ModelTrack: View {
     let label: String
     let choices: [String]
@@ -15,6 +15,28 @@ struct ModelTrack: View {
     /// 将滑动和键盘输入钳制在可选档位内。
     static func index(_ x: CGFloat, width: CGFloat, count: Int) -> Int {
         min(count - 1, max(0, Int(x / max(1, width) * CGFloat(count))))
+    }
+
+    /// 只接管当前焦点下的单个数字，保留 ⌘ 数字切换页面与 VoiceOver 组合键。
+    static func directIndex(_ characters: String, modifiers: EventModifiers, count: Int) -> Int? {
+        guard modifiers.subtracting(.numericPad).isEmpty, characters.count == 1,
+              let key = Int(characters), key >= 1 && key <= count else { return nil }
+        return key - 1
+    }
+
+    /// 菜单、辅助操作和数字键共用正常选择流程，云端仍走单独的确认。
+    private func select(_ index: Int) {
+        guard enabled, index != value, choices.indices.contains(index) else { return }
+        choose(index)
+    }
+
+    /// 选中项有明确文字，读屏和单手操作都无需经过中间档。
+    @ViewBuilder private var directChoices: some View {
+        ForEach(choices.indices, id: \.self) { index in
+            Button("\(index + 1) · \(choices[index])" + (index == value ? "（当前）" : "")) {
+                select(index)
+            }.disabled(!enabled || index == value)
+        }
     }
 
     var body: some View {
@@ -52,12 +74,21 @@ struct ModelTrack: View {
         }
         .frame(height: 38)
         .focusable().focused($focused).focusEffectDisabled()
+        .onKeyPress(phases: .down) { press in
+            guard enabled, let index = Self.directIndex(press.characters, modifiers: press.modifiers,
+                                                        count: choices.count) else { return .ignored }
+            select(index)
+            return .handled
+        }
+        .contextMenu { directChoices }
         .onMoveCommand { direction in
             guard enabled else { return }
             if direction == .right { choose(min(choices.count - 1, value + 1)) }
             if direction == .left { choose(max(0, value - 1)) }
         }
         .accessibilityElement(children: .ignore).accessibilityLabel(label).accessibilityValue(choices[value])
+        .accessibilityHint("按数字键 1 到 \(choices.count) 直达，或从操作菜单选择。")
+        .accessibilityActions { directChoices }
         .accessibilityAdjustableAction { direction in
             guard enabled else { return }
             choose(min(choices.count - 1, max(0, value + (direction == .increment ? 1 : -1))))
@@ -115,7 +146,7 @@ struct Desk: View {
                 VStack(alignment: .leading, spacing: 10) {
                     Divider()
                     Label(model.cloudVoice ? "百炼实时语音" : "MiniCPM 本地语音", systemImage: "waveform")
-                    Label("Qwen4 · " + Workbench.names[model.brain], systemImage: "cpu")
+                    Label("Qwen · " + Workbench.names[model.brain], systemImage: "cpu")
                 }
                 .font(.callout).foregroundStyle(.secondary).padding(16)
             }
@@ -212,12 +243,12 @@ struct Studio: View {
                 ModelTrack(label: "语音服务", choices: ["本地 MiniCPM", "云端 百炼"], value: model.cloudVoice ? 1 : 0) { index in
                     if model.unlocked { model.cloudVoice = index == 1 }
                 }.frame(minWidth: 205, maxWidth: 262)
-                    .help("本地 MiniCPM-o-4_5 或百炼 Qwen3.8 Omni Flash Realtime")
+                    .help("本地 MiniCPM-o-4_5 或百炼 Qwen3.8 Omni Flash Realtime。聚焦后按 1 或 2 直达。")
                 Spacer(minLength: 6)
-                Text("大脑 · Qwen4").fontWeight(.semibold)
+                Text("任务大脑").fontWeight(.semibold)
                 ModelTrack(label: "任务大脑", choices: Workbench.names, value: model.brain, choose: model.selectBrain)
-                    .frame(minWidth: 263, maxWidth: 358)
-                    .help("35B A3B 可选本机或百炼，Max 由百炼提供")
+                    .frame(minWidth: 322, maxWidth: 416)
+                    .help("本地可选 Qwen4 35B 或 Qwen3.5 9B，云端可选百炼 35B 或 Max。聚焦后按 1 至 4 直达。")
                 Spacer(minLength: 4)
                 Button("百炼配置", systemImage: "key") { model.send("credentials") }
                     .buttonStyle(.glass).controlSize(.large).fixedSize()
@@ -292,8 +323,37 @@ struct CapturePane: View {
     }
 }
 
+/// 首页与资料表单共用同一条受理提示。未知结果须先核对，结束等待不会重发。
+struct SubmissionFeedback: View {
+    @EnvironmentObject var model: Workbench
+    var body: some View {
+        if !model.submissionMessage.isEmpty {
+            HStack {
+                Text(model.submissionMessage).font(.callout).fixedSize(horizontal: false, vertical: true)
+                if model.submissionUncertain {
+                    Button("已核对，结束等待") { model.finishWaiting() }.fixedSize()
+                }
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+/// 追加文字时保留当前跟随意图。只有用户向上翻阅才暂停跟随，滚回末尾自动恢复。
+struct TranscriptViewport: Equatable {
+    let bottom: CGFloat
+    let height: CGFloat
+
+    /// 内容变长时可见范围可能尚未来得及更新，不能把它当成用户滚动。
+    func follow(after old: Self, wasFollowing: Bool) -> Bool {
+        if height - bottom <= 12 { return true }
+        if height == old.height && bottom < old.bottom { return false }
+        return wasFollowing
+    }
+}
+
 struct Conversation: View {
     @EnvironmentObject var model: Workbench
+    @ViewState private var followsLatest = true
     var body: some View {
         VStack(spacing: 12) {
             HStack {
@@ -338,7 +398,25 @@ struct Conversation: View {
                             }
                             Color.clear.frame(height: 1).id("end")
                         }.padding(.horizontal, 3)
-                    }.onChange(of: model.entries.last?.text) { reader.scrollTo("end", anchor: .bottom) }
+                    }
+                    .defaultScrollAnchor(.bottom, for: .initialOffset)
+                    .onScrollGeometryChange(for: TranscriptViewport.self) { geometry in
+                        TranscriptViewport(bottom: geometry.visibleRect.maxY, height: geometry.contentSize.height)
+                    } action: { old, next in
+                        followsLatest = next.follow(after: old, wasFollowing: followsLatest)
+                    }
+                    .onChange(of: model.entries.last?.text) {
+                        if followsLatest { reader.scrollTo("end", anchor: .bottom) }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if !followsLatest {
+                            Button("回到最新", systemImage: "arrow.down") {
+                                followsLatest = true
+                                reader.scrollTo("end", anchor: .bottom)
+                            }.buttonStyle(.glass)
+                        }
+                    }
+                    .onDisappear { followsLatest = true }
                 }
             }
             ForEach(model.websites.items("candidates").indices, id: \.self) { index in
@@ -347,17 +425,18 @@ struct Conversation: View {
                     model.send("website", ["token":model.websites.text("token"), "index":index + 1])
                 }.lineLimit(1).help(item.text("url"))
             }
+            SubmissionFeedback()
             HStack(alignment: .center, spacing: 10) {
                 Button("任务与资料", systemImage: "paperclip") { model.panel = .task }
                     .buttonStyle(.borderless).labelStyle(.iconOnly).help("新建任务或添加资料")
-                TextField("交给 Qwen4 的文字任务", text: $model.compose, axis: .vertical)
+                TextField("交给任务大脑的文字任务", text: $model.compose, axis: .vertical)
                     .textFieldStyle(.plain).lineLimit(1...4).onSubmit { submit() }
                 Button("提交文字任务", systemImage: "arrow.up") { submit() }
                     .buttonStyle(.glassProminent).buttonBorderShape(.circle).labelStyle(.iconOnly)
-                    .disabled(model.compose.trimmingCharacters(in: .whitespacesAndNewlines).count < 2)
+                    .disabled(!model.canSubmit || model.compose.trimmingCharacters(in: .whitespacesAndNewlines).count < 2)
             }.padding(.leading, 15).padding(.trailing, 8).padding(.vertical, 8)
                 .glassEffect(.regular, in: .rect(cornerRadius: 23))
-            Text("任务大脑 · " + Workbench.names[model.brain] + (model.brain > 0 ? "　文字和必要工具结果发往百炼" : "　无需启动语音"))
+            Text("任务大脑 · " + Workbench.names[model.brain] + (model.localBrain ? "　无需启动语音" : "　文字和必要工具结果发往百炼"))
                 .font(.caption).foregroundStyle(.secondary)
         }.padding(18).surface()
     }

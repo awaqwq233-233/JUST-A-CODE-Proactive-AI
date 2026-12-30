@@ -16,14 +16,16 @@ from urllib.parse import urlsplit
 import uuid
 
 from .boundary import AgentRefused, TaskBoundary, atomic_json, open_directory
-from ..model_config import CONTEXT_LIMIT, harness_output_limit, reasoning_effort, supports_brain
+from ..model_config import CONTEXT_LIMIT, LOCAL_MODELS, harness_output_limit, reasoning_effort, supports_brain
 from .profile import MODEL, ROOT, build_patch
 
 CACHE = ROOT / ".cache/agent"
 
 
-def loaded_context(base_url="http://127.0.0.1:12345"):
+def loaded_context(base_url="http://127.0.0.1:12345", target=MODEL):
     """只读取本机原生清单，核对精确已加载实例、实际上下文和模型能力。"""
+    if target not in LOCAL_MODELS:
+        raise AgentRefused("未选择本机任务模型")
     url = urlsplit(base_url)
     if (url.scheme != "http" or url.hostname not in {"127.0.0.1", "localhost", "::1"}
             or url.username or url.password or url.query or url.fragment or url.path not in {"", "/"}):
@@ -34,16 +36,16 @@ def loaded_context(base_url="http://127.0.0.1:12345"):
         models = json.loads(response.read(262144))["models"]
     for model in models:
         for instance in model.get("loaded_instances", []):
-            if instance.get("id") != MODEL or model.get("key") != MODEL:
+            if instance.get("id") != target or model.get("key") != target:
                 continue
             caps = model.get("capabilities", {})
-            if not supports_brain(caps, reasoning_effort()):
+            if not supports_brain(caps, reasoning_effort(target)):
                 raise AgentRefused("精确模型未声明视觉、工具或所选思考档位")
             length = instance.get("config", {}).get("context_length")
             if type(length) is not int or length < 4096:
                 raise AgentRefused("无法确认已加载模型上下文，或容量不足 4096")
             return length
-    raise AgentRefused("目标 Qwen 未加载，不会自动加载或切换其他模型：" + MODEL)
+    raise AgentRefused("目标 Qwen 未加载，不会自动加载或切换其他模型：" + target)
 
 
 @contextmanager
@@ -133,12 +135,12 @@ class ToolHandler(BaseHTTPRequestHandler):
             pass
 
 
-def child_environment(boundary, server, context):
+def child_environment(boundary, server, context, *, model=MODEL):
     """仅传必需系统变量和本机工具凭据，不继承云端密钥、代理或 Node 注入。"""
     env = {key: os.environ[key] for key in ("PATH", "SYSTEMROOT", "WINDIR", "TMPDIR", "LANG") if key in os.environ}
     env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8", PYTHONPATH=str(ROOT),
                JAC_OWNER_PID=str(os.getpid()), JAC_LOCAL_KEY="local-no-secret", JAC_CONTEXT_LIMIT=str(min(context, CONTEXT_LIMIT)),
-               JAC_BRAIN_REASONING_EFFORT=reasoning_effort(), JAC_MAX_TOKENS=str(harness_output_limit(context)),
+               JAC_BRAIN_REASONING_EFFORT=reasoning_effort(model), JAC_MAX_TOKENS=str(harness_output_limit(context)),
                JAC_TOOL_URL=f"http://127.0.0.1:{server.server_port}", JAC_TOOL_TOKEN=server.token,
                NO_PROXY="127.0.0.1,localhost", DO_NOT_TRACK="1", XDG_CACHE_HOME=str(CACHE / "native-cache"), PKG_NATIVE_CACHE_PATH=str(CACHE / "native-cache"))
     return env

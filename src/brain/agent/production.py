@@ -14,7 +14,7 @@ from src.brain.lm_studio import BrainCancelled, BrainError, LMStudioClient, chec
 from src.brain.task_runner import BrainTaskRunner
 from src.tools.validation import validate_arguments
 from .boundary import atomic_json
-from ..model_config import CLOUD_MODELS, CONTEXT_LIMIT, harness_output_limit, reasoning_effort
+from ..model_config import CLOUD_MODELS, LOCAL_MODELS, CONTEXT_LIMIT, harness_output_limit, reasoning_effort
 from .profile import ROOT, MODEL, build_patch
 from .runner import CACHE, ToolServer, child_environment, loaded_context, serial_task, stop_child
 
@@ -231,9 +231,9 @@ class HarnessBrain:
     def __init__(self, base_url="http://127.0.0.1:12345", context_reader=None, *, model=MODEL):
         """本机核对已加载实例，显式授权百炼时沿用相同上下文预算并跳过 LM Studio。"""
         self.model = model
-        if model == MODEL:
-            self.base_url = LMStudioClient(base_url).base_url
-            self.context_reader = context_reader or (lambda: loaded_context(self.base_url))
+        if model in LOCAL_MODELS:
+            self.base_url = LMStudioClient(base_url, model).base_url
+            self.context_reader = context_reader or (lambda: loaded_context(self.base_url, self.model))
         elif model in CLOUD_MODELS:
             self.context_reader = lambda: CONTEXT_LIMIT
         else:
@@ -277,13 +277,13 @@ class HarnessBrain:
             config = {"dsh_home": str(self.run_dir / "home"), "profile": "sdk-minimal", "patches": [str(patch)],
                       "cwd": str(self.run_dir), "runtime_cwd": str(ROOT),
                       "provider": "jac-bailian" if cloud else "jac-local", "model": self.model,
-                      "reasoning_effort": reasoning_effort(), "max_tokens": harness_output_limit(context), "request_timeout_seconds": min(timeout, 90),
+                      "reasoning_effort": reasoning_effort(self.model), "max_tokens": harness_output_limit(context), "request_timeout_seconds": min(timeout, 90),
                       "initialize_timeout_seconds": 10, "shutdown_timeout_seconds": 1, "session_id": self.task_id,
                       "prompt": prompt, "production": True}
             atomic_json(self.run_dir / "worker.json", config)
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": .05}, daemon=True)
             thread.start()
-            env = child_environment(boundary, server, context)
+            env = child_environment(boundary, server, context, model=self.model)
             if cloud:
                 env["JAC_LOCAL_KEY"] = server.model_token
             env["JAC_VOICE_CONFIG"] = str(plugin_config)
@@ -346,9 +346,9 @@ class HarnessBrain:
 class JACBrainTaskRunner(BrainTaskRunner):
     """统一生产入口：Harness 模型回合与受控确定性路径只能各拥有任务一次。"""
 
-    def __init__(self, base_url="http://127.0.0.1:12345", *, brain=None, **kwargs):
+    def __init__(self, base_url="http://127.0.0.1:12345", *, brain=None, model=MODEL, **kwargs):
         """复用既有报告、系统/联网/本地工具，SDK 保持在独立进程中。"""
-        super().__init__(brain=brain or HarnessBrain(base_url), **kwargs)
+        super().__init__(brain=brain or HarnessBrain(base_url, model=model), **kwargs)
         self.identity, self.manifest, self.run_dir = None, None, None
 
     def task_identity(self):

@@ -90,11 +90,17 @@ class PhoneIdle:
         finally:
             self.cancel()
 
+    @staticmethod
+    def _authorized(session):
+        """空闲或正在插话时都要核对最初绑定的工作台，设备短断本身不撤销工作台授权。"""
+        return (session.work is not None and session.work is session._session_work
+                and session._work_factory is not None and session.client.phone_work_factory is session._work_factory
+                and session.client.phone_usb is True and session.client.consent_devices is True
+                and session.client.consent_cloud is True and not session.client._stop.is_set())
+
     def _current(self, session, pending):
         """手动询问过结果、任务状态改变、授权撤回或超时后，即使已有声音也不得再播。"""
-        if (self._unheard is not pending or session.work is None or not valid_cloud_line(pending.line)
-                or session.client.consent_devices is not True or session.client.consent_cloud is not True
-                or session.client._stop.is_set()
+        if (self._unheard is not pending or not self._authorized(session) or not valid_cloud_line(pending.line)
                 or not 0 <= time.monotonic() - pending.claimed <= 240):
             return False
         check = getattr(session.work, "report_current", None)
@@ -109,7 +115,7 @@ class PhoneIdle:
         next_report = getattr(session.work, "next_report", None)
         if self.quiet_since is None:
             self.quiet_since = now
-        if now - self.quiet_since < 1 or not callable(next_report):
+        if now - self.quiet_since < 1 or not callable(next_report) or not session._task_connected():
             return None
         if pending := self._unheard:
             if pending.owner.guard.consumed or not self._current(session, pending):
@@ -135,6 +141,12 @@ class PhoneIdle:
 
     def poll(self, session, *, onset=None):
         """每个手机音频包最多接手一个请求。管理播报时只看状态，不等待合成或播放。"""
+        if self._unheard and not self._authorized(session):
+            # 暂时让出声卡时 owner 不在 reply 中。撤权必须立即销毁副本，不能等下一次空闲才检查。
+            owner, self._unheard = self._unheard.owner, None
+            if self.reply is owner:
+                self.reply = None
+            owner.close()
         if onset is not None:
             self.cancel(keep_unheard=True)
             return
@@ -170,6 +182,7 @@ class PhoneIdle:
         self.reply = CloudReply(session.client, session.devices, None, None, False)
         if kind == "report":
             self.reply.guard.receipt_only = True
+            self.reply.guard.report_authorized = lambda *, reconnect=False: self._authorized(session)
             payload.owner = self.reply
             bind = getattr(session.work, "bind_report", None)
             if callable(bind) and bind(payload.line, self.reply.guard) is False:
@@ -184,7 +197,7 @@ class PhoneIdle:
 
         def revoked():
             """前台插话不等于撤回后台任务。会话退出和撤回授权仍要立即取消。"""
-            return (self._unheard is not pending or not session.side_connected()
+            return (self._unheard is not pending or not session.side_connected() or not session._task_connected()
                     # 等播报槽位或握手期间可能已查看或删除。已发请求则收完账单，交付前另行核对。
                     or not gate.requested and not self._current(session, pending))
 
@@ -208,7 +221,8 @@ class PhoneIdle:
             if cancelled():
                 return
             if kind == "report":
-                if not self._current(session, payload) or not turn.guard.bind_validity(session.side_connected):
+                if (not self._current(session, payload) or not turn.guard.bind_validity(session.side_connected)
+                        or not turn.guard.bind_validity(session._task_connected)):
                     return
                 await self._prepare_report(session, turn, payload)
                 if cancelled() or not payload.prepared or not self._current(session, payload):
@@ -219,7 +233,7 @@ class PhoneIdle:
                 payload.displayed = True
                 if claim:
                     claim.displayed = True
-                if payload.pcm is None:
+                if not turn.guard.submitted:
                     self._unheard = None
                 session.callbacks.on_listen()
                 return
@@ -240,5 +254,9 @@ class PhoneIdle:
             # 辅助连接异常不重启主连接，不透传原始报文，取消任务继续向外传播。
             if cancelled():
                 return
+            if kind == "report" and self._unheard is payload:
+                # 播放队列或输出回调异常不属于用户插话，不能反复申请、显示或排同一段声音。
+                self._unheard = None
+                turn.guard.set()
         session.client.count(phone_side_failed=1)
         session.callbacks.on_task_event("reply_audio_failed", {"code": "evidence_voice_missing"})

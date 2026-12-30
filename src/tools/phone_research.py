@@ -9,6 +9,7 @@ import time
 import unicodedata
 from urllib.parse import urlsplit
 
+from . import phone_camera_specs
 from .search_period import (Period, absolute_query, annual_schedule, national_result, period, period_subject,
                             schedule, subject_title)
 from .web_search import SearchError, SearchCancelled, WebSearchClient, check_search_cancelled, public_url
@@ -272,6 +273,11 @@ def _facets(text):
     facts["型号"] = {code for code in facts["型号"] if not _PROTOCOL.match(code)}
     if "周末" in text:
         facts["星期"].update(("周六", "周日"))
+    week = "一二三四五六日"
+    for start, end in re.findall(r"周([一二三四五六日])\s*(?:至|到|[-—~～])\s*周([一二三四五六日])", text):
+        # 原句仍须完整引用，只把明确的连续星期范围用于判断能不能回答所问的那一天。
+        left, right = week.index(start), week.index(end)
+        facts["星期"].update("周" + week[i % 7] for i in range(left, left + (right - left) % 7 + 1))
     return facts
 
 
@@ -315,6 +321,7 @@ class _Focus:
     national: bool
     season: str
     parts: frozenset
+    camera_url: str = ""
 
 
 def _seasons(text):
@@ -339,6 +346,9 @@ def _case_subject(text):
 def _focus(query):
     """只依据问题本身归纳焦点，来源内容绝不参与下一次出网参数。"""
     text = _fold(query).strip(" ,.。!?")
+    # 仅转换问句结尾。网页原文中的否定词和原始检索词都保留。
+    text = re.sub(r"(?:开不开(?:门|馆|园)?|开不开放|营不营业)[呢吗啊呀]?$", "是否开放", text)
+    text = re.sub(r"(?<=周[一二三四五六日])开[吗呢呀]?$", "开放", text)
     text = re.sub(r"(?:\s+|^)(?:官方|原厂|官网)(?:提供的)?(?=\s|说明|续航|参数|保养|价格|规格)", " ", text).strip()
     original = text
     seasons = _seasons(text)
@@ -438,7 +448,8 @@ def _focus(query):
         topic = period_subject(topic) or topic
     return _Focus(topic, kind, cue, _tokens(topic), _facets(text), target,
                   bool(target and schedule(query)), bool(target and annual_schedule(query)),
-                  "".join(sorted(seasons)) if seasonal and kind in ("方法", "温度") else "", _parts(original))
+                  "".join(sorted(seasons)) if seasonal and kind in ("方法", "温度") else "", _parts(original),
+                  phone_camera_specs.target_url(query))
 
 
 def _entity_query(query, focus):
@@ -552,9 +563,10 @@ _REPORT_SITE = re.compile(r"工厂|电厂|水厂|企业|公司|园区|小区|社
 class _Sources:
     """每个公开问题独立分配阅读额度。换词不重读 URL，不把网页词或链接交回搜索框。"""
 
-    def __init__(self, focus, should_stop=None):
+    def __init__(self, focus, should_stop=None, *, official=False):
         """每轮最多三页；仅案例调研允许再核对至多三篇同域静态新闻。"""
         self.focus = focus
+        self.camera_url = focus.camera_url if official is True else ""
         self.should_stop = should_stop
         self.cases = focus.kind == "案例" and not focus.period
         self.seen = set()
@@ -597,7 +609,14 @@ class _Sources:
     def order(self, candidates):
         """正文额度不变，先覆盖未读的相关来源。署名同一家的网站不垄断第一轮。"""
         pool = [dict(item) for item in candidates[:20] if can_relay(item.get("title"))]
-        return sorted(pool, key=self._priority, reverse=True)[:10]
+        ranked = sorted(pool, key=self._priority, reverse=True)
+        if self.camera_url:
+            # 换词后同一型号页可能再次命中，此时已读去重会跳过正文。每次都禁止摘要绕过规格核验。
+            ranked.sort(key=lambda item: item["url"] != self.camera_url)
+            for item in ranked:
+                if item["url"] == self.camera_url:
+                    item["snippet"] = ""
+        return ranked[:10]
 
     def batch(self, results):
         """每个索引至多并发三页。同一问题的后续请求跳过已读、拒绝和超时的链接。"""
@@ -1137,6 +1156,18 @@ def _rank(focus, item):
     snippet = item["snippet"] if isinstance(item.get("snippet"), str) else ""
     if not focus.tokens or title and not can_relay(title):
         return None
+    if "field_offset" in page:
+        # 固定厂商规格在可见原文中已经定位。不能让其他问题、摘要或模型声明复用此入口。
+        url, start = focus.camera_url, page["field_offset"]
+        if not (url and url == item.get("index_url") == item.get("url") == page.get("url")
+                and title == page.get("title") and phone_camera_specs.matching_title(url, title)
+                and type(start) is int and 0 <= start <= 20000 - len(body)
+                and can_relay(body) and (line := phone_camera_specs.render(body)) and _spoken(line, "正文")):
+            return None
+        return dict(score=260, host=urlsplit(url).hostname, title=title, excerpt=line, quality="正文",
+                    url=url, index_url=url, focused=True, field_offset=start, source_excerpt=body,
+                    claim=phone_camera_specs.claim(line), retrieved_at=page.get("retrieved_at", ""),
+                    date_metadata=page.get("date_metadata", {}))
     heading = _fold(title)
     if focus.period:
         years = period(title).years
@@ -1365,7 +1396,8 @@ def research(query, *, client=None, should_stop=None, attempts=2, official=False
     selected, requests, rules, stamp = [], [], [], ""
     focus = _focus(query)
     deadline = time.monotonic() + 16
-    policy = _Sources(focus, should_stop) if hasattr(type(client), "for_research") else None
+    policy = (_Sources(focus, should_stop, official=official and attempts >= 3)
+              if hasattr(type(client), "for_research") else None)
     if policy:
         client = client.for_research(policy)
     def collect(data):

@@ -1,7 +1,7 @@
 """同一开口内的公开查询和本机状态。模拟预报、合成聚合值，检查跨任务实际参数。"""
 
 import asyncio
-import json
+from uuid import UUID
 
 import pytest
 
@@ -28,8 +28,11 @@ def test_forecast_never_includes_local_reading(measured, utterance, topic, spoke
     (query, source), = measured.jobs
     assert (query, source["query"]) == (topic, topic)
     assert public_topic(query) and source["lookup"] and source["job"] == "web"
-    encoded = json.dumps(source, ensure_ascii=False)
-    assert not any(term in encoded for term in ("电量", "电池", "CPU", "占用", "本机", "电脑", "带上电脑", spoken, "911"))
+    # 任意一段随机编号都可能包含 911。严格核对全量字段和两种编号，不对随机数据做子串匹配。
+    turn = UUID(hex=source["utterance_id"])
+    assert turn.version == 4 and turn.hex != measured.desk.session
+    assert source == {"kind": "phone_voice", "session": measured.desk.session, "brain_model": measured.desk.model,
+                      "utterance_id": turn.hex, "job": "web", "lookup": True, "query": topic}
 
 
 def test_missing_local_measurement_does_not_cancel_forecast(measured, monkeypatch):

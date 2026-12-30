@@ -68,9 +68,12 @@ class TaskCenter(QDialog):
         column.setSpacing(10)
         self.stage = QLabel('选择任务以查看进度')
         self.stage.setObjectName('sectionTitle')
+        self.activity = QLabel()
+        self.activity.setTextFormat(Qt.PlainText)
         self.metrics = QLabel()
         self.metrics.setObjectName('hint')
         column.addWidget(self.stage)
+        column.addWidget(self.activity)
         column.addWidget(self.metrics)
         self.detail = QPlainTextEdit()
         self.detail.setReadOnly(True)
@@ -78,7 +81,7 @@ class TaskCenter(QDialog):
         column.addWidget(self.detail, 1)
         row = QHBoxLayout()
         self.actions = {}
-        for title, action in [('暂停', 'pause'), ('继续', 'resume'), ('取消任务', 'cancel'),
+        for title, action in [('暂停', 'pause'), ('继续', 'resume'), ('取消任务…', 'cancel'),
                               ('补充资料', 'supplement'), ('核对操作', 'approve'), ('打开报告', 'report')]:
             button = QPushButton(title)
             button.clicked.connect(lambda checked=False, value=action: self.act(value))
@@ -178,8 +181,10 @@ class TaskCenter(QDialog):
         self.items.blockSignals(True)
         self.items.clear()
         for record in records:
-            item = QTreeWidgetItem([' '.join(record.get('request', '').split())[:100],
-                                    LABELS.get(record['status'], record['status'])])
+            title = ' '.join(record.get('request', '').split())[:100]
+            if record['status'] == 'running' and record.get('activity'):
+                title += '\n' + record['activity']
+            item = QTreeWidgetItem([title, LABELS.get(record['status'], record['status'])])
             item.setData(0, Qt.UserRole, record['task_id'])
             self.items.addTopLevelItem(item)
             if record['task_id'] == selected:
@@ -195,6 +200,9 @@ class TaskCenter(QDialog):
         """只呈现实际调用、检查点与交付结果，停用当前状态下不可执行的操作。"""
         record = self.records.get(self.selected(), {})
         status = record.get('status', '')
+        activity = record.get('activity', '') if status == 'running' else ''
+        self.activity.setText(activity)
+        self.activity.setVisible(bool(activity))
         active = status in {'running', 'queued', 'publishing'}
         resumable = status in {'paused', 'needs_input', 'failed'}
         report = bool(record.get('report'))
@@ -208,7 +216,9 @@ class TaskCenter(QDialog):
         self.actions['extend'].setEnabled(resumable)
         self.actions['delete'].setEnabled(status not in TASK_ACTIVE | {'queued'})
         self.actions['open'].setEnabled(report)
-        self.actions['export'].setEnabled(report and status in {'completed', 'partial'})
+        word = report and status in {'completed', 'partial'} and record.get('can_export_word') is True
+        self.actions['export'].setVisible(word)
+        self.actions['export'].setEnabled(word and not self.pending)
         if not record:
             self.detail.clear()
             self.metrics.clear()
@@ -220,7 +230,7 @@ class TaskCenter(QDialog):
         self.metrics.setText(f"阶段 {record.get('stage', 0)}　工具调用 {budget.get('used_calls', 0)}"
                              f"/{budget.get('calls', 0)}　已执行 {budget.get('used_seconds', 0):.0f} 秒")
         lines = [record['request']]
-        if record.get('message') and record.get('message') != record.get('answer'):
+        if not activity and record.get('message') and record.get('message') != record.get('answer'):
             lines += ['', record['message']]
         if record.get('action_request'):
             lines += ['', '待确认', record['action_request']['detail']]
@@ -324,6 +334,8 @@ class TaskCenter(QDialog):
             record = self.records[identifier]
             if action == 'supplement':
                 return self.supplement(identifier)
+            if action == 'cancel' and not self.confirm_cancel(record):
+                return
             if action == 'approve':
                 request = record.get('action_request')
                 if not request:
@@ -349,6 +361,23 @@ class TaskCenter(QDialog):
             self.dispatch_action(identifier, action)
         except Exception as error:
             self.message.setText(str(error))
+
+    def confirm_cancel(self, record):
+        """明确不可恢复的目标，默认保留。确认框打开期间任务列表仍可刷新。"""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle('取消这项任务？')
+        box.setTextFormat(Qt.PlainText)
+        box.setText(' '.join(record.get('request', '').split())[:80])
+        box.setInformativeText('取消后无法继续，已执行的操作不会撤回。')
+        cancel = box.addButton('取消任务', QMessageBox.DestructiveRole)
+        keep = box.addButton('保留任务', QMessageBox.RejectRole)
+        box.setDefaultButton(keep)
+        box.setEscapeButton(keep)
+        box.exec()
+        approved = box.clickedButton() is cancel
+        box.deleteLater()
+        return approved
 
     def confirm_action(self, request):
         """显示精确动作及窗口截图标记，避免用户只能凭坐标批准视觉候选。"""

@@ -37,7 +37,7 @@ def validate_criteria(criteria):
     return criteria
 
 
-def _tables(name, data):
+def artifact_tables(name, data):
     """只从待交付的实际字节回读，合计核对与结构检查使用相同的列和单元格。"""
     if name.casefold().endswith('.csv'):
         return {'数据': read_csv_artifact(data)}
@@ -66,7 +66,7 @@ def check_phone_totals(tools, answer):
             summaries.append((name, None))
             continue
         try:
-            summaries.extend((name, inspect_summary(table, tools.task)) for table in _tables(name, data).values())
+            summaries.extend((name, inspect_summary(table, tools.task)) for table in artifact_tables(name, data).values())
         except (AgentRefused, ValueError, KeyError, OSError, ET.ParseError, zipfile.BadZipFile):
             raise AgentRefused('表格无法回读，请修正草稿后再提交') from None
     if errors := _summary_errors(summaries, answer):
@@ -89,7 +89,7 @@ def validate_artifacts(tools):
         try:
             if name.casefold().endswith(('.xlsx', '.csv')):
                 is_csv = name.casefold().endswith('.csv')
-                tables = _tables(name, data)
+                tables = artifact_tables(name, data)
                 if not tables:
                     raise AgentRefused('表格没有工作表')
                 for title, table in tables.items():

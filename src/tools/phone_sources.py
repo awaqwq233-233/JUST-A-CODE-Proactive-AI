@@ -12,6 +12,7 @@ from urllib.parse import unquote_plus, urlencode, urlsplit
 
 from src.omni.phone_receipt import _COMMON_NAMES
 
+from . import phone_camera_specs
 from .phone_research import can_relay, safe_query
 from .search_query import normalized_query, weather_query
 from .web_search import (PageText, SearchCancelled, SearchError, WebSearchClient, check_search_cancelled,
@@ -162,6 +163,8 @@ def _plan(query):
     """天气、私人信息、图像识别和非公开动作不接入；机构只按完整主题选择固定入口。"""
     if not (safe_query(query) and can_relay(query)) or weather_query(query):
         return None
+    if url := phone_camera_specs.target_url(query):
+        return _Plan("camera", url, "机身重量")
     value = normalized_query(query).replace(" ", "")
     if not re.fullmatch(r"[\u4e00-\u9fff0-9]{2,60}", value):
         return None
@@ -205,6 +208,8 @@ def valid_article(index_url, url):
         return False
     if index_url == _VISIT:
         return url == _VISIT
+    if index_url == url and phone_camera_specs.valid_page(url):
+        return True
     if index_url == _WATER:
         return _article("water", url) == url
     route = _SCIENCE + "/search/index?search="
@@ -299,6 +304,52 @@ def _matches(plan, heading, page):
     return (article == _tight(heading) and plan.topic in article and plan.topic in body)
 
 
+def _document(url, final, raw, kind, source=""):
+    """固定来源用同一套响应、静态可见性、标题和编码检查。"""
+    if (final != url or kind.split(";", 1)[0].strip() != "text/html" or len(raw) > _MAX_BYTES
+            or not raw):
+        return None
+    if (charset := re.search(r'charset\s*=\s*["\x27]?([\w-]+)', kind, re.I)) and charset[1].lower() not in {
+            "utf8", "utf-8"}:
+        return None
+    page = _Page(source)
+    page.feed(raw.decode("utf-8", errors="strict"))
+    page.close()
+    if len(page.title_parts) != 1 or _DENIED.search(" ".join(page.title_parts) + " ".join(page.parts)[:200]):
+        return None
+    title = _tight(page.title_parts[0])
+    if source == "science" and not re.search("搜索|检索", title):
+        return None
+    if source == "water" and not (title.endswith("_北京市水务局") and _CASE.search(title)):
+        return None
+    return page
+
+
+def camera_document(url, final, raw, kind):
+    """搜索首读与按编号复读均只能取得同一国内产品型号的真实可见正文。"""
+    try:
+        page = _document(url, final, raw, kind)
+    except (UnicodeError, ValueError) as error:
+        raise SearchError("相机规格页编码无法核实") from error
+    if not page or not phone_camera_specs.matching_title(url, " ".join(page.title_parts)):
+        raise SearchError("产品页与相机型号不符")
+    return page
+
+
+def camera_result(url, page, stamp):
+    """由完整标题和一段连续原文生成可核验字段，不向模型交付整篇网页或相邻产品。"""
+    title = " ".join(page.title_parts)
+    content = " ".join(page.parts)
+    if not can_relay(title) or len(_tight(content).removeprefix(_tight(title))) < 40:
+        return None
+    field = phone_camera_specs.locate(url, title, content, truncated=page.size >= 20000)
+    if not field or not can_relay(field.source) or not can_relay(field.excerpt):
+        return None
+    body = dict(status="read", url=url, title=title, text=field.source, field_offset=field.start,
+                passages=[dict(id=1, text=field.source)], date_metadata=page.metadata, retrieved_at=stamp)
+    return dict(id=1, title=title, url=url, index_url=url, snippet="", page=body)
+
+
 async def _fetch(client, url, source, deadline, stop):
     """单跳只读、强制 HTTPS 和原始主机；页面改址、验证、不可见或错误响应一律不作证据。"""
     check_search_cancelled(stop)
@@ -308,23 +359,7 @@ async def _fetch(client, url, source, deadline, stop):
             return None
         final, raw, kind = await client._get(url, min(2.6, remaining), _MAX_BYTES, should_stop=stop, fixed=True)
         check_search_cancelled(stop)
-        if (final != url or kind.split(";", 1)[0].strip() != "text/html" or len(raw) > _MAX_BYTES
-                or not raw):
-            return None
-        if (charset := re.search(r'charset\s*=\s*["\x27]?([\w-]+)', kind, re.I)) and charset[1].lower() not in {
-                "utf8", "utf-8"}:
-            return None
-        page = _Page(source)
-        page.feed(raw.decode("utf-8", errors="strict"))
-        page.close()
-        if len(page.title_parts) != 1 or _DENIED.search(" ".join(page.title_parts) + " ".join(page.parts)[:200]):
-            return None
-        title = _tight(page.title_parts[0])
-        if source == "science" and not re.search("搜索|检索", title):
-            return None
-        if source == "water" and not (title.endswith("_北京市水务局") and _CASE.search(title)):
-            return None
-        return page
+        return _document(url, final, raw, kind, source)
     except SearchCancelled:
         raise
     except (SearchError, OSError, TimeoutError, UnicodeError, ValueError):
@@ -363,7 +398,7 @@ async def public_sources(client, query, *, authorized=False, should_stop=None, t
     # 调用方还会对整个补查加总超时。给取消慢页和打包已到达的正文留一点收尾时间。
     budget = min(timeout, 5., client.timeout)
     deadline = time.monotonic() + budget - min(.08, budget * .1)
-    if plan.source == "visit":
+    if plan.source in {"visit", "camera"}:
         choices = [(plan.entry, "")]
     else:
         index, = await _batch(client, [plan.entry], plan.source, deadline, should_stop)
@@ -377,7 +412,13 @@ async def public_sources(client, query, *, authorized=False, should_stop=None, t
     results = []
     for (url, heading), page in zip(choices, pages):
         check_search_cancelled(should_stop)
-        if not page or not valid_article(plan.entry, url) or not _matches(plan, heading, page):
+        if not page or not valid_article(plan.entry, url):
+            continue
+        if plan.source == "camera":
+            if result := camera_result(url, page, stamp):
+                results.append(result)
+            continue
+        if not _matches(plan, heading, page):
             continue
         content = " ".join(page.parts)
         excerpt = content[:3500]

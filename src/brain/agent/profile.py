@@ -1,7 +1,7 @@
 """固定 Harness 版本及 Qwen 的最小权限配置。"""
 from pathlib import Path
 
-from ..model_config import MODEL, CLOUD_MODELS, CONTEXT_LIMIT, harness_output_limit, REASONING_EFFORTS
+from ..model_config import MODEL, SMALL_MODEL, LOCAL_MODELS, CLOUD_MODELS, CONTEXT_LIMIT, harness_output_limit, REASONING_EFFORTS
 
 ROOT = Path(__file__).resolve().parents[3]
 VERSION = "0.2.1rc2"
@@ -12,8 +12,10 @@ def build_patch(context_length, endpoint="http://127.0.0.1:12345/v1", *, persona
                 plugin="plugin.mjs", model=MODEL):
     """只装入本次模型，云端也只允许 SDK 连接父进程的临时本机端口。"""
     bailian = model in CLOUD_MODELS
-    if not bailian and model != MODEL:
+    if not bailian and model not in LOCAL_MODELS:
         raise ValueError("不支持的大脑模型")
+    if model == SMALL_MODEL and plugin != "production_plugin.mjs":
+        raise ValueError("本机 9B 只用于工作台任务插件")
     provider = "jac-bailian" if bailian else "jac-local"
     disabled = ("llm-deepseek", "persistent-bash", "persistent-pwsh", "tool-fs",
                 "tool-working-directory", "terminal-bash", "terminal-pwsh", "pty",

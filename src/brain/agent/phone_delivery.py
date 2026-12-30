@@ -289,6 +289,28 @@ def needs_file(task):
     return bool(required_files(task))
 
 
+def output_brief(task, artifacts):
+    """将交付验收条件在写件前也告诉模型，恢复时按已落入草稿的格式更新。"""
+    needed = required_files(task)
+    if not needed:
+        return {}
+    current = {name[name.rfind("."):].casefold() for name in artifacts if "." in name}
+    brief = {"required_formats": sorted(needed), "missing_formats": sorted(needed - {"file"} - current)}
+    if ".pptx" in needed:
+        slides = requested_slide_count(task)
+        if slides:
+            brief["slides_including_cover"] = slides
+    return brief
+
+
+def first_table_name(task, name, artifacts, criteria):
+    """随身单表请求按已经约定的工作簿格式序列化原始单元格，不改名覆盖已有草稿或指定的文件。"""
+    if (artifacts or criteria.get("required_files") or not isinstance(name, str)
+            or not name.casefold().endswith(".csv") or required_files(task) != {".xlsx"}):
+        return name
+    return name[:-4] + ".xlsx"
+
+
 def missing_files(task, artifacts, *, formats=None):
     """按用户指定的输出验收，旧桌面工具可只检查其支持的文件格式。"""
     expected = required_files(task)

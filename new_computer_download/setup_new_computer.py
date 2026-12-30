@@ -112,7 +112,7 @@ def step_external_software(args):
     """说明固定后端和三个大脑选项，不下载模型或启动设备。"""
     hr("外部模型服务")
     log("感知与语音：按 backend.lock.json 配置仓库外固定版本模型，使用 start_m0_backend.py。")
-    log("Qwen4 大脑：工作台可选本地 LM Studio 35B、百炼 35B 或百炼 Max。")
+    log("工作台可选本地 LM Studio 35B 或 9B、百炼 35B 或百炼 Max。")
     log("参考音：voices/silverwalf_voice.wav，由 Gateway 原生语音输出使用。")
     return True
 
@@ -142,7 +142,7 @@ def step_m0(args):
         log(f"[dry-run] Python 3.11 创建独立环境: {m0_root}")
         log(f"[dry-run] 安装依赖: {requirements}; index={index}")
         step_ffmpeg(args)
-        log("[dry-run] 自检百炼实时语音、复刻音色模板和 Qwen4 三档模型，不读取密钥或发起连接。")
+        log("[dry-run] 自检百炼实时语音、复刻音色模板和四档任务模型，不读取密钥或发起连接。")
         log("[dry-run] 使用合成画面和静音自检手机开口选帧、连续取景、JPEG 编码、本机有声判断与手机词表，不打开设备。")
         log("[dry-run] 以模拟转写检查百炼手机发图、无字查同款、插话算术和续播控制。")
         log("[dry-run] 检查手机任务独立授权、画面转清单、中文 CSV 和 PPTX 回读，不运行真实任务。")
@@ -226,7 +226,7 @@ def step_m0(args):
          "from src.brain.lm_studio import LMStudioClient; from src.brain.task_runner import BrainTaskRunner; "
          "from src.brain.agent.production import JACBrainTaskRunner, HarnessBrain; "
          "from src.brain.agent.bailian import BailianServer; from src.brain.model_config import BRAIN_LABELS; "
-         "assert len(BRAIN_LABELS) == 3 and all(HarnessBrain(model=m).model == m for m in BRAIN_LABELS); "
+         "assert len(BRAIN_LABELS) == 4 and 'qwen3.5-9b' in BRAIN_LABELS and all(HarnessBrain(model=m).model == m for m in BRAIN_LABELS); "
          "from src.brain.agent.assistant import AssistantTaskRunner; "
          "from src.brain.agent.task_manager import TaskManager; import pypdf; "
          "from src.utils.config import Config; from src.omni.phone_plan import plan_turn; "

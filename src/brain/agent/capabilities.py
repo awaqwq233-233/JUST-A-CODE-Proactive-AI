@@ -26,9 +26,6 @@ class Capability:
 
 
 CAPABILITIES = (
-    Capability('read_wechat_history', '在精确会话消息区域有限向上翻页；pages为1–6，不保证完整历史或时间范围。默认复用快照，refresh为true才重新读取。',
-               {'chat': text_spec(), 'pages': {'type': 'integer'}, 'refresh': {'type': 'boolean'}},
-               'explicit_wechat_chat', 'read_ui', 'exact_chat_and_overlap'),
     Capability('find_source', '在资料中查找字面关键词，返回段落及可继续读取的偏移。',
                {'source': text_spec(), 'term': text_spec(), 'offset': {'type': 'integer'}}, 'authorized_sources', 'read', 'observed_offsets'),
     Capability('load_table', '读取CSV/TSV/JSON或Office表格，table为空时返回表名；仅一张表则直接载入。',
@@ -81,19 +78,6 @@ def add_table(tools, title, table, inputs, operation=None):
 
 def execute_extension(tools, name, args):
     """工具实现只引用已授权编号和固定操作；网页内容不可成为执行参数代码。"""
-    if name == 'read_wechat_history':
-        if re.search(r'从.{1,25}到|[0-9]{1,2}月[0-9]{1,2}日|昨天|今天|上周|本周|最近[0-9一二三四五六七八九十]+天', tools.task):
-            raise AgentRefused('当前微信时间标签未可靠关联每条消息，无法验收指定时间范围；请提供带时间的导出或改为有限页快照')
-        if not args['refresh']:
-            prior = next((key for key, value in tools.materials.sources.items()
-                          if value['provenance']['kind'] == 'wechat' and value['title'] == args['chat']), None)
-            if prior:
-                return tools._read(prior)
-        from src.tools.wechat import read_wechat
-        value = read_wechat(args['chat'], tools.task, tools.should_stop, pages=args['pages'])
-        identifier = tools.materials.add(value['chat'], json.dumps(value['messages'], ensure_ascii=False),
-            {'kind': 'wechat', 'scope': value['scope'], 'captured_at': value['captured_at'], 'complete_history': False})
-        return tools._read(identifier)
     if name == 'find_source':
         source = args['source']
         tools.materials.read(source)

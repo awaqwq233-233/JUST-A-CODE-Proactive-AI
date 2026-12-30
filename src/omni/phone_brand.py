@@ -3,10 +3,10 @@
 import asyncio
 import re
 
-from .dialogue import incomplete_transcript, request_body, spoken_clauses, visual_key
+from .dialogue import request_body, spoken_clauses, visual_key
 from .phone_context import reported_speech
 from .phone_dialogue import _item_subject, label_fields
-from .phone_item_request import item_request
+from .phone_item_request import incomplete_item, item_request
 from .phone_fallback import competing_brand_hint, similar_brand
 from .phone_evidence import searchable
 from .phone_labels import LabelReading
@@ -31,7 +31,7 @@ _GOODS = re.compile(r"logo|标志|商标|东西|商品|物品|产品|衣服|衣�
 
 def brand_question(text):
     """完整验证单目标品牌问句。仅复用型号语法作边界判断，替换后的内容从不派发或传到检索服务。"""
-    if incomplete_transcript(text) or not 3 <= len(text) <= 90 or reported_speech(text) or _REJECT.search(text):
+    if incomplete_item(text) or not 3 <= len(text) <= 90 or reported_speech(text) or _REJECT.search(text):
         return False
     key = re.sub(r"logo(?=是(?:什么|啥|哪个)(?:品牌|牌子))", "标志", visual_key(text))
     if _REJECT.search(key) or _ADDRESS.match(key):
@@ -57,6 +57,44 @@ def brand_question(text):
         from .phone_receipt import everyday_object
         return bool(_GOODS.fullmatch(goods[1]) or everyday_object(goods[1]))
     return False
+
+
+class BrandFocus(str):
+    """本机只读追问的固定物名。打断后沿用原答复的有效期，不为追问签发新的检索许可。"""
+
+    def __new__(cls, subject, clip):
+        """传给本机识图的只有词表短语，许可检查保留在客户端。"""
+        value = super().__new__(cls, subject)
+        value.current = clip.current
+        return value
+
+
+def brand_focus(history):
+    """从已播完的同一物品提取位置、颜色和单一名称，不能把原答复中的自由文本填进提示。"""
+    from .phone_dialogue import _brand_noun
+    clip = history.latest
+    if not clip or not clip.current() or history.index is None:
+        return None
+    facts = history.index.recent_subject(clip, clip.caption)
+    if not facts:
+        return None
+    names, side, color = facts
+    # “黑盒子”是外观线索。只有原答复实际认出了具体器件，才用它消解盒、盒子这样的泛称。
+    observed = _brand_noun(clip.caption, "")
+    if observed and observed in names and observed not in {"盒", "盒子", "箱", "箱子"}:
+        names = names - {"盒", "盒子", "箱", "箱子"}
+    names = {name for name in names if not any(name != other and name in other for other in names)}
+    if len(names) != 1:
+        return None
+    noun, = names
+    direction = {"左": "左边", "右": "右边", "上": "上方", "下": "下方", "中间": "中间"}.get(side, "")
+    if side and not direction:
+        return None
+    target = direction + (color + "色" if color else "") + noun
+    for phrase in (target + "上的品牌标识", target + "的品牌", target):
+        if len(phrase.encode("utf-8")) <= 48:
+            return BrandFocus(phrase, clip)
+    return None
 
 
 def _shared_brand(value, kind):

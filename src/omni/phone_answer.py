@@ -3,7 +3,8 @@
 import re
 
 from .dialogue import visual_key
-from .phone_measurement import asks_for_total, compound, evidence_for
+from .phone_inventory import count_hint
+from .phone_measurement import ITEM_UNITS, asks_for_total, compound, evidence_for
 
 
 _USE = re.compile(r"用途|用处|有什么用|用来|干什么用|做什么用|用在|拿来|如何使用|怎么使用|怎么用|有什么作用|用法|用来干嘛|"
@@ -29,6 +30,8 @@ def visual_prompt(question, *, retry=False):
             instruction = "逐项简答能看到的部分再说缺的依据"
         if len(question + instruction) > 64:
             instruction = "只回答直接可见的证据"
+    elif hint := count_hint(question):
+        instruction = hint
     elif compound(question):
         instruction = "逐项回答先讲所见再说没标明的部分"
     elif _SKIP.search(question):
@@ -57,7 +60,7 @@ def refine_answer(question, sentence, raw):
         remaining = raw.strip()[len(sentence):].strip()
         combined = sentence
         # 一句可能回答数量，下一句讲位置，最后一句才讲用途。最多接回用户问过的三项。
-        many = len(re.findall(r"多少|几[个只台张支]|有几|分别|什么|哪里|在哪|哪个|怎么|为何|是否", question)) >= 3
+        many = len(re.findall(rf"多少|几[{ITEM_UNITS}]|有几|分别|什么|啥|哪里|在哪|哪个|怎么|为何|是否", question)) >= 3
         for part in re.split(r"(?<=[。！？!?])|(?<=\.)\s+", remaining, maxsplit=2)[:2 if many else 1]:
             following = part.strip()
             if len(combined + following) > 85:
@@ -73,6 +76,9 @@ def refine_answer(question, sentence, raw):
             return combined, False
     if _SKIP.search(question):
         return sentence, False
+    if count_hint(question) and not re.search(r"干[什么嘛]|用处|用途|作用|做什么用|怎么用|有什么用", question):
+        # “用来坐的家具上有几个垫子”里的功能只是限定，不能追问用途而丢掉件数。
+        return sentence, bool(_WEAK.search(sentence) and len(sentence) <= 18)
     wanted = _USE_ANSWER if _USE.search(question) else _MATERIAL_ANSWER if _MATERIAL.search(question) else None
     if wanted and not wanted.search(sentence):
         remaining = raw.strip().removeprefix(sentence).strip()

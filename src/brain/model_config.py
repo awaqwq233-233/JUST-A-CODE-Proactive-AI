@@ -3,10 +3,12 @@ import os
 import re
 
 MODEL = "qwen/qwen4-35b-a3b"
+SMALL_MODEL = "qwen3.5-9b"
+LOCAL_MODELS = (MODEL, SMALL_MODEL)
 BAILIAN_35B = "qwen4-35b-a3b"
 BAILIAN_MAX = "qwen4-max"
 CLOUD_MODELS = (BAILIAN_35B, BAILIAN_MAX)
-BRAIN_LABELS = {MODEL: "本地 35B", BAILIAN_35B: "云端 35B", BAILIAN_MAX: "云端 Max"}
+BRAIN_LABELS = {MODEL: "本地 35B", BAILIAN_35B: "云端 35B", BAILIAN_MAX: "云端 Max", SMALL_MODEL: "本地 9B"}
 CONTEXT_LIMIT = 15000
 REASONING_EFFORTS = {"off": "none", "low": "low", "high": "high", "xhigh": "xhigh"}
 
@@ -18,8 +20,10 @@ def local_endpoint(url):
     return bool(address and 1 <= int(address.group(1) or "80") <= 65535)
 
 
-def reasoning_effort():
-    """读取 J.A.C. 思考档位，拼写有误时明确报错。"""
+def reasoning_effort(model=MODEL):
+    """9B 的任务模式只用实测支持的 off。其余模型继续使用工作站设置。"""
+    if model == SMALL_MODEL:
+        return "off"
     effort = os.environ.get("JAC_BRAIN_REASONING_EFFORT", "high")
     if effort not in REASONING_EFFORTS:
         raise ValueError("JAC_BRAIN_REASONING_EFFORT 可选 off、low、high、xhigh")

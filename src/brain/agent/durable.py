@@ -17,7 +17,7 @@ from .profile import MODEL
 from .routing import cloud_reason
 from .runner import CACHE, serial_task
 from .task_store import digest, check_brain_inputs
-from ..model_config import CLOUD_MODELS, BRAIN_LABELS
+from ..model_config import CLOUD_MODELS, LOCAL_MODELS, BRAIN_LABELS
 from .action_tools import NAMES, VOLATILE, RECOVERY, ApprovalRequired, ActionUncertain, action_schemas, execute_action
 from .action_policy import VERSION, LEGACY, scope
 from src.tools.web_search import SearchError
@@ -139,15 +139,15 @@ class DurableTools(AssistantTools):
                     spec['function']['parameters']['required'].remove('citations')
         specs += action_schemas(self.record)
         if self.record.get('brain_model') in CLOUD_MODELS:
-            specs = [s for s in specs if s['function']['name'] not in {'read_wechat', 'read_wechat_history'}]
+            specs = [s for s in specs if s['function']['name'] != 'read_wechat']
         if self.phone:
-            from .phone_jobs import requested_chats, required_files
+            from .phone_jobs import free_creation, requested_chats, required_files
             # 今日时间、电量等由单独只读路径取得。公开检索不能读到任何本机状态或私有会话。
             hidden = {'system_state'}
             if self.web_calls >= 3:
                 hidden.add('web_search')
             if self.allow_web or self.record.get('source', {}).get('view_fact') or not requested_chats(self.task):
-                hidden.update({'read_wechat', 'read_wechat_history'})
+                hidden.add('read_wechat')
             specs = [s for s in specs if s['function']['name'] not in hidden]
             if self.allow_web:
                 finish = next(s for s in specs if s['function']['name'] == 'finish')
@@ -167,7 +167,10 @@ class DurableTools(AssistantTools):
                             page['parameters']['properties'] = properties
                             properties['source']['enum'] = list(groups)
                             properties['result_id']['enum'] = sorted(numbers)
-            if self.record['source']['job'] == 'web':
+            if free_creation(self):
+                writer = 'write_presentation' if '.pptx' in required_files(self.task) else 'write_document'
+                specs = [s for s in specs if s['function']['name'] in {'finish', writer, 'validate_result'}]
+            elif self.record['source']['job'] == 'web':
                 specs = [s for s in specs if s['function']['name'] in
                          {'finish', 'read_source', 'find_source', 'web_search', 'read_web_page', 'calculate'}]
             elif required_files(self.task) == {'.pptx'} and not scope(self.record):
@@ -241,7 +244,7 @@ class DurableTools(AssistantTools):
         if cached and name == 'read_artifact' and args['name'] not in cached.get('artifacts', {}):
             # 旧检查点的分页结果没有关联草稿版本。只能重新读取本任务当前的内存产物。
             cached = None
-        if cached and name not in VOLATILE and name not in {'finish', 'plan_task', 'validate_result', 'read_wechat_history'} and all(
+        if cached and name not in VOLATILE and name not in {'finish', 'plan_task', 'validate_result'} and all(
                 key in self.artifacts and hashlib.sha256(self.artifacts[key]).hexdigest() == value
                 for key, value in cached.get('artifacts', {}).items()):
             self.save()
@@ -352,14 +355,21 @@ class DurableTools(AssistantTools):
             if name == 'web_search':
                 return phone_jobs.search(self, args['query'])
             if name == 'finish':
-                phone_jobs.validate(self, args)
+                args = phone_jobs.finish_arguments(self, args)
         if name == 'finish' and scope(self.record) and not self.materials.inventory():
             args = {**args, 'citations': ''}
         if name == 'write_table':
             from .office_output import table_artifact
-            data, extension = table_artifact(args['name'], json.loads(args['rows_json']))
-            result = self._stage(args['name'], data, extension)
-            self.record.setdefault('artifact_sources', {}).pop(args['name'], None)
+            target = args['name']
+            rows = json.loads(args['rows_json'])
+            if self.phone and not scope(self.record) and self.record['source']['job'] == 'assistant':
+                from .phone_delivery import first_table_name
+                from .summary_checks import price_footer
+                target = first_table_name(self.task, target, self.artifacts, self.record['acceptance'])
+                rows = price_footer(self.task, rows, self.record['acceptance'])
+            data, extension = table_artifact(target, rows)
+            result = self._stage(target, data, extension)
+            self.record.setdefault('artifact_sources', {}).pop(target, None)
             return result
         if name == 'finish' and args['status'] == 'completed':
             from .verification import validate_artifacts
@@ -374,6 +384,10 @@ class DurableTools(AssistantTools):
         recent = [{'name': entry['name'], 'status': entry['status'],
                    'output': entry.get('output', '')[:600]} for entry in self.trace[-3:]]
         restart = {}
+        if self.phone and self.record['source']['job'] == 'assistant' and not scope(self.record):
+            from .phone_delivery import output_brief
+            if brief := output_brief(self.task, self.artifacts):
+                restart['delivery'] = brief
         if self.phone and self.allow_web:
             from .phone_references import search_progress
             restart['public_research'] = search_progress(self)
@@ -510,6 +524,11 @@ class DurableTaskRunner:
                     from .production import HarnessBrain, StageContextFull, check_installation
                     brain = HarnessBrain(self.brain_config()[1], model=model) if self.brain_config else self.runner.brain
                     if isinstance(brain, HarnessBrain):
+                        # 未接工作台的本地执行器也可能恢复另一档创建的记录。绝不借当前默认模型执行旧委托。
+                        if brain.model != model:
+                            if brain.model not in LOCAL_MODELS or model not in LOCAL_MODELS:
+                                raise AgentRefused("任务大脑与已授权的执行器不一致")
+                            brain = HarnessBrain(brain.base_url, model=model)
                         try:
                             check_installation()
                         except Exception:
@@ -524,9 +543,9 @@ class DurableTaskRunner:
                     brain.current_call, brain.runtime = None, None
                     tools.call_identity = lambda: getattr(brain, 'current_call', None)
                     try:
-                        brain._run(tools.context(), PERSONA + '长任务可跨阶段。已有计划请直接执行下一步，仅在计划改变时保存。'
-                                   '遇到失败修正参数或换一种已授权方法；不重复无进展调用。'
-                                   + (phone_jobs.PROMPT if tools.phone else ''),
+                        general = (PERSONA + '长任务可跨阶段。已有计划请直接执行下一步，仅在计划改变时保存。'
+                                   '遇到失败修正参数或换一种已授权方法；不重复无进展调用。')
+                        brain._run(tools.context(), phone_jobs.instructions(tools, general) if tools.phone else general,
                                    tools.schemas(), tools.execute, should_stop,
                                    min(180, max(1, record['budget']['seconds'] - tools.base_seconds)), 12,
                                    domain='assistant', stop_tool='finish')
@@ -543,7 +562,7 @@ class DurableTaskRunner:
                             raise TaskPause('百炼任务已暂停，' + str(error)[:240]) from error
                         if tools.unchanged_calls >= 3:
                             raise TaskPause('连续三次仅重复已有结果或计划，任务已暂停') from error
-                        if (isinstance(error, StageContextFull) and tools.phone and model == MODEL
+                        if (isinstance(error, StageContextFull) and tools.phone and model in LOCAL_MODELS
                                 and not scope(record) and tools.finished is None and not references
                                 and progress_fingerprint(tools) != old_progress
                                 and record.get('context_rollovers', 0) < _rollover_limit(tools)):

@@ -80,6 +80,78 @@ def temporary_tools(tmp_path, task, files=None):
     return DurableTools(record, store, None)
 
 
+def test_phone_inventory_default_workbook_is_staged_from_cells(lab):
+    """模型漏选默认格式时直接从原始行写出工作簿，回执、重试和发布均引用真实文件。"""
+    def deliver(prompt, execute, should_stop):
+        """复现实际观察正确却按 CSV 写入的情况，同时核对同一调用无副作用重试。"""
+        assert prompt["delivery"] == {"required_formats": [".xlsx"], "missing_formats": [".xlsx"]}
+        request = {"name": "工具清单.csv", "rows_json": '[["工具","数量"],["螺丝刀",3],["扳手",1]]'}
+        receipt = json.loads(execute("write_table", request))
+        assert receipt["name"] == "工具清单.xlsx" and receipt["published"] is False
+        assert json.loads(execute("write_table", request)) == receipt
+        assert json.loads(execute("finish", {"status": "completed", "answer": "三把螺丝刀和一把扳手。",
+                                             "citations": "V1"}))["status"] == "staged"
+
+    lab.effect = deliver
+    assert lab.issue("帮我把画面里的所有工具和数量整理成表格。", evidence="螺丝刀三件套、扳手一件，合计四件。").status == "queued"
+    record = lab.wait("completed")
+    result = Path(record["report"]).with_name("工具清单.xlsx")
+    assert not result.with_suffix(".csv").exists()
+    assert office_tables(result.read_bytes(), ".xlsx")["结果"] == [["工具", "数量"], ["螺丝刀", 3], ["扳手", 1]]
+    assert not lab.queries
+
+
+@pytest.mark.parametrize("task", ["制作一份 CSV", "制作一份 CSV 和 Excel", "制作一份清单"])
+def test_explicit_or_open_format_does_not_redirect_csv(tmp_path, task):
+    """开放文件请求、指定 CSV 和双格式分别保留本来格式。"""
+    tools = temporary_tools(tmp_path, task)
+    receipt = json.loads(tools.execute("write_table", {"name": "原样.CSV", "rows_json": '[["数量"],[1]]'}))
+    assert receipt["name"] == "原样.CSV"
+    assert read_csv_artifact(tools.artifacts["原样.CSV"])["rows"] == [["1"]]
+
+
+def test_default_workbook_does_not_hide_bad_names_or_replace_existing_drafts(tmp_path):
+    """保留文件名、草稿覆盖和用户多输出约束。"""
+    tools = temporary_tools(tmp_path, "请生成一张表格")
+    request = {"name": "清单.csv", "rows_json": '[["数量"],[1]]'}
+    assert "error" in json.loads(tools.execute("write_table", dict(request, name="../清单.csv")))
+    tools.record["acceptance"] = {"required_files": ["清单.csv"]}
+    assert json.loads(tools.execute("write_table", request))["name"] == "清单.csv"
+    data = tools.artifacts["清单.csv"]
+    tools.record["acceptance"] = {}
+    assert json.loads(tools.execute("write_table", dict(request, name="另存.csv")))["name"] == "另存.csv"
+    assert tools.artifacts["清单.csv"] == data
+    assert ".xlsx" in json.loads(tools.context())["delivery"]["missing_formats"]
+
+
+def test_new_document_is_never_its_own_source(tmp_path):
+    """从零创作可以交付，草稿自身的文件名不能登记成证据或冒充别处的真实资料。"""
+    tools = temporary_tools(tmp_path, "做一份两页的读书会演示文稿")
+    assert json.loads(tools.context())["delivery"]["slides_including_cover"] == 2
+    slides = [{"title": title, "points": ["每人分享一个在书中印象最深的瞬间"]} for title in ["读书会", "讨论"]]
+    tools.execute("write_presentation", {"name": "读书会.pptx", "slides_json": json.dumps(slides)})
+    finish = {"status": "completed", "answer": "两页演示文稿已生成。", "citations": "读书会.pptx"}
+    for wrong in ("外部材料.pptx", "V1", "读书会.pptx,其他材料"):
+        assert "error" in json.loads(tools.execute("finish", dict(finish, citations=wrong)))
+    assert json.loads(tools.execute("finish", finish))["status"] == "staged"
+    assert tools.finished["citations"] == [] and tools.finished["status"] == "completed"
+    assert tools.trace[-1]["arguments"]["citations"] == "读书会.pptx"
+
+
+def test_requested_source_cannot_be_replaced_with_output_name(tmp_path):
+    """一旦有真实资料，要求读过再引用，不能把输出文件当输入。"""
+    source = tmp_path / "资料.txt"
+    source.write_text("准备一本诗集。", encoding="utf-8")
+    tools = temporary_tools(tmp_path, "请根据附件生成 Word 文档", [str(source)])
+    tools.execute("read_source", {"source": "F1", "offset": 0})
+    tools.execute("write_document", {"name": "简报.docx", "title": "读书会", "paragraphs_json": '["选择一本诗集。"]'})
+    finish = {"status": "completed", "answer": "已整理。", "citations": "简报.docx"}
+    assert "error" in json.loads(tools.execute("finish", finish))
+    assert tools.finished is None
+    assert json.loads(tools.execute("finish", dict(finish, citations="F1")))["status"] == "staged"
+    assert tools.finished["citations"] == ["F1"]
+
+
 def test_phone_observation_produces_the_requested_csv(lab):
     """一次完整手机任务经过视觉观察、受理、写表、验收与发布，使用合成语音文本和模拟大脑。"""
     assert plan_turn("把眼前的物品列成一份清单").view

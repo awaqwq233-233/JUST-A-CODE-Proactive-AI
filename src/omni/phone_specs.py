@@ -153,6 +153,20 @@ def eligible(model: str, question: str) -> bool:
     return _target(model, question) is not None
 
 
+def part_name(text):
+    """只把完整部件别名还原成词表内的规范名称，不允许从带修饰和动作的短语里截词。"""
+    match = _PART.fullmatch(text) if type(text) is str and len(text) <= 12 else None
+    return match.lastgroup if match else ""
+
+
+def matches_part(part, text):
+    """追问指定部件时，同图的外观判断也不能借另一个部件的材质来回答。"""
+    if (not isinstance(text, str) or not text or part not in _PARTS
+            or re.search("保护壳|手机壳|保护套|镜头|摄像头|屏幕|电池|表带|按钮|按键|摇杆|底座|贴膜", text)):
+        return False
+    return all(match.lastgroup == part for match in _PART.finditer(text))
+
+
 class _Fields(PageText):
     """复用只读网页的隐藏区和深度限制，仅收录完整的标题、段落和规格字段。"""
 
@@ -402,12 +416,52 @@ async def _read(key, client, seconds, should_stop):
         return stamp, records
 
 
+def _issue(model, target, page):
+    """同一型号的目录记录只能签出指定部件。缓存和新下载的字段共用原文及有效期校验。"""
+    key, name, part = target
+    stamp, records = page
+    ident = name if key in {"phone", "watch"} else ""
+    if record := records.get((ident, part)):
+        answer, source = record
+        spec = Spec(model, part, answer, source, _BOOKS[key].url, stamp)
+        with _LOCK:
+            if len(_ISSUED) >= 128:
+                _ISSUED.pop(next(iter(_ISSUED)))
+            _ISSUED[spec] = time.monotonic() + 600, _snapshot(spec)
+        return spec
+    return None
+
+
+def related_name(model, question):
+    """仅返回同一目录中相关且能作为独立部件读出的规范字段名。"""
+    target = _target(model, question)
+    if not target:
+        return ""
+    key, _, part = target
+    nearby = {"边框": "机身", "后盖": "机身", "表背": "表壳", "外壳": "握把",
+              "耳垫": "耳罩", "耳罩": "耳垫"}.get(part)
+    return nearby if nearby in _BOOKS[key].parts else ""
+
+
+def related(model, question):
+    """只从刚读取的同型号官方页找相关部件，绝不把一体式机身推断成某种独立边框材料。"""
+    nearby = related_name(model, question)
+    if not nearby:
+        return None
+    key, name, _ = _target(model, question)
+    with _LOCK:
+        page = _CACHE.get(key)
+        if not page or page[0] <= time.monotonic():
+            return None
+    return _issue(model, (key, name, nearby), page[1:])
+
+
 async def lookup(model: str, question: str, *, should_stop=None, timeout=3.0, client=None) -> Spec | None:
     """核对一次单部件问题。总预算包括等锁、DNS、网络和解析。外部协程取消原样传播。"""
     target = _target(model, question)
     if not target or type(timeout) not in (int, float) or not 0 < timeout <= 60:
         return None
-    key, name, part = target
+    key = target[0]
     seconds = min(float(timeout), 5.0)
     pending = None
     try:
@@ -419,16 +473,7 @@ async def lookup(model: str, question: str, *, should_stop=None, timeout=3.0, cl
                 check_search_cancelled(should_stop)
             page = await pending
             if page:
-                stamp, records = page
-                ident = name if key in {"phone", "watch"} else ""
-                if record := records.get((ident, part)):
-                    answer, source = record
-                    spec = Spec(model, part, answer, source, _BOOKS[key].url, stamp)
-                    with _LOCK:
-                        if len(_ISSUED) >= 128:
-                            _ISSUED.pop(next(iter(_ISSUED)))
-                        _ISSUED[spec] = time.monotonic() + 600, _snapshot(spec)
-                    return spec
+                return _issue(model, target, page)
     except (TimeoutError, OSError, SearchError, ValueError):
         return None
     finally:

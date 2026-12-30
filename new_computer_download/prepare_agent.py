@@ -28,14 +28,19 @@ def verify_plugin(lock):
             raise RuntimeError("Agent 插件与 agent.lock.json 不一致")
 
 
-def build_wechat_reader():
-    """使用苹果本机 SDK 构建只读微信适配器，摘要匹配时复用，不下载第三方代码。"""
+def wechat_reader_files():
+    """安装与独立自检使用同一份原生适配器源码摘要，避免旧程序继续通过自检。"""
     source = ROOT / "src/tools/wechat_reader.swift"
     bundle = CACHE / "native/JACWeChatReader.app"
     target = bundle / "Contents/MacOS/wechat-reader"
     marker = CACHE / "native/wechat-reader.sha256"
-    digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    if target.is_file() and marker.is_file() and marker.read_text().strip() == digest:
+    return source, bundle, target, marker, hashlib.sha256(source.read_bytes()).hexdigest()
+
+
+def build_wechat_reader():
+    """使用苹果本机 SDK 构建只读微信适配器，摘要匹配时复用，不下载第三方代码。"""
+    source, bundle, target, marker, digest = wechat_reader_files()
+    if target.is_file() and marker.is_file() and marker.read_text(encoding="utf-8").strip() == digest:
         verified = subprocess.run(["codesign", "--verify", "--deep", "--strict", str(bundle)], capture_output=True, timeout=10)
         if verified.returncode == 0:
             return
@@ -58,6 +63,9 @@ def build_wechat_reader():
 
 def self_test():
     """在隔离 home 检查版本及实际插件加载，不请求模型、不执行文件工具。"""
+    _, _, native, marker, digest = wechat_reader_files()
+    if not native.is_file() or not marker.is_file() or marker.read_text(encoding="utf-8").strip() != digest:
+        raise RuntimeError('微信适配器尚未构建或已过期，请运行安装器 --only agent')
     sys.path.insert(0, str(ROOT))
     from deepseek_harness import DeepSeekHarness
     from src.brain.model_config import CONTEXT_LIMIT, harness_output_limit, reasoning_effort
@@ -65,9 +73,6 @@ def self_test():
     from src.brain.agent.worker import ShutdownAck
     lock = json.loads(LOCK.read_text(encoding="utf-8"))
     verify_plugin(lock)
-    native = CACHE / 'native/JACWeChatReader.app/Contents/MacOS/wechat-reader'
-    if not native.is_file():
-        raise RuntimeError('微信适配器尚未构建')
     capabilities = json.loads(subprocess.check_output([str(native), '--check'], timeout=5))
     if capabilities.get('platform') != 'macos':
         raise RuntimeError('微信适配器平台检查失败')

@@ -7,7 +7,7 @@ import time
 from .dialogue import (abandoned_topic, greeting_answer, incomplete_transcript, playback_stop, request_body, spoken_clauses,
                        visual_key, visual_question_key)
 from .phone_context import conversational_turn, question_key, reported_speech, view_question
-from .phone_item_request import assistant_identity, item_request, unmarked
+from .phone_item_request import assistant_identity, incomplete_item, item_request, unmarked
 from .phone_products import BRANDS, FAMILIES, FEATURES, TYPES, framed_item
 from .phone_target import DEPTH_POSITION, normalize_target, target_position
 
@@ -296,7 +296,7 @@ def _item_subject(key):
 
 def label_fields(text):
     """只认独立的型号、代际及命名配色追问，目测颜色和一般知识问句另走普通对话。"""
-    if incomplete_transcript(text):
+    if incomplete_item(text):
         return ()
     parts = spoken_clauses(text)
     key = "".join(parts)
@@ -765,11 +765,14 @@ class PhoneGuard(threading.Event):
         self.number_clips = ()
         self.number_prefix = None
         self.answer_copy = self.replay_copy = None
+        self.model_receipt = self.repeat_model = None
         self.number_replayed = 0
         self.product_kind = ""
         self.product_position = ""
         self.product_question = None
         self.product_spec = None
+        self.product_followup = None
+        self.catalog_at_opening = False
         self.product_detail = ""
         self.product_speech = ""
         self.brand_requested = self.brand_inflight = False

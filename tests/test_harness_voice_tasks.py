@@ -13,6 +13,7 @@ import pytest
 from src.brain.agent import production
 from src.brain.agent.production import AgentUnavailable, HarnessBrain, JACBrainTaskRunner, VoiceToolBoundary
 from src.brain.agent.profile import ROOT, MODEL
+from src.brain.model_config import LOCAL_MODELS, SMALL_MODEL
 from src.brain.lm_studio import BrainError, BrainCancelled
 from src.omni.gateway_client import GatewayCallbacks
 from src.omni.task_pipeline import TaskPipeline, Utterance
@@ -54,7 +55,7 @@ def model_server(mode="normal", final="bo s s，电池电量为 80%。"):
                 finish = "length"
             if mode == "reasoning":
                 delta = {"reasoning_content": "不允许的思考"}
-            chunks = [{"id": "mock", "object": "chat.completion.chunk", "model": MODEL,
+            chunks = [{"id": "mock", "object": "chat.completion.chunk", "model": body.get("model", MODEL),
                        "choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
                       {"id": "mock", "object": "chat.completion.chunk", "model": MODEL,
                        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
@@ -358,19 +359,21 @@ def test_boundary_deduplicates_exact_call_and_rejects_changed_args(tmp_path):
         boundary.execute(request)
 
 
-def test_default_pipeline_uses_harness_and_invalidates_late_result(installed, tmp_path, monkeypatch):
+@pytest.mark.parametrize("selected", LOCAL_MODELS)
+def test_default_pipeline_uses_harness_and_invalidates_late_result(installed, tmp_path, monkeypatch, selected):
     """默认生产构造路径不用旧大脑；重连取消等待，不发布旧报告或播报。"""
     executor, events, speech = Executor(), [], []
     original = production.JACBrainTaskRunner
     monkeypatch.setattr("src.brain.llm.LocalBrain", lambda *a, **k: pytest.fail("不能回落旧执行器"))
     with model_server("slow") as (url, requests):
-        def factory(base_url):
+        def factory(base_url, *, model):
             """仅替换系统动作与容量读取，仍让管线走默认 JACBrain 构造分支。"""
-            return original(brain=HarnessBrain(base_url, lambda: 15000), output_dir=tmp_path, local_executor=executor)
+            return original(brain=HarnessBrain(base_url, lambda: 15000, model=model), output_dir=tmp_path, local_executor=executor)
         monkeypatch.setattr(production, "JACBrainTaskRunner", factory)
         callbacks = GatewayCallbacks()
         callbacks.on_task_event = lambda state, detail: events.append((state, detail))
         pipeline = TaskPipeline(callbacks, brain_url=url, decoder_factory=lambda path: SimpleNamespace())
+        pipeline.brain_model = selected
         pipeline.on_result_speech = lambda *args: speech.append(args)
         pipeline.begin_session()
         thread = threading.Thread(target=pipeline._task_loop)
@@ -381,7 +384,9 @@ def test_default_pipeline_uses_harness_and_invalidates_late_result(installed, tm
             end = time.monotonic()+3
             while not requests and time.monotonic() < end:
                 time.sleep(.01)
-            assert requests
+            assert requests and requests[0]["model"] == selected
+            if selected == SMALL_MODEL:
+                assert requests[0]["reasoning_effort"] == "none"
             pipeline.invalidate()
             pipeline.begin_session()
             pipeline.stopped.set()
