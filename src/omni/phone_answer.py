@@ -21,8 +21,27 @@ def visual_prompt(question, *, retry=False):
     """在锁定的本地协议字符预算内，强调提问的具体属性；长度不够时保留完整原问。"""
     if not question:
         return question
+    from .phone_fit import wants_fit
+    from .phone_view_only import PRINTED_IDENTITY
+    from .phone_board import board_key
+    from .phone_sharing import package_question
+    from .phone_offers import offer_question
+    if question == PRINTED_IDENTITY:
+        return question
     instruction = ""
-    if rule := evidence_for(question):
+    if offer_question(question):
+        instruction = "只选问到的两件按图片优惠规则算折后总价"
+    elif package_question(question):
+        instruction = "按包装印的品名包数及每包数量算每份只说标注"
+    elif board_key(question):
+        instruction = ("只按该日的最后接单时间计算分钟差" if "单" in question
+                       else "按目的地找出到达后第一班读出同行时刻和号码")
+    elif wants_fit(question):
+        if retry:
+            # 空间宽度已保留在本轮原问。复读时不在模型提示里泄漏可供照搬的数字。
+            return "图中物品底部占地的横向跨度是多少请只读底边的宽度数值和单位保留小数"
+        instruction = "先读底部横向占地宽度和单位与空间比较再判定"
+    elif rule := evidence_for(question):
         instruction = rule.prompt + ("没有就说看到的标记和缺哪项" if retry else "")
         if rule.topic in {"容量", "重量"} and asks_for_total(question):
             instruction = "请读出有几份以及每份的数值和单位"
@@ -33,7 +52,7 @@ def visual_prompt(question, *, retry=False):
     elif hint := count_hint(question):
         instruction = hint
     elif compound(question):
-        instruction = "逐项回答先讲所见再说没标明的部分"
+        instruction = "逐项定位对应的物品和细节按原问顺序简答" if not retry else "分清不同物件只说每一问的结论"
     elif _SKIP.search(question):
         return question
     elif _USE.search(question):
@@ -54,6 +73,16 @@ def visual_prompt(question, *, retry=False):
 
 def refine_answer(question, sentence, raw):
     """识别只给物品名的用途或材质答案。先尝试取回已生成的第二句，再按需申请一次复查。"""
+    from .phone_view_only import PRINTED_IDENTITY
+    if question == PRINTED_IDENTITY:
+        # 只保留品牌与产品代号，后置的序列号、设备编号等不能作为型号一起播出。
+        fields = re.split(r"序列号|串号|设备编号|验证码|密码|条码|条形码|\b(?:imei|s/?n|serial)\b|电源输入|输入电压",
+                          raw, maxsplit=1, flags=re.I)[0]
+        fields = re.sub(r"(?:[。；;，, ]+(?:还有|以及|和)?|还有|以及)$", "", fields.rstrip())
+        if (not fields or _ACTION.search(fields) or len(fields) > 80
+                or re.search(r"隐私|账号|身份证|地址|电话|住址|联系人|[0-9]{8,}", fields)):
+            return "还没读到品牌和型号。", True
+        return fields.rstrip("。.") + "。", not bool(re.search("型号|机型|代号", fields) or re.search(r"[A-Za-z][A-Za-z0-9-]*\d", fields))
     if not question or _ACTION.search(raw):
         return sentence, False
     if compound(question) and raw.strip().startswith(sentence):
@@ -61,7 +90,12 @@ def refine_answer(question, sentence, raw):
         combined = sentence
         # 一句可能回答数量，下一句讲位置，最后一句才讲用途。最多接回用户问过的三项。
         many = len(re.findall(rf"多少|几[{ITEM_UNITS}]|有几|分别|什么|啥|哪里|在哪|哪个|怎么|为何|是否", question)) >= 3
-        for part in re.split(r"(?<=[。！？!?])|(?<=\.)\s+", remaining, maxsplit=2)[:2 if many else 1]:
+        parts = re.split(r"(?<=[。！？!?])|(?<=\.)\s+", remaining, maxsplit=2)
+        if (not many and len(parts) > 1 and re.search("往哪|哪[一]?[边侧]|怎么走|方向", question)
+                and re.search(r"(?:往|向|朝|沿).{0,6}[上下左右前后]|直走|左转|右转", parts[1])):
+            # 路线图中常先说明起点、终点，再补实际移动方向，后一句仍属于原问。
+            many = True
+        for part in parts[:2 if many else 1]:
             following = part.strip()
             if len(combined + following) > 85:
                 # 第二问的直接结论可能只占几个字。先去掉它后面的解释，不整段丢弃。

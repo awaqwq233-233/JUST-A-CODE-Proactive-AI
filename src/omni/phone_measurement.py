@@ -106,8 +106,8 @@ _PER_PACK = re.compile(rf"每(?:一|个)?(?:小)?([{_PACKS}])(?:净含量|容量
                        r"([1-9]\d{0,3}(?:\.\d{1,3})?|0\.\d{1,3})(千克|公斤|克|毫升|升|kg|g|ml|l)(?![a-z])")
 _SPOKEN_PACK = re.compile(rf"(?<![每0-9.点零〇一二两三四五六七八九十百千万])"
                           rf"([零〇一二两三四五六七八九十百千万]{{1,8}})(?=小?[{_PACKS}]|千克|公斤|克|毫升|升)")
-_PAIRS = re.compile(rf"(?:[几哪]个|哪天|哪台|多少|什么|啥|有没有|开着没|几点|几(?:公斤|千克|厘米|毫米|毫升|块钱)|几[度克斤升米寸{ITEM_UNITS}]|"
-                    r"多重|多长|多大|多久|几毫升|第几|是谁|何时|怎么|怎样|如何|是不是|是否|能否|从哪)")
+_PAIRS = re.compile(rf"(?:哪[一几]?[个天台儿里样种边侧件条排层扇处格支站间只盏辆]|几个|多少|什么|啥|有没有|开着没|几点|几(?:公斤|千克|厘米|毫米|毫升|块钱)|几[度克斤升米寸{ITEM_UNITS}]|"
+                    r"多重|多长|多大|多久|几毫升|第几|[是给为]谁|何时|怎么|怎样|如何|是不是|是否|能否|从哪)")
 _MULTIPLE = re.compile(r"哪天.{0,16}又|分别|以前.{0,10}现在|(?:还|又)剩多少|还剩几|最多能|"
                        r"一共多少.{0,15}还|哪天.{0,8}截止|几[本个支].{0,16}哪天|具体是哪天.{0,10}组装")
 _ALIAS = {"g": "克", "kg": "千克", "公斤": "千克", "mg": "毫克", "lb": "磅", "ml": "毫升", "l": "升",
@@ -119,6 +119,10 @@ def compound(question):
     """识别同一可见对象上并列的多个问题，只扩展回答范围，不增加任何工具权限。"""
     question = re.sub(rf"([这那])几(?=[{ITEM_UNITS}])", r"\1些", question)
     return bool(_MULTIPLE.search(question) or len(_PAIRS.findall(question)) > 1 or
+                re.search(r"[这那它].{0,5}是(?:啥|什么).{1,20}还是", question) or
+                re.search(r"(?:哪[儿里]|什么|啥|怎么|几号|哪一?种|有多|哪一?个).{2,26}"
+                          r"(?:同一(?:种|个|样)|是.{1,8}还是|有没有|[了着好完]没(?:有)?[呢啊呀]?$)", question) or
+                re.search(r"吗.{0,25}(?:哪一?[个天种条件儿里侧边层排间]|几点|什么|怎么|多少)", question) or
                 re.search(r"(?:吗|了没|着没|什么|几[支节只把个双件]|从哪|哪来|怎样).{0,26}"
                           r"(?:也在|同一个|还剩|是否|是不是|了没有|能确认|一并|说.{0,8}依据)", question) or
                 re.search(r"(?:开着没|哪个|颜色|几[本支口盒]|叫什么名字|显示什么|有几|几度).{0,22}"
@@ -182,6 +186,11 @@ def evidence_for(question):
     """只处理当前图可读的标记、实际测量或遮挡关系，保留一般知识、估算及用途问法。"""
     if not question or _IGNORE.search(question):
         return None
+    if "分" in question:
+        # 独立核对包装明示的总量和每份数量，不要求看到未拆封的实物。
+        from .phone_sharing import package_question
+        if package_question(question):
+            return None
     for rule in _RULES:
         if not re.search(rule.target, question, re.I):
             continue

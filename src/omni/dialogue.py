@@ -228,8 +228,18 @@ def noise_transcript(text):
                     and not re.fullmatch(r"听{2,4}", key) and not playback_stop(text)))
 
 
+_MEASURED_DECIMAL = re.compile(
+    r"(?<![a-zA-Z0-9.．])([0-9０-９]+)[.．]([0-9０-９]+)"
+    r"(?=\s*(?:英[尺寸里]|公[里尺分斤升]|千[米克瓦]|厘[米升]|毫[米升克安]|[米克斤升吨磅寸元角度伏瓦秒]|"
+    r"(?:mm|cm|km|m|g|kg|mg|ml|l|ft|in|kw|w|v|ma|mhz|ghz)(?![a-z0-9])))", re.I
+)
+
+
 def visual_key(text):
     """统一视觉问句中的口语和繁简字，供同音频的两次转写核对。"""
+    # 分句与整句共用“点”作计量小数分隔，保留末尾的零。型号、版本号和命令仍沿用原规则。
+    if "." in text or "．" in text:
+        text = _MEASURED_DECIMAL.sub(r"\1点\2", text)
     return normalize_transcript(text).translate(str.maketrans("麼麽見標機顏麵東", "么么见标机颜面东"))
 
 

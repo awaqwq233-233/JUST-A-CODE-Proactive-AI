@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from collections import Counter
-from contextlib import asynccontextmanager, redirect_stdout
+from contextlib import AsyncExitStack, asynccontextmanager, redirect_stdout
 import json
 from pathlib import Path
 import re
@@ -238,16 +238,126 @@ async def prepare(ws, model, cache):
         await prepare_missing(ws, model, cache)
 
 
-async def install(reference, *, check=False):
-    """已有完整缓存直接退出。只做检查时，即使缺少缓存也不启动额外服务。"""
+def count_probes():
+    """穷举相邻两数、五数的升降序和五数慢读。通过实际播报入口拼接，不另制测试语料。"""
+    for start in range(len(NUMBERS)):
+        for step in (1, -1):
+            for size, separator in ((2, "、"), (5, "、"), (5, "，")):
+                values = tuple(range(start, start + size * step, step))
+                if 0 <= values[-1] < len(NUMBERS):
+                    yield values, separator
+
+
+async def count_errors(model, cache, probes):
+    """每次只复听一段，留出会话保活和超时取消的机会。只在内存中保存有差异的转写。"""
+    errors = {}
+    for values, separator in probes:
+        pcm, _ = cache.count_audio(separator.join(map(str, values)) + "。")
+        if pcm is None:
+            raise ValueError("本地数列无法拼接，请检查原声缓存")
+        heard = await asyncio.to_thread(readback, model, pcm)
+        if heard != "".join(NUMBERS[i] for i in values):
+            errors[values, separator] = heard
+    return errors
+
+
+def suspect_number(errors):
+    """不同数列必须共同指向唯一数字，且该词外的字逐一正确。同一句变速不算第二份证据。"""
+    if len({values for values, _ in errors}) < 2:
+        return None
+    candidates = set(range(len(NUMBERS)))
+    for (values, _), heard in errors.items():
+        words = [NUMBERS[i] for i in values]
+        matching = set()
+        for pos, value in enumerate(values):
+            # “十”也可能出现在“十一”里，按整数边界切分，禁止前后文重叠匹配。
+            left, right = "".join(words[:pos]), "".join(words[pos + 1:])
+            if len(heard) >= len(left) + len(right) and heard.startswith(left) and heard.endswith(right):
+                matching.add(value)
+        candidates &= matching
+    return next(iter(candidates)) if len(candidates) == 1 else None
+
+
+async def review_numbers(model, cache, check):
+    """只读复听全部数列。确需修复时，再复听所有相关数列，前后不一致就保留原声。"""
+    probes = tuple(count_probes())
+    errors = await count_errors(model, cache, probes)
+    summary = f"本地数列交叉复听 {len(probes)} 条，差异 {len(errors)} 条"
+    if not errors:
+        print(summary)
+        return None
+    value = suspect_number(errors)
+    if value is None:
+        raise ValueError(summary + "，无法在不同数列中定位唯一数字，不替换原声")
+    summary += f"，共同指向数字 {value}"
+    if check:
+        raise ValueError(summary + "，只检查不替换，可单独运行 --review-counts 复核")
+    affected = [probe for probe in probes if value in probe[0]]
+    if await count_errors(model, cache, affected) != errors:
+        raise ValueError(summary + "，两轮复听结果不一致，不替换原声")
+    print(summary + "，尝试仅重制该词", flush=True)
+    return value, affected
+
+
+async def replacement_clip(ws, model, cache, value, affected):
+    """最多四组重制，仅取目标词。沿用正反序、原等于前缀核验，全部相关数列无差异才采纳。"""
+    word = NUMBERS[value]
+    start = min(max(value - 1, 0), len(NUMBERS) - 3)
+    neighbours = NUMBERS[start:start + 3]
+    pair = ("等于", word)
+    for separator, group in (("。", pair), ("，", pair), ("。", neighbours), ("。", neighbours[::-1])):
+        pcm = await synthesize(ws, separator.join(group) + "。")
+        clips = split_group(model, group, pcm)
+        if word not in clips or not verified_answers(model, cache, {word: clips[word]}):
+            continue
+        probe = NativeVoice()
+        probe.clips = cache.clips | {word: clips[word]}
+        if not await count_errors(model, probe, affected):
+            return word, clips[word]
+    raise ValueError(f"数字 {value} 的候选未通过复听，已保留原声")
+
+
+def save_replacement(voice, cache, word, clip):
+    """保存前重读相同模板，防止复听期间的其他安装使验证失效。只原子替换已通过的一词。"""
+    current = NativeVoice.load(voice)
+    if (current.folder != cache.folder or not current.ready
+            or any(not np.array_equal(current.clips[w], cache.clips[w]) for w in VOCABULARY)):
+        raise ValueError("复听期间本地原声缓存已变动，请重试")
+    current.save(word, clip)
+    saved = NativeVoice.load(voice)
+    if not saved.ready or not np.array_equal(saved.clips[word], clip):
+        raise ValueError("重制音片写入后未通过原声缓存校验，请重试")
+    print(f"已重制数字 {NUMBERS.index(word)}，所有相关数列交叉复听通过")
+
+
+async def install(reference, *, check=False, review_counts=False):
+    """缺项才补装。显式复听按需复用或开启一次同模板会话，检查模式绝不启动服务。"""
     from src.omni.phone_short import ShortSpeech
     voice = protocol.load_reference(reference)
     cache = NativeVoice.load(voice)
-    if not check and not cache.ready:
+    missing = not cache.ready
+    if (missing and not check) or (review_counts and not missing):
         model = ShortSpeech()
-        async with local_backend(), native_session(voice) as ws, asyncio.timeout(240):
-            await prepare(ws, model, cache)
-        cache = NativeVoice.load(voice)
+        replacement = None
+        async with AsyncExitStack() as stack:
+            async def session():
+                """仅补装缺项或稳定定位后开启服务，确保超时和退出都释放资源。"""
+                await stack.enter_async_context(local_backend())
+                return await stack.enter_async_context(native_session(voice))
+
+            ws = await session() if missing else None
+            async with asyncio.timeout(240):
+                if missing:
+                    await prepare(ws, model, cache)
+                    cache = NativeVoice.load(voice)
+                if review_counts and cache.ready:
+                    target = await review_numbers(model, cache, check)
+                    if target is not None:
+                        if not missing:
+                            ws = await session()
+                        replacement = await replacement_clip(ws, model, cache, *target)
+        if replacement is not None:
+            save_replacement(voice, cache, *replacement)
     if not cache.ready:
         raise ValueError(f"本地原声仍缺 {len(VOCABULARY) - len(cache.clips)} 项，可重跑预制，仅补缺项")
     print("本地原声缓存完整，与参考音和仓库锁定版本匹配")
@@ -284,9 +394,14 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="仅检查本地缓存，不启动服务")
     mode.add_argument("--if-configured", action="store_true", help="未配置本地后端时跳过预制，供手机安装阶段使用")
+    parser.add_argument("--review-counts", action="store_true",
+                        help="离线交叉复听升降和慢速数列，必要时仅重制一个数字。叠加 --check 只复听")
     parser.add_argument("--dry-run", action="store_true", help="只说明安装过程")
     args = parser.parse_args()
     if args.dry_run:
+        if args.review_counts:
+            print("离线交叉复听本地原声数列，" + ("仅检查，不启动服务" if args.check else "仅在缺项或定位偏差时启动本地后端"))
+            return
         print("使用已配置的锁定本地后端与手机短句模型，离线生成并复听固定语料，不连接设备或云端")
         return
     try:
@@ -295,7 +410,10 @@ def main():
             return
         from src.utils.config import Config
         reference = args.reference if args.reference is not None else ROOT / Path(Config.load().omni_ref_audio)
-        asyncio.run(install(reference, check=args.check))
+        options = {"check": args.check}
+        if args.review_counts:
+            options["review_counts"] = True
+        asyncio.run(install(reference, **options))
     except (OSError, ValueError, RuntimeError, WebSocketException) as error:
         parser.error(str(error) or "本地预制超时，请检查后端并重试")
 

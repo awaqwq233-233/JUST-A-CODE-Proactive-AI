@@ -637,6 +637,8 @@ def matches_calculation(transcript, expected):
 
 def spoken_question(text):
     """只为已确认的短问句生成有界纯文本。精确的算式可消除句末“等余级”同音歧义。"""
+    if incomplete_transcript(text):
+        return ""
     key = number_key(text)
     plain = question_key(key)
     if not plain:
@@ -724,6 +726,8 @@ _REPHRASE = re.compile(
     r"(?:纠正|更正)一下.{1,12}(?:应该|念作|读作|改成|改为|才是).{1,16})$"
 )
 _ORAL_QUESTION = re.compile(
+    r"(?:换乘|转乘|乘坐|转坐|换|坐|搭)(?:哪一?[路条班趟]|几号线)|(?:在|到)哪一?站(?:换|转)车?|"
+    r"(?:还)?来得及吗[啊呀呢]?$|(?:一般|通常)(?:要|得)?多久.{1,10}一?次[啊呀呢]?$|"
     r"^(?:是|最早是?|到底是?|究竟是?|当初是?|那么?是?)?(?:谁|哪一?位.{0,8})(?:最早|最先|首先|第一次|率先)?"
     r"(?:发现|发明|提出|证明|写|创作|制作|设计|创立|建立|创建|建造|修建|制定|导演|扮演|演唱|发表|命名|获得)"
     r"(?:了|的)?[a-z0-9\u4e00-\u9fff]{1,28}$|"
@@ -866,6 +870,7 @@ class PhoneGuard(threading.Event):
         self.report_claim = self.report_authorized = None
         self.view_question = self.verified_view = False
         self.visual_parts = ()
+        self.review_layout = ""
         self.frame_permissions = None
         self.view_time = time.monotonic_ns()
         self.awaiting_answer_until = 0.

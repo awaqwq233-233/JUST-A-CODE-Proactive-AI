@@ -1,4 +1,5 @@
 """任务中心：独立于语音连接的进度、恢复控制与资料补充。"""
+import re
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, QUrl, QSaveFile, QIODevice, QThreadPool, Signal, Slot
@@ -20,11 +21,13 @@ class TaskCenter(QDialog):
     """轻量列表轮询内存状态，文件解析和模型执行始终在管理器后台线程。"""
 
     operation_returned = Signal(str, bool)
+    stop_waiting = Signal()
 
-    def __init__(self, manager, parent=None, *, compose=None, reports=None):
+    def __init__(self, manager, parent=None, *, compose=None, reports=None, speech=None):
         """按任务编号展示进度和结果，次要操作收进菜单，不占用对话区。"""
         super().__init__(parent)
         self.manager = manager
+        self.speech = speech if speech is not None else {}
         self.records = {}
         self.pending = False
         self.operation_returned.connect(self.operation_finished, Qt.QueuedConnection)
@@ -45,12 +48,25 @@ class TaskCenter(QDialog):
         self.emergency = QPushButton('停止电脑操作')
         self.emergency.clicked.connect(lambda: self.dispatch_action('', 'stopActions'))
         header.addWidget(self.emergency)
+        self.compose = QPushButton('任务与资料')
+        self.compose.setObjectName('primary')
+        self.compose.setVisible(compose is not None)
         if compose is not None:
-            new = QPushButton('任务与资料')
-            new.setObjectName('primary')
-            new.clicked.connect(compose)
-            header.addWidget(new)
+            self.compose.clicked.connect(compose)
+        header.addWidget(self.compose)
         layout.addLayout(header)
+        feedback = QHBoxLayout()
+        self.submission = QLabel()
+        self.submission.setTextFormat(Qt.PlainText)
+        self.submission.setWordWrap(True)
+        self.submission.setObjectName('hint')
+        self.submission.hide()
+        feedback.addWidget(self.submission, 1)
+        self.end_wait = QPushButton('结束等待')
+        self.end_wait.clicked.connect(self.stop_waiting)
+        self.end_wait.hide()
+        feedback.addWidget(self.end_wait)
+        layout.addLayout(feedback)
         self.counts = QLabel()
         self.counts.setObjectName('hint')
         layout.addWidget(self.counts)
@@ -70,6 +86,7 @@ class TaskCenter(QDialog):
         self.stage.setObjectName('sectionTitle')
         self.activity = QLabel()
         self.activity.setTextFormat(Qt.PlainText)
+        self.activity.setWordWrap(True)
         self.metrics = QLabel()
         self.metrics.setObjectName('hint')
         column.addWidget(self.stage)
@@ -108,6 +125,14 @@ class TaskCenter(QDialog):
         self.timer.timeout.connect(self.refresh)
         self.show_detail()
         self.refresh()
+
+    def submission_status(self, note, pending, uncertain):
+        """提交等待期间仍可浏览、暂停和取消已有任务，只禁用再次提交。"""
+        # 文件路径和长错误码没有天然断点，给标签增加软换行机会，原始回执仍保留在主窗口。
+        self.submission.setText(re.sub(r'([!-~]{32})(?=[!-~])', r'\1' + '\u200b', note))
+        self.submission.setVisible(bool(note))
+        self.compose.setEnabled(not pending)
+        self.end_wait.setVisible(uncertain)
 
     def showEvent(self, event):
         """恢复任务视图时读取新状态，随后只在可见期间刷新。"""
@@ -176,6 +201,8 @@ class TaskCenter(QDialog):
         self.counts.setText(f'正在执行 {active}　 排队 {queued}　 待补充 {waiting}　 已暂停 {paused}　 全部 {len(records)}'
                             if records else '还没有任务。可以通过「任务与资料」或已授权的手机语音下达任务。')
         selected = self.selected()
+        item = self.items.currentItem()
+        in_view = item is not None and self.items.viewport().rect().intersects(self.items.visualItemRect(item))
         bar = self.items.verticalScrollBar()
         previous = bar.value()
         self.items.blockSignals(True)
@@ -193,6 +220,9 @@ class TaskCenter(QDialog):
             self.items.setCurrentItem(self.items.topLevelItem(0))
         elif selected:
             bar.setValue(previous)
+            # 状态变化会把首行移动到历史记录。只跟随原本可见的选中行，用户主动翻页时不抢回滚动条。
+            if in_view and self.selected() == selected:
+                self.items.scrollToItem(self.items.currentItem())
         self.items.blockSignals(False)
         self.show_detail()
 
@@ -201,8 +231,9 @@ class TaskCenter(QDialog):
         record = self.records.get(self.selected(), {})
         status = record.get('status', '')
         activity = record.get('activity', '') if status == 'running' else ''
-        self.activity.setText(activity)
-        self.activity.setVisible(bool(activity))
+        detail = self.speech.get(self.selected(), '') if status in {'completed', 'partial', 'deferred', 'needs_input'} else activity
+        self.activity.setText(detail)
+        self.activity.setVisible(bool(detail))
         active = status in {'running', 'queued', 'publishing'}
         resumable = status in {'paused', 'needs_input', 'failed'}
         report = bool(record.get('report'))

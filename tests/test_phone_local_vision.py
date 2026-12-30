@@ -220,3 +220,108 @@ def test_no_silent_fallback_to_local_or_cloud_brain():
     assert client._reviewer is None and client._frame_permissions() == frozenset()
     client.consent_vision_review = True
     assert client._frame_permissions() == frozenset()
+
+
+@pytest.mark.parametrize("state", [
+    "matched", "wrong-diagram", "no-capture", "no-permit", "manual", "work", "other-picture",
+    "too-late", "timeout", "cancel", "disconnect", "lost-consent", "revoke-during", "paused", "wrong-station",
+    "confirmed-change", "cancel-change", "timeout-change", "revoke-change", "pause-change",
+])
+def test_local_diagram_review_keeps_the_original_talk_and_opening(phone, monkeypatch, state):
+    """默认问路保持解释通路。只有问到图中两端、开口就授权、期间未打断才换掉答案。"""
+    from src.omni import phone_route
+
+    client, pipe, words = phone
+    client.consent_vision_review = state != "no-permit"
+    pipe._response_started()
+    question = "从临海坐到东山在哪站换车换乘哪条线"
+    pipe._activate_phone(question)
+    guard = pipe.response_guard
+    assert guard.frame_permissions == (frozenset() if state == "no-permit" else frozenset({"review"}))
+    client.consent_vision_review = True
+    initial, corrected = "在江边站换乘海线。", "在江边站换乘，换乘湖线。"
+    events = []
+    owner = threading.current_thread()
+
+    alternative = "在向阳站换乘山线。"
+    changed = state == "wrong-station" or state.endswith("-change")
+
+    def check(frame, stops, choice=None):
+        """地图关联离开接收线程，只用当前开口帧和原问题指名的起终点。"""
+        assert threading.current_thread() is not owner
+        if choice:
+            assert frame is FRAME and stops == ("临海", "东山") and choice == ("向阳", "山线")
+            events.append("crossing")
+            if state == "cancel-change":
+                guard.set()
+            if state == "pause-change":
+                guard.suspended = True
+            if state == "timeout-change":
+                raise TimeoutError
+            if state == "revoke-change":
+                client.consent_vision_review = False
+            return state != "wrong-station"
+        events.append("geometry")
+        assert frame is FRAME and stops == ("临海", "东山")
+        if state == "timeout":
+            raise TimeoutError
+        if state == "cancel":
+            guard.set()
+        if state == "disconnect":
+            client._devices.disconnected = True
+        if state == "lost-consent":
+            client.consent_vision_review = False
+        if state == "paused":
+            guard.suspended = True
+        return state != "wrong-diagram"
+
+    async def inspect(frame, original, cancelled):
+        """确认起终点匹配后才允许同一本机模型读取，不能获得原答或后台任务。"""
+        assert frame is FRAME and original == question and not cancelled()
+        events.append("model")
+        if state == "revoke-during":
+            client.consent_vision_review = False
+            assert cancelled()
+        return alternative if changed else corrected
+
+    async def deliver():
+        """保留普通解释请求及队列编号，由客户端在收到首答后异步核实。"""
+        visual = VisualReply(pipe, explain=True)
+        gate = SimpleNamespace(sequence=pipe.response_sequence, blocked=False, responded=False)
+        request = await visual.next_input(b"later-picture", gate, False, 120)
+        assert request["kind"] == "explain" and request["question"] == question
+        assert visual.request_jpeg is FRAME and visual.guard is guard
+        if state == "no-capture":
+            guard.frame_permissions = None
+        elif state == "too-late":
+            client._remaining_inputs = 8
+        elif state == "other-picture":
+            visual.request_jpeg = b"later-picture"
+        elif state == "work":
+            guard.work_plan = object()
+        elif state == "manual":
+            guard.manual = True
+        client._phone_caption(request["id"], visual, initial, client._devices)
+        if client._phone_check:
+            await client._phone_check
+        return request["id"]
+
+    monkeypatch.setattr(phone_route, "matching_diagram", check)
+    monkeypatch.setattr(client._reviewer, "inspect", inspect)
+    identifier = asyncio.run(deliver())
+    checked = state not in {"no-capture", "no-permit", "manual", "other-picture", "too-late", "work"}
+    queried = changed or state in {"matched", "revoke-during"}
+    assert events == ["geometry"] * int(checked) + ["model"] * int(queried) + ["crossing"] * int(changed)
+    if state in {"cancel", "disconnect", "paused", "cancel-change", "pause-change"}:
+        assert not words and not client._speech.pending
+        return
+    assert words == [corrected if state == "matched" else alternative if state == "confirmed-change" else initial]
+    if state in {"manual", "work"}:
+        # 已由其他通道接手，普通语音队列不能抢播。
+        assert not client._speech.pending
+        return
+    assert client._speech.pending.text == words[0] and not guard.view_question
+    assert client._speech.pending.identifier == identifier + ":talk"
+    if state in {"matched", "confirmed-change"}:
+        client.consent_vision_review = False
+        assert guard.is_set()

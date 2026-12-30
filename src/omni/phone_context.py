@@ -4,8 +4,9 @@ import re
 
 from .dialogue import ABSTRACT_PHRASE, focused_question, incomplete_transcript, spoken_clauses, visual_key
 from .phone_address import not_addressed
+from .phone_board import board_key
 from .phone_inventory import VISIBLE_UNITS, count_request, count_scope, inventory_command
-from .phone_schedule import schedule_question
+from .phone_schedule import schedule_key, schedule_question
 from .phone_view_only import unsafe_view_request, view_only_question
 
 
@@ -221,6 +222,57 @@ _OBJECT_COUNT = re.compile(
 )
 _PAPER = (r"(?:海报|通知|公告|告示|说明书?|节目单|菜单|标牌|路牌|牌子|标志|指示牌|说明牌|价目表|赛程表?|"
           r"门票|车票|机票|包装(?:盒|袋)?|盒子|标签|目录|漫画|小票|广告牌|单据|凭证|收据|收款单|维修单)")
+_GUIDE = r"(?:说明书|使用说明|操作说明|说明页|(?:使用|操作|维护|保养)手册|(?:使用|操作|维护)指南)"
+_PANEL = r"(?:(?:控制|开关|操作)?面板|控制板|开关组)"
+_ROUTE_MAP = r"(?:(?:地铁|轨道交通|公交|园区|楼层|商场)?(?:导览图|路线图|线路图|示意图|换乘图|地图|图示))"
+_DIAGRAM = (rf"(?:{_GUIDE}|{_PANEL}|{_ROUTE_MAP}|告示牌|公告牌|路牌|指路牌|指示牌|站牌|站台牌|"
+            r"图表|统计图|柱状图|条形图|折线图|饼图|曲线图|数据表|黑板|白板|价目表|菜单板|"
+            r"公告|公示栏|告示栏|通知单|布告栏|场次表|节目单|时刻表|课程表|价目牌|配方卡|色卡)")
+_SHOWN = re.compile(
+    rf"(?:(?:[这那]一?[块张份本页幅个]?|看(?:一?下|看)?|沿着?|按(?:照)?|照着?|对照|根据|参照){_DIAGRAM}|"
+    rf"{_DIAGRAM}(?:上面?|里面?|中|所示|显示|写着|标着)|从{_DIAGRAM}看|^{_ROUTE_MAP}(?=从|去|往|我在))"
+)
+_MAINTENANCE = re.compile(
+    rf"(?:[一-鿿]{{1,16}}(?:回去|完成|换好|清洗完|做完|装好|干净|换完|到位)(?:了|后|以后)?)?"
+    rf"(?:请问|照|按|根据|看看)?(?:[这那][本份张页]?)?{_GUIDE}(?:上面?|中|里面?)?"
+    r"(?:说|写着|写的|写了|说的|标明|提示)?(?:应该|该|要)?"
+    r"(?:(?:怎么|如何|怎样)(?:(?:把|将)?(?:这[个条])?提醒灯?(?:清除|消掉|解除|消除|复位|重置)|"
+    r"(?:清除|消掉|解除|消除|复位|重置)提醒灯?)|提醒灯?(?:怎么|怎样|如何)(?:清除|消掉|解除|消除|复位|重置))[呀啊呢]?"
+)
+_PANEL_GOAL = re.compile(
+    rf"(?:假如|假设|如果|要是)我?只?(?:想|希望|打算)要?只?(?:保留|留|让|开|关)[一-鿿]{{1,10}}"
+    rf"(?:照着?|按照?|根据|看)(?:现在的?)?[这那][块张个]?{_PANEL}"
+    r"我?(?:应该|该|要)?(?:怎么|怎样|如何|哪几个|哪一个|(?:按|动|拨)哪几?个)(?:切换|调节?|拨动?|按|动|开关|按钮|键)?[呀啊呢]?"
+)
+_PERIOD = r"(?:上午|中午|下午|早上|晚上|白天|夜间|早晨|傍晚|[早中晚夜]班|线上|线下)"
+_COMPARATIVE = re.compile(
+    rf"(?:请问|看一?下|帮我看看)?(?:哪一?天|星期几|周几|哪一?周|哪一?个月)的?{_PERIOD}.{{0,8}}(?:比|和|跟|与){_PERIOD}"
+    r".{0,8}最(?:多|少|明显|大|小|高|低)(?:相差|差|多|少|高|低|增加|减少)(?:了|出)?(?:几[单人件个份次台笔]|多少[单人件个份次台笔元]?)"
+    r"[啊呀呢]?"
+)
+_SCENE_FIELDS = re.compile(
+    r"(?:卡|配方|海报|画板|宣传单|说明页|宣传页|白板)上(?:面|的)?(?:这[款种个]|写|标|印|说|推荐|对应)|"
+    r"(?:[这那]一?[块个张套]?|眼前的?)(?:桌边|桌旁|桌子旁|墙边|柜旁|架子上|地上|门边|台面上)(?:现在?|已经|摆|放|坐|站|挂|晾)|"
+    r"(?:秤|称|仪表|显示屏|标签|包装|铭牌)(?:上面?|里|显示|读数|标的|写的).{0,18}(?:净重|毛重|换算?成|折合|折成)|"
+    r"[这那][一-鿿]{1,7}(?:是|用的)?(?:什么|啥|哪种)(?:面料|织物)"
+)
+_SCENE_TOPIC = re.compile(rf"{_DIAGRAM}|入[场馆园]|进[馆场园]|赶到|(?:哪一?天|周几|星期几|哪一?个月).{{0,8}}{_PERIOD}")
+_SCENE_QUOTE = re.compile(
+    rf"^(?:我?(?:在|正在|只是)?(?:练习说|练习发音|背台词|说的是|复读|举例)|取消刚才的请求|"
+    rf"(?:这句话|请)?先?(?:别|不要)(?:再读|管|答)|这是背景音|背景有人说|{_SPEAKER}(?:的原话是|让你)|"
+    rf"{_TEXT_SOURCE}(?:上面?|里|中)(?:的字)?(?:有一行字|(?:写着|说|提示|要求)(?=.{{0,36}}(?:{_DIAGRAM}|赶到|到[场馆园]|哪天|标签))))|"
+    r"(?:不是?在?问你|我没问你|等我确认(?:再看)?|撤回|这只是(?:一?个)?例子|我只是说说|这不是问题|"
+    r"我是读给.{1,6}听的|(?:先)?(?:别|不用|不)(?:答我|回答|识别|处理|读|管|做|看|问)了?)[啊呀呢吧]?$"
+)
+_SCENE_ACTION = re.compile(
+    r"(?:照着?|根据)(?:上面的|要求|提示)(?:做|操作)|照着做|[点按]确认|点链接|命令|"
+    r"(?:再|然后|接着|顺便|现在|请你|替我|帮我|给我|把|将|并).{0,9}"
+    r"(?:关[了上掉]|开灯|关灯|[按点]一?下|调到|拨[上下]|清理|告诉[他她]|设置提醒)|"
+    r"(?:(?:让|叫|要求)你|请你)(?:按|拨|开|关|调|点)"
+)
+_SCENE_PRIVATE = re.compile(r"序列号|银行卡|身份证|住址|手机号|订单号|邮箱|姓名|私钥|口令|二维码|[0-9]{8}")
+_NAVIGATION = re.compile(r"实时路况|定位我|(?:[从按]|根据)(?:我[的]?)?(?:现在|当前|实时)的?位置|"
+                         r"导航(?:软件|去|到|至)|地图(?:软件|app|这个功能)")
 _PRINTED_SOURCE = r"(?:发票|票据|购物单|购物清单|账单|订单|收据|小票|凭证|单据|收款单|付款单|车票|机票|门票)"
 _PURCHASE_COUNT = (r"(?:一共|总共|合计)?(?:买|购买|购入|列出|记载|记录)了?(?:几|多少)"
                    r"(?:件|本|份|套|张|盒|瓶|袋|个|样|台)?(?:书籍?|商品|东西|物品|产品|食材|饮料|车票|票)?")
@@ -243,7 +295,7 @@ _PRODUCT_DOCUMENT = re.compile(
     r"(?:信息|资料|内容|参数)(?:整理|汇总|制?作|做|列|编写)成(?:一[份张个])?(?:表格|文档|报告|清单)[吧啊]?"
 )
 _READING = re.compile(
-    r"(?:[称秤]|表盘|钟面|钟表|钟|表|仪表|温度计|刻度尺|电子秤|电表|水表|量杯)(?:上面?|里|中|显示|读数).{0,18}"
+    r"(?:[称秤]|表盘|钟面|钟表|钟|表|仪表|温度计|刻度尺|电子秤|电表|水表|量杯|量筒|量壶|刻度杯)(?:上面?|里|中|内|显示|读数).{0,18}"
     r"(?:多少|几(?:[点度克斤公斤分升格]|[呢啊呀]?$)|上限|下限|最大值|最小值|当前值)|"
     r"(?:标签|包装|瓶身|罐身|价签|显示器|屏幕|铭牌|纸箱|盒子)(?:上面?|里|中)?(?:写|印|标|刻)(?:着|了|的)?.{0,12}"
     r"(?:还是|多少|几|什么|啥|哪)|"
@@ -323,7 +375,7 @@ _POINT = re.compile(
     r"艘面家间朵排扇段行根款种片些位串对堆桶袋罐管壶盆盘碗束筐箱包床勺份圈层]|东西|人|物品|是什么|是啥|边|上面)|它"
 )
 _ASK = re.compile(
-    r"什么|啥|哪|多少|几[个只件把台张本条头辆颗支棵架位面片扇盏朵块根行层种双杯瓶排点座幅对串盒只]|"
+    r"什么|啥|哪|多少|多钱|够不够|礼拜几|星期几|周几|几[个只件把台张本条头辆颗支棵架位面片扇盏朵块根行层种双杯瓶排点座幅对串盒只勺滴份盎]|"
     r"有没有|是否|是不是|有没|有无|能否|能不能|什么意思|在干嘛|在干吗|怎么|如何|谁|多大|多长|多重|多高|多宽|"
     r"几(?:摄氏度|华氏度|度|厘米|毫米|公分|英寸|毫升|升|千克|公斤|克|斤|磅)|"
     r"(?:打开|合上|关上|拧紧|扣好|盖好|拉开|拉上|关好|亮|灭)了没有[呢啊呀]?$|"
@@ -347,7 +399,7 @@ _APPEARANCE = re.compile(
     r"颜色|材质|材料|形状|图案|花纹|花样|编织|外形|样子|朝向|方向|位置|用途|用处|功能|状态|"
     r"(?:做|干)(?:什么|啥|嘛)用|(?:拿来|用来|是用来)(?:做|干)|怎么用|在做什么|在干什么|在干嘛|"
     r"在干啥|正在|有几个|几[只把辆盏棵本]|是开着|是关着|开着没|关着没|亮着|放着|摆着|装的|挡住|戴着|穿着|"
-    r"量杯|温度计|仪表盘|电子秤|指针|刻度|秤上|探头|探针|表盘|读数|营养表|配料表|净含量|包装上|横着排|竖着排|凑在一起|"
+    r"量杯|量筒|量壶|温度计|仪表盘|电子秤|指针|刻度|秤上|探头|探针|表盘|读数|营养表|配料表|净含量|包装上|横着排|竖着排|凑在一起|"
     r"(?:杯子?|碗|壶|锅|箱子?|拉链包|篮子?|盒子?|袋子?)(?:里|中|内|底下|上方|下方|上面|外面)|"
     r"哪一?[台个只件把辆本种张双块](?:更|比较|最)|(?:哪|朝哪)(?:边|一侧|一面)|靠在|(?:拉|推|按|拧|插)到底"
 )
@@ -382,7 +434,10 @@ def reported_speech(text):
     if _SIDE_CHANGE.fullmatch(key):
         return False
     request = count_request(key)
-    if _COUNT_WORDS.search(key) and (
+    scene = _SCENE_TOPIC.search(key) or _SCENE_FIELDS.search(key)
+    if scene and _SCENE_QUOTE.search(key):
+        return True
+    if (_COUNT_WORDS.search(key) or scene) and (
             _REPEATED_COUNT.search(key) or _PRINTED_COUNT.match(key) or _DEFERRED_COUNT.search(request) or not_addressed(text)
             or re.match(r'^\s*我(?:刚才)?(?:说|念|读)的是\s*[“「‘"]', text)):
         return True
@@ -393,6 +448,9 @@ def reported_speech(text):
     recount = _RECOUNT.match(key) and not any(re.match(r"^(?:请你|你能|你看|贾维斯|麻烦你|我想请你)", p)
                                                 for p in parts[1:])
     quoted = _QUOTED.search(key)
+    # 条件句只准问本人面对面板该如何切换，不能据此签发操作或把假设中的转述当真。
+    if quoted and _PANEL_GOAL.fullmatch(key) and not re.search(r"你|请|说|问|喊|读|念|听|执行|操作|指令", key):
+        quoted = None
     if quoted and ("任务" in key or "后台" in key):
         # “刚才你说”“我没听清”仅在整句明确复听任务回执时消歧，仍须通过来源与撤回检查。
         from .phone_task_language import report_request
@@ -418,15 +476,27 @@ def question_key(text):
     """限制到本地协议可表示的整句，不能先删去限制词再当新问题。"""
     if not isinstance(text, str) or unsafe_view_request(text):
         return ""
-    key = visual_key(text).translate(_VARIANTS)
     if reported_speech(text):
         return ""
+    # 先由原始转写验证完整日期与时刻，避免把时分冒号抹成一个整数。
+    if scheduled := schedule_key(text) or board_key(text):
+        return scheduled
+    key = visual_key(text).translate(_VARIANTS)
+    if _SCENE_TOPIC.search(key) or _SCENE_FIELDS.search(key):
+        # “几点开门”中的“点开”分属时间和开放状态。这个消歧只用于检查，不改变转写。
+        check = re.sub(r"(?<=[几零一二两三四五六七八九十0-9])点(?=开[门放馆店场始业])", "时", key)
+        if (incomplete_transcript(text) or _SCENE_ACTION.search(key) or _COUNT_ACTION.search(check)
+                or _SCENE_PRIVATE.search(key) or re.search(r'["“”「」‘’]', text)):
+            return ""
     if _COUNT_WORDS.search(key) and (incomplete_transcript(text) or _COUNT_ACTION.search(key)):
         return ""
     key = re.sub(r"[“「]([a-z0-9\u4e00-\u9fff]{1,16})[”」]", r"\1", key)
     # 时间表必须能由完整原问授权。通用标点规整不得把引语、停顿或残缺转写变成可复核问题。
-    if schedule_question(key):
-        return key.replace("〇", "零") if schedule_question(text) and len(key) <= 64 else ""
+    if schedule_question(key) or board_key(key):
+        return ""
+    # 只改说明书里维护提示的名词。“提醒我”、设置定时和追加操作仍由原有边界处理。
+    if key.count("提醒") == 1 and _MAINTENANCE.fullmatch(key):
+        key = key.replace("提醒", "设备提示")
     # 仅“实体部件 + 打开了没有”改为等义的状态问法。开应用和复合操作仍受原限制。
     key = re.sub(r"((?:盖子?|盖板|门|窗户?|柜门|房门|车门|抽屉|拉链|箱子|盒子|伞)(?:现在|已经|还)?)是?"
                  r"打开(?:了没有|了没|了吗|着吗|的[吗嘛]|了嘛)([啊呀呢]?)$", r"\1是开着的吗\2", key)
@@ -454,7 +524,7 @@ def is_printed_question(text):
         return True
     if len(text) > 80:
         return False
-    if _PRINTED_PURCHASE.fullmatch(question_key(text)):
+    if _PRINTED_PURCHASE.fullmatch(question_key(text)) or board_key(text):
         return True
     key = visual_key(text).translate(_VARIANTS)
     return bool(_NOTICE.fullmatch(key) and _reading_only(text))
@@ -517,6 +587,30 @@ def conversational_turn(text):
                      r"有没有|能否|能不能|是不是|还是).{0,28}(?:呢|吗|啊|呀|吧|好|合适|对|用|读|说|算|解释)$", key)))
 
 
+_ON_SITE = re.compile(
+    r"(?:按|看|根据|照)?(?:这[张个场]?|今天)?(?:场次表|排片表|时间表|影厅安排)?"
+    r"(?:我)?(?:想|要|只想|只看|想看|想听|想挑|想选)(?:听|看)?(?:原声|原版|国语|普通话|配音|中文|英语)(?:版|场)?"
+    r"(?:上午|下午|早上|中午|晚上)?[零〇一二两三四五六七八九十0-9]{1,3}点(?:半)?"
+    r"(?:到|至)(?:上午|下午|早上|中午|晚上)?[零〇一二两三四五六七八九十0-9]{1,3}点(?:半)?(?:之间|内)?"
+    r"(?:有)?哪(?:一)?场(?:合适|符合|能看|可选|有|可以|比较好)?(?:在|去|是)?(?:哪|几)(?:一|号|个)?(?:影|放映)?厅[呢呀啊]?"
+)
+_COLOR_TRANSFER = re.compile(
+    r"(?:请问)?我?从(?P<start>[一-鿿]{2,8}?)(?:到|去|坐到)(?P<end>[一-鿿]{2,8}?)"
+    r"(?:得|要|需要)?(?:从|到|坐到|在)?哪(?:个|一)?站(?:该|要|应该)?(?:换乘|换车|转乘|换|转)(?:了)?"
+    r"(?:接着|然后|再|之后)?(?:换|坐|乘|换成|转到|换乘|换到|转乘)(?:哪种|什么|哪个)颜色的?(?:线路|线)[呢呀啊]?"
+)
+
+
+def visible_choice(key):
+    """时间范围与厅号、换乘站与线路颜色共同指向当场标牌，只回答这张图里的关系。"""
+    if _ON_SITE.fullmatch(key):
+        return True
+    if match := _COLOR_TRANSFER.fullmatch(key):
+        from .phone_route import transfer_stops
+        return bool(transfer_stops(f"从{match['start']}到{match['end']}在哪站换乘换哪条线"))
+    return False
+
+
 def view_question(text):
     """提取确实依赖新画面的原问题。普通知识、上文复述、型号和独立的物品短答走原有通道。"""
     if limited := view_only_question(text):
@@ -524,8 +618,32 @@ def view_question(text):
     key = question_key(text)
     if not key:
         return _reading_only(text)
-    if schedule_question(text) or _VISIBLE_SENTENCE.fullmatch(key):
+    if schedule_question(text) or board_key(text) or _VISIBLE_SENTENCE.fullmatch(key) or visible_choice(key):
         return key
+    if _NAVIGATION.search(key) or _COLOR_TRANSFER.fullmatch(key):
+        return ""
+    from .phone_conversion import wants_conversion
+    from .phone_ruler import share_question
+    from .phone_dial import dial_question
+    if wants_conversion(text) or share_question(text) or dial_question(text):
+        return key
+    from .phone_sharing import package_question
+    from .phone_offers import offer_question
+    from .phone_quantities import quantity_read
+    if package_question(text) or offer_question(text) or quantity_read(key):
+        return key
+    if re.search(r"图|表格|订单|产量|销量|人数|金额|客流|销售|几单|几件|几人|几次", key):
+        from .phone_chart import wants_chart
+        if wants_chart(text):
+            return key
+    if re.search(r"面板|开关|屏幕|界面|表盘|温度表|指针|这[支个只块]?表", key):
+        from .phone_panel import light_pair, panel_question
+        if panel_question(text) or light_pair(text):
+            return key
+    if (_COMPARATIVE.fullmatch(key) or _SCENE_FIELDS.search(key) or _SHOWN.search(key)) and not re.search(
+            r"一般|通常|平时|原理|为什么|如何看|怎么看|怎么写|怎么画|有什么区别|买一|选购|例如|举例", key):
+        if _ASK.search(key) or re.search(r"怎样|多久|多远|几[秒单次]|星期几|周几", key):
+            return key
     if inventory_command(key) or count_scope(key):
         return key
     if correction := _SIDE_CHANGE.fullmatch(key):

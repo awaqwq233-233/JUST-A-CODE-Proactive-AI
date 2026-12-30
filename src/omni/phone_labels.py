@@ -11,7 +11,8 @@ import unicodedata
 from .phone_fallback import line_brand_hint, valid_brand_hint, valid_hint
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = Path(__file__).with_name("PhoneLabels.swift")
+SOURCE_DIR = Path(__file__).with_name("vision_reader")
+SOURCES = ("Photo.swift", "Instrument.swift", "Schedule.swift", "Chart.swift", "Panel.swift", "Route.swift", "main.swift")
 CUE = "这张图里，我还没分辨出你问的细节。"
 TARGET_CUE = "请把要查的那一件放在画面中央，再问一次。"
 NO_FRAME_CUE = "没收到画面，请再问一次。"
@@ -26,9 +27,22 @@ _FINISH = re.compile(r"[\u4e00-\u9fff]{0,5}[红橙黄绿青蓝紫白灰黑粉金
                      r"(?:red|orange|yellow|green|blue|purple|white|gray|grey|black|pink|gold|silver|brown)", re.I)
 
 
-def asset_dir():
+def reader_sources():
+    """只取安装清单列出的编译单元。哈希与 swiftc 使用同一份内存快照。"""
+    return tuple((name, (SOURCE_DIR / name).read_bytes()) for name in SOURCES)
+
+
+def reader_digest(sources):
+    """按固定顺序纳入文件名、边界和实际内容，避免跨文件移动内容后误用旧程序。"""
+    digest = hashlib.sha256()
+    for name, data in sources:
+        digest.update(name.encode("ascii") + b"\0" + len(data).to_bytes(8, "big") + data)
+    return digest.hexdigest()
+
+
+def asset_dir(*, sources=None):
     """识别器按源码摘要隔离，与两种语音服务的音色缓存相互独立。"""
-    key = hashlib.sha256(SOURCE.read_bytes()).hexdigest()[:20]
+    key = reader_digest(reader_sources() if sources is None else sources)[:20]
     return ROOT / ".cache" / "phone" / "labels" / key
 
 

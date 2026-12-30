@@ -54,21 +54,27 @@ def prepare_voice(*, dry_run=False):
 
 
 def prepare_labels():
-    """离线构建 Vision 小工具，自检合成型号、品类、同图、尺寸和营业时段。"""
+    """编译锁定的本机 Vision 源码快照，校验合成图片、各类字段和线路图输入。"""
     sys.path.insert(0, str(ROOT))
     try:
-        from src.omni.phone_labels import SOURCE, asset_dir
+        from src.omni.phone_labels import asset_dir, reader_digest, reader_sources
     finally:
         sys.path.pop(0)
-    if hashlib.sha256(SOURCE.read_bytes()).hexdigest() != LOCK["label_reader_sha256"]:
+    sources = reader_sources()
+    if reader_digest(sources) != LOCK["label_reader_sha256"]:
         raise ValueError("手机标识识别器源码哈希不符")
-    target = asset_dir()
+    target = asset_dir(sources=sources)
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=target.parent) as work:
         binary = Path(work) / "read-labels"
+        files = []
+        for name, content in sources:
+            module = Path(work) / name
+            module.write_bytes(content)
+            files.append(module)
         subprocess.run(["/usr/bin/xcrun", "--sdk", "macosx", "swiftc", "-swift-version", "5",
                         "-target", "arm64-apple-macosx14.0",
-                        "-module-cache-path", target.parent / "modules", SOURCE, "-o", binary],
+                        "-module-cache-path", target.parent / "modules", *files, "-o", binary],
                        check=True, timeout=120)
         probe = subprocess.run([binary], input=b"", capture_output=True, timeout=8)
         if probe.returncode != 2 or probe.stdout:
@@ -98,7 +104,7 @@ def install(dry_run=False):
     """校验官方或离线归档，在同一文件系统内一次性发布完整安装。"""
     if dry_run:
         print(f"手机桥接 5.0.1（macOS arm64）→ {DEST}；SHA256 {ARCHIVE_SHA}")
-        print("本机 swiftc 构建 Vision 识别器，核对合成型号、同图比对、尺寸和营业时段，不录音或播放。")
+        print("swiftc 在本机构建 Vision 识别器，用合成图和固定字段自检型号、尺寸、营业时段、图表、面板和线路图。")
         return
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise SystemExit("手机桥接当前支持 macOS Apple Silicon")

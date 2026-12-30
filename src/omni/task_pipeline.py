@@ -120,6 +120,10 @@ def route_instruction(text):
 
 def is_system_request(text):
     """识别需真实电脑证据的未支持说法，仅用于禁猜，不据此执行工具。"""
+    from .phone_board import board_key
+    if board_key(text):
+        # “下一班几点开、去几号口”在同一张时刻表中回答，不占用系统时钟通道。
+        return False
     text = normalize_transcript(text)
     topic = re.search(r"电池|电量|cpu|内存|系统状态|电脑状态|几点|当前时间", text)
     educational = re.search(r"原理|科普|知识|定义|是什么|如何保养|怎么保养", text)
@@ -598,8 +602,9 @@ class TaskPipeline:
         if not (guard.manual or guard.work_plan or watch) and self.turn_jpeg:
             guard.answer_copy = HeardReply()
         if kind == "question" and not guard.manual:
-            from .phone_parts import visual_parts
+            from .phone_parts import spoken_layout, visual_parts
             guard.visual_parts = visual_parts(text, self.visual_subject)
+            guard.review_layout = spoken_layout(text, self.visual_subject)
         if self.phone_work and not guard.manual:
             self.phone_work.observe(guard, "")
         if kind == "brand":

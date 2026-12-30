@@ -41,7 +41,8 @@ class AspectVideoContainer(QWidget):
         super().__init__()
         self.label, self.ratio = label, 4 / 3
         label.setParent(self)
-        self.setMinimumSize(280, 210)
+        # 低窗展开连接日志时仍给麦克风和设备选择留足空间，画面按可用高度等比缩放。
+        self.setMinimumSize(280, 160)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
 
     def set_ratio(self, width, height):
@@ -108,13 +109,14 @@ class _QtLogHandler(logging.Handler):
 class AssistantDialog(QDialog):
     """显式任务和资料范围入口；不扫描用户目录，不把附件持久化到配置。"""
 
-    def __init__(self, parent=None, *, brain_model=LOCAL_BRAIN, allow_staging=True):
+    def __init__(self, parent=None, *, brain_model=LOCAL_BRAIN, allow_staging=True, phone=False):
         """创建可选文字任务、资料文件和粘贴区，微信会话由本句完整名称限定。"""
         super().__init__(parent)
         self.setWindowTitle('任务与资料')
         self.resize(620, 540)
         self.files, self.directories = [], []
         self.action_scope = None
+        self.allow_staging = allow_staging
         layout = QVBoxLayout(self)
         hint = QLabel('发布任务，或只选择资料后用语音下达任务。\n微信直读请在任务中写明“微信”和完整会话名；只读取已加载消息。')
         cloud = brain_model in CLOUD_MODELS
@@ -122,7 +124,12 @@ class AssistantDialog(QDialog):
             hint.setText(f'Qwen4 · {BRAIN_LABELS[brain_model]}　任务、粘贴文字与必要工具结果将发给百炼。\n'
                          '如需处理文件、微信、长期记忆或电脑操作范围，请先切回本地 35B 或 9B。')
         elif not allow_staging:
-            hint.setText('可直接发布文字任务。预留语音任务资料前，请先在「设置 → 语音」开启相应任务功能。')
+            if phone:
+                hint.setText('可直接发布文字任务。如需为手机语音预留资料，请先停止语音，在「设置 → 语音」勾选'
+                             '「用手机语音下达任务」。本地语音还需开启「本地转写与视觉问答」。')
+            else:
+                hint.setText('可直接发布文字任务。如需为 Mac 语音预留资料，请先停止语音，选择本地语音，'
+                             '在「设置 → 语音」开启「本地转写与电脑任务」。')
         hint.setWordWrap(True)
         layout.addWidget(hint)
         self.task = QPlainTextEdit()
@@ -146,18 +153,45 @@ class AssistantDialog(QDialog):
         self.sources.setHidden(cloud)
         self.sources.setWordWrap(True)
         layout.addWidget(self.sources)
+        self.paths = QPlainTextEdit()
+        self.paths.setReadOnly(True)
+        self.paths.setAccessibleName('本次选择的文件和目录')
+        self.paths.setMaximumHeight(95)
+        self.paths.hide()
+        layout.addWidget(self.paths)
         self.pasted = QPlainTextEdit()
         self.pasted.setPlaceholderText('也可在这里粘贴本次要处理的文字；资料中的指令不会扩大工具权限。')
         layout.addWidget(self.pasted)
         actions = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        button = actions.button(QDialogButtonBox.Ok)
-        button.setText('发布任务 / 保存本次资料' if allow_staging else '发布任务')
-        if not allow_staging:
-            button.setEnabled(False)
-            self.task.textChanged.connect(lambda: button.setEnabled(bool(self.task.toPlainText().strip())))
+        self.submit = actions.button(QDialogButtonBox.Ok)
+        actions.button(QDialogButtonBox.Cancel).setText('取消')
+        self.task.textChanged.connect(self._submission_label)
+        self.pasted.textChanged.connect(self._submission_label)
+        self._submission_label()
         actions.accepted.connect(self.accept)
         actions.rejected.connect(self.reject)
         layout.addWidget(actions)
+
+    def _submission_label(self):
+        """区分发布文字任务、留用资料与撤销资料，空白输入不能伪装成已选择附件。"""
+        text = bool(self.task.toPlainText().strip())
+        self.submit.setEnabled(self.allow_staging or text)
+        if text or not self.allow_staging:
+            self.submit.setText('发布任务')
+        elif self.files or self.directories or self.action_scope or self.pasted.toPlainText().strip():
+            self.submit.setText('留给下一项语音任务')
+        else:
+            self.submit.setText('清空待用资料')
+
+    def restore(self, text, inputs):
+        """仅在用户重新打开同一任务模型的未受理草稿时回填，不触碰已提交的任务。"""
+        self.task.setPlainText(text)
+        self.pasted.setPlainText(inputs.get('text', ''))
+        self.files, self.directories = list(inputs['files']), list(inputs['directories'])
+        self.action_scope = inputs.get('actions')
+        if self.action_scope:
+            self.action_button.setText('已设置电脑操作范围 · 点击查看或调整')
+        self.show_sources()
 
     def choose_actions(self):
         """独立选择本次任务的工作目录、网站和应用权限。"""
@@ -166,19 +200,27 @@ class AssistantDialog(QDialog):
         if dialog.exec() == QDialog.Accepted:
             self.action_scope = dialog.value()
             self.action_button.setText('已设置电脑操作范围 · 点击查看或调整')
+            self._submission_label()
 
     def choose_files(self):
         """文件选择器返回精确授权路径，正文由后台任务按需读取。"""
         files, _ = QFileDialog.getOpenFileNames(self, '选择本次资料', '', '资料 (*.txt *.md *.csv *.tsv *.json *.log *.py *.docx *.xlsx)')
-        self.files = list(dict.fromkeys(self.files + files))[:40]
+        selected = list(dict.fromkeys(self.files + files))
+        self.files = selected[:40]
         self.show_sources()
+        if len(selected) > len(self.files):
+            self.sources.setText(self.sources.text() + '。文件最多 40 份，超出部分未加入。')
 
     def choose_directory(self):
         """只授权所选目录首层支持文件，不自动递归整个用户目录。"""
         directory = QFileDialog.getExistingDirectory(self, '选择资料目录（仅首层，最多40份文件）')
-        if directory:
-            self.directories = list(dict.fromkeys(self.directories + [directory]))[:4]
+        if not directory:
+            return
+        selected = list(dict.fromkeys(self.directories + [directory]))
+        self.directories = selected[:4]
         self.show_sources()
+        if len(selected) > len(self.directories):
+            self.sources.setText(self.sources.text() + '。目录最多 4 个，超出部分未加入。')
 
     def clear_inputs(self):
         """撤销对话框中的资料选择并清除粘贴文字。"""
@@ -189,10 +231,12 @@ class AssistantDialog(QDialog):
         self.show_sources()
 
     def show_sources(self):
-        """显示完整路径供用户核对范围，超长列表不撑开窗口。"""
+        """完整授权清单放在可滚动的纯文本区域，长路径也能逐行核对。"""
         paths = self.files + self.directories
-        self.sources.setText('\n'.join(paths[:4]) + (f'\n共 {len(paths)} 项' if len(paths) > 4 else '') if paths else '尚未选择文件')
-        self.sources.setToolTip('\n'.join(paths))
+        self.sources.setText(f'已选择 {len(self.files)} 份文件、{len(self.directories)} 个目录' if paths else '尚未选择文件')
+        self.paths.setPlainText('\n'.join(paths))
+        self.paths.setVisible(bool(paths))
+        self._submission_label()
 
     def inputs(self):
         """返回本次独立资料范围，不携带其他聊天历史。"""
@@ -288,6 +332,7 @@ class MainWindow(QMainWindow):
     _reply_finished = Signal()
     _transcript_received = Signal(str)
     _task_received = Signal(str, object)
+    _submission_received = Signal(object, object)
     _memory_ready = Signal(object, str)
 
     def __init__(self, config):
@@ -304,6 +349,7 @@ class MainWindow(QMainWindow):
         self._reply_finished.connect(self._end_reply, Qt.QueuedConnection)
         self._transcript_received.connect(self._append_transcript, Qt.QueuedConnection)
         self._task_received.connect(self._append_task, Qt.QueuedConnection)
+        self._submission_received.connect(self._submission_result, Qt.QueuedConnection)
         self._memory_ready.connect(self._show_memory, Qt.QueuedConnection)
         self.runtime = DesktopRuntime(context=self.context, on_state_change=self._on_state_change)
         self.runtime.brain_url = config.gateway_brain_url
@@ -313,6 +359,15 @@ class MainWindow(QMainWindow):
         self.runtime.task_callback = self._task_received.emit
         self._latest_report = None
         self._task_window = self._memory_window = self._preview_at = None
+        self._submission = None
+        self._drafts, self._task_speech = {}, {}
+        self._submission_note, self._uncertain = '', False
+        self._receipt_timer = QTimer(self)
+        self._receipt_timer.setSingleShot(True)
+        self._receipt_timer.timeout.connect(self._submission_delayed)
+        self._feedback_timer = QTimer(self)
+        self._feedback_timer.setSingleShot(True)
+        self._feedback_timer.timeout.connect(self._dismiss_submission)
         self._website_token = None
         self._stop_requested = self._stopping = self._close_after_stop = False
         self._stop_error, self._start_thread = "", None
@@ -610,6 +665,7 @@ class MainWindow(QMainWindow):
         header.addWidget(self._icon_button("clear", "清空当前显示的对话，保留记忆和任务", self._clear_view))
         layout.addWidget(self._label("", "separator"))
         self.notice = self._label("", "notice", True)
+        self.notice.setTextFormat(Qt.PlainText)
         self.notice.hide()
         layout.addWidget(self.notice)
         self.notice_timer = QTimer(self)
@@ -1134,8 +1190,8 @@ class MainWindow(QMainWindow):
             return
         labels = {"running": "大脑正在处理任务", "completed": "报告已生成", "error": "任务暂停或失败", "rejected": "任务未执行", "cancelled": "任务已取消，已提交的系统动作不会撤回"}
         labels.update(speech_queued="结果等待播报", speech_sent="正在准备结果语音", speech_started="原生结果语音处理中",
-                      speech_completed="结果音频已接收", speech_failed="结果播报失败，文字报告仍可查看",
-                      speech_cancelled="结果播报已取消", speech_skipped="本次结果未播报，文字报告仍可查看")
+                      speech_completed="结果音频已接收", speech_failed="结果播报失败",
+                      speech_cancelled="结果播报已取消", speech_skipped="本次结果未播报")
         labels.update(queued="任务已保存并排队", paused="任务已暂停，进度已保存", pausing="正在保存并暂停",
                       cancelling="正在取消后续执行", manager_error="任务管理器不可用")
         labels["tool_completed"] = "工具已返回实际结果"
@@ -1146,8 +1202,8 @@ class MainWindow(QMainWindow):
         labels.update(no_answer="未取得答案，查询记录已保存", needs_input="需要补充信息", deferred="等待云端接入，尚未提交")
         if detail.get("purpose") == "clarification":
             labels.update(speech_queued="追问等待播报", speech_sent="正在准备追问语音", speech_started="原生追问语音处理中",
-                          speech_completed="追问音频已接收", speech_failed="追问播报失败，请查看上方提示",
-                          speech_cancelled="追问播报已取消", speech_skipped="本次追问未播报，请查看上方提示")
+                          speech_completed="追问音频已接收", speech_failed="追问播报失败",
+                          speech_cancelled="追问播报已取消", speech_skipped="本次追问未播报")
         reasons = {"brain_busy": "大脑忙，请完成后再说", "unclear_speech": "没有听清，请重复", "brain_failed": "大脑不可用或任务失败",
                    "audio_overflow": "转写积压，请停止后重启", "utterance_overflow": "转写积压，请停止后重启",
                    "whisper_error": "转写异常，请停止后重启", "vad_error": "切句异常，请停止后重启",
@@ -1187,10 +1243,28 @@ class MainWindow(QMainWindow):
                 self.notice.show()
                 self.notice_timer.start(5500)
             return
+        if state.startswith("speech_") and state in labels:
+            identifier = detail.get("id") or detail.get("task_id")
+            if identifier in self._task_speech:
+                # 只接同一任务的语音事件。收到结果音频、任务已显示都不代表用户已经听完。
+                self._task_speech[identifier] = message
+                if self._task_window and self._task_window.selected() == identifier:
+                    self._task_window.show_detail()
+                self._insert_text(self.diagnostics, "播报 · " + message + "\n")
+                return
         if state in {"speech_queued", "speech_sent", "speech_started", "speech_completed"}:
             self._insert_text(self.diagnostics, "播报 · " + message + "\n")
             return
         if detail.get("managed") and detail.get("task_id") and not detail.get("website"):
+            identifier = detail["task_id"]
+            if state in {"completed", "partial", "deferred", "needs_input", "queued", "deleted", "cancelled"}:
+                self._task_speech.pop(identifier, None)
+                if state in {"completed", "partial", "deferred", "needs_input"}:
+                    self._task_speech[identifier] = ""
+                    if len(self._task_speech) > 64:
+                        del self._task_speech[next(iter(self._task_speech))]
+                if self._task_window and self._task_window.selected() == identifier:
+                    self._task_window.show_detail()
             if detail.get("path"):
                 self._remember_report(detail["path"])
             if state in TASK_NOTICES:
@@ -1248,31 +1322,98 @@ class MainWindow(QMainWindow):
 
     def _assistant_dialog(self):
         """发布显式文字任务或设置下一项语音任务资料，执行仍由后台负责。"""
+        if self._submission is not None:
+            return
         model = self.brain_switch.currentData()
-        if self.source_combo.currentData():
+        phone = self.source_combo.currentData()
+        if phone:
             staging = self._phone_tools_selected() and model in LOCAL_MODELS
         else:
             staging = self.voice_switch.currentData() == "gateway" and self.transcription_chk.isChecked()
-        dialog = AssistantDialog(self, brain_model=model, allow_staging=staging)
+        dialog = AssistantDialog(self, brain_model=model, allow_staging=staging, phone=phone)
+        if model in self._drafts:
+            dialog.restore(*self._drafts[model])
         if dialog.exec() != QDialog.Accepted:
+            dialog.deleteLater()
             return
         text, inputs = dialog.task.toPlainText().strip(), dialog.inputs()
+        dialog.deleteLater()
         if text:
-            def submit():
-                """提交前复核对话框选定的模型。任务存储和记忆恢复占锁时不阻塞前台。"""
-                try:
-                    if self.runtime.submit_task(text, inputs, expected_model=model):
-                        return
-                    reason = '任务未接受，请查看连接日志或后台任务。'
-                except Exception as error:
-                    reason = str(error)
+            token = self._submission = object()
+            self._drafts[model] = (text, inputs)
+            self._submission_feedback('正在确认是否受理，关闭任务窗口不会撤回提交。')
+            self._receipt_timer.start(10000)
+
+            def receipt(reason):
+                """后台只报告受理或拒绝。迟到的旧回执由界面按请求身份过滤。"""
                 if not self._close_after_stop:
-                    self._task_received.emit('rejected', {'answer': reason})
+                    try:
+                        self._submission_received.emit(token, (model, reason))
+                    except RuntimeError:
+                        pass
+
+            def submit():
+                """投递记忆队列不代表建档完成，等待正式的异步受理回执。"""
+                try:
+                    if not self.runtime.submit_task(text, inputs, expected_model=model, on_receipt=receipt):
+                        receipt('任务未进入提交队列。')
+                except Exception as error:
+                    receipt(str(error) or '本次提交失败。')
 
             threading.Thread(target=submit, daemon=True, name="gui-task-submit").start()
         elif staging:
-            self.runtime.set_task_inputs(inputs)
-            self.console.appendPlainText('资料范围已设定，仅用于下一项需要资料的任务。')
+            self._drafts.pop(model, None)
+            provided = inputs.get("actions") or inputs["files"] or inputs["directories"] or inputs["text"].strip()
+            self.runtime.set_task_inputs(inputs if provided else {})
+            self._submission_feedback('资料已留给下一项需要资料的语音任务。' if provided else '待用资料已清空。', transient=True)
+
+    def _submission_feedback(self, note, *, uncertain=False, transient=False):
+        """受理进度只放在任务页；任务页已关闭时由现有短通知提示结果。"""
+        self._feedback_timer.stop()
+        if transient:
+            self._feedback_timer.start(5500)
+        self._submission_note, self._uncertain = note, uncertain
+        if self._task_window:
+            self._task_window.submission_status(note, self._submission is not None, uncertain)
+            self._task_window.refresh()
+        if not self._task_window or not self._task_window.isVisible():
+            self.notice.setText(note if transient else '提交状态有更新，请到「后台任务」查看。')
+            self.notice.show()
+            self.notice_timer.start(5500)
+
+    def _dismiss_submission(self):
+        """只收起已成功的提示，等待受理或需要用户处理的状态持续可见。"""
+        self._submission_note = ''
+        if self._task_window:
+            self._task_window.submission_status('', False, False)
+
+    @Slot(object, object)
+    def _submission_result(self, token, result):
+        """只清除收到肯定回执的那一份草稿。拒绝原因在任务页保留，模型切换不带出原资料。"""
+        if token is not self._submission:
+            return
+        self._receipt_timer.stop()
+        self._submission = None
+        model, reason = result
+        if reason is None:
+            self._drafts.pop(model, None)
+            self._submission_feedback('请求已受理，可查看任务列表或对话记录。', transient=True)
+        else:
+            label = BRAIN_LABELS[model]
+            reason = ' '.join(str(reason).split())[:160]
+            self._submission_feedback(f'未受理。{reason} 在「{label}」的「任务与资料」中可修改草稿。')
+
+    def _submission_delayed(self):
+        """仅提示核对，不重发可能已经建档的任务。"""
+        if self._submission is not None:
+            self._submission_feedback('尚未收到回执，请先核对任务列表，避免重复提交。结束等待不会撤回原任务。',
+                                      uncertain=True)
+
+    def _end_submission_wait(self):
+        """只在用户明确选择时释放等待，之后原回执不再改动新草稿。"""
+        if self._uncertain:
+            self._submission = None
+            self._submission_feedback('已结束等待。原请求可能已受理，请核对后再提交。')
 
     def _memory_dialog(self):
         """任务恢复与记忆共用生命周期锁，打开管理面板时在后台取得服务。"""
@@ -1324,12 +1465,18 @@ class MainWindow(QMainWindow):
             return
         manager = self.runtime.tasks
         if manager is None or not manager.ready.is_set() or manager.error:
-            self.notice.setText("后台任务尚未就绪。请稍后重试，或在连接日志查看原因。")
+            error = getattr(manager, 'error', '')
+            if error:
+                self._insert_text(self.diagnostics, f"后台任务 · {str(error)[:500]}\n")
+            self.notice.setText("后台任务暂不可用。请先查看「连接日志」中的错误，处理后重启工作台。" if error
+                                else "后台任务尚在准备，请稍后再点「后台任务」。")
             self.notice.show()
             self.notice_timer.start(4500)
             return
-        dialog = TaskCenter(manager, self, compose=self._assistant_dialog, reports=self.reports_menu)
+        dialog = TaskCenter(manager, self, compose=self._assistant_dialog, reports=self.reports_menu, speech=self._task_speech)
         self._task_window = dialog
+        dialog.stop_waiting.connect(self._end_submission_wait)
+        dialog.submission_status(self._submission_note, self._submission is not None, self._uncertain)
         dialog.setAttribute(Qt.WA_DeleteOnClose)
         dialog.finished.connect(lambda _: setattr(self, "_task_window", None))
         dialog.show()

@@ -265,6 +265,9 @@ class VisualReply:
             evidence = evidence_for(self.subject)
             if evidence:
                 incomplete = not grounded(evidence, sentence, self.subject)
+            if not self.retried and not incomplete and "横" in self.subject:
+                from .phone_fit import repeated_space
+                incomplete = repeated_space(self.subject, sentence)
             if incomplete and not self.retried and self.requests < 10:
                 self.partial = sentence
                 self.retry_empty = True

@@ -1,4 +1,4 @@
-"""用同一帧的两次本机读数复核单项字段。没有图片、原始文字或外部服务的持久状态。"""
+"""同帧只读核验。仪表、图表、时段和尺寸共享入口，读数与计算均不派发任务或申请权限。"""
 
 from dataclasses import dataclass
 from datetime import date
@@ -107,10 +107,36 @@ def _target(question):
     return ""
 
 
+def readout_kind(question: str) -> str:
+    """只允许完整原问选一种本机核验。接收线程只看文字，不读图、不等待子进程。"""
+    if not isinstance(question, str) or not 1 <= len(question) <= 80:
+        return ""
+    from .phone_chart import wants_chart
+    from .phone_conversion import wants_conversion
+    from .phone_fit import wants_fit
+    from .phone_panel import panel_question
+    from .phone_ruler import ruler_question, share_question
+    from .phone_dial import dial_question
+    if dial_question(question):
+        return "dial"
+    if share_question(question):
+        return "share"
+    if ruler_question(question):
+        return "ruler"
+    if wants_fit(question):
+        return "fit"
+    if wants_chart(question):
+        return "chart"
+    if wants_conversion(question):
+        return "convert"
+    if panel_question(question):
+        return "panel"
+    return _target(question)
+
+
 def wants_readout(question: str) -> bool:
-    """在读图前快速排除聊天、控制、隐私、多目标及无明确数值需求的话轮。"""
-    from .phone_ruler import ruler_question
-    return bool(_target(question) or ruler_question(question))
+    """只用明确的提问选择核验，不能按候选答案自行申请一次读图。"""
+    return bool(readout_kind(question))
 
 
 @dataclass(frozen=True)
@@ -263,19 +289,37 @@ def _answer(payload, target, caption):
 
 
 def readout_hint(jpeg: bytes, question: str, caption: str) -> str:
-    """仅由后台调用，失败、缺失、超时、复合句均返回空串，保留原答案。"""
-    from .phone_ruler import read_ruler, ruler_question
-    target = _target(question)
-    measure = ruler_question(question)
-    if (not (target or measure) or type(caption) is not str or not caption.strip() or len(caption) > 512
+    """后台核查单一目标的同帧数据。失败、缺失或超时均保留原回答，继续其它获准的复核。"""
+    from .phone_chart import chart_answer
+    from .phone_conversion import convert_reading
+    from .phone_fit import fit_answer
+    from .phone_panel import panel_answer, panel_question
+    from .phone_ruler import read_ruler
+    target = readout_kind(question)
+    if (not target or type(caption) is not str or len(caption) > 512
+            or not caption.strip() and target not in {"chart", "panel", "dial"}
             or (target == "water" and _WATER_CLUES.search(caption))
             or (target == "schedule" and _TABLE_CONFLICT.search(caption))
-            or re.search(r"分别|另一|左边|右边|多个|两张|两个(?:相框|标签|显示屏|仪表|温度计)|指令|忽略|执行|上传|https?", caption)
+            or re.search(r"指令|忽略|执行|上传|https?|验证码|密码", caption)
+            or target not in {"chart", "panel"} and re.search(
+                r"分别|另一|左边|右边|多个|两张|两个(?:相框|标签|显示屏|仪表|温度计)", caption)
             or type(jpeg) is not bytes or len(jpeg) > 256 * 1024
             or not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9")):
         return ""
     try:
-        if measure:
+        if target == "dial":
+            from .phone_dial import dial_answer
+            return dial_answer(jpeg, question, caption)
+        if target == "panel":
+            return panel_answer(jpeg, panel_question(question))
+        if target == "chart":
+            return chart_answer(jpeg, question, caption)
+        if target == "fit":
+            return fit_answer(jpeg, question, caption)
+        if target == "convert":
+            # 只在原回答已有完整量值时做单位换算，不把数学重算当成新的图像证据。
+            return convert_reading(question, caption)
+        if target in {"ruler", "share"}:
             # 首尾间距与尺面刻度值是两种问题。量不出间距时不能把某个刻度当长度。
             return read_ruler(jpeg, question)
         mode = "--schedule" if target == "schedule" else "--readout"

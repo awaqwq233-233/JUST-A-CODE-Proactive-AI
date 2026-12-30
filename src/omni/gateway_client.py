@@ -377,7 +377,7 @@ class GatewayClient(VoiceClient):
             from .phone_instruments import readout_hint
             # 本机识别器只回传已匹配的字段和单位。没有任务、凭据、原始文字或网络入口。
             try:
-                checked = await asyncio.wait_for(asyncio.to_thread(readout_hint, jpeg, question, caption), 1.25)
+                checked = await asyncio.wait_for(asyncio.to_thread(readout_hint, jpeg, question, caption), 1.5)
             except (OSError, TimeoutError, ValueError):
                 checked = ""
             if guard.is_set() or guard.suspended:
@@ -390,10 +390,40 @@ class GatewayClient(VoiceClient):
         if reviewer:
             from .phone_inventory import package_review
             extra = {"packaged": True} if package_review(question, caption) else {}
+            if getattr(guard, "review_layout", ""):
+                extra["layout"] = guard.review_layout
             second = await reviewer.inspect(jpeg, question, lambda: self._local_review(guard) is None, **extra)
             if (replacement := reviewed_line(question, second, caption)) and self._bind_review(guard):
                 caption = replacement
                 self.count(phone_local_reviewed=1)
+        self._offer_caption(identifier, caption, devices, guard)
+
+    async def _review_transfer(self, identifier, caption, jpeg, question, stops, devices, guard):
+        """普通换乘问答只有在原图匹配两端时才用同一台已授权的本机模型复核。"""
+        from .phone_route import matching_diagram, transfer_answer
+
+        def unavailable():
+            """起查、读图返回和模型完成时分别检查，失效或切换设备即停止。"""
+            return not self._view_current(devices) or self._local_review(guard) is None
+
+        reviewer = self._local_review(guard)
+        if reviewer and not unavailable():
+            try:
+                verified = await asyncio.wait_for(asyncio.to_thread(matching_diagram, jpeg, stops), 1.4)
+            except (TimeoutError, OSError, ValueError):
+                verified = False
+            if verified and not unavailable():
+                second = await reviewer.inspect(jpeg, question, unavailable)
+                replacement = ""
+                if not unavailable():
+                    try:
+                        replacement = await asyncio.wait_for(
+                            asyncio.to_thread(transfer_answer, question, stops, caption, second, jpeg=jpeg), 1.4)
+                    except (TimeoutError, OSError, ValueError):
+                        pass
+                if replacement and not unavailable() and self._bind_review(guard):
+                    caption = replacement
+                    self.count(phone_local_reviewed=1)
         self._offer_caption(identifier, caption, devices, guard)
 
     def _phone_caption(self, identifier, visual, caption, devices):
@@ -406,7 +436,19 @@ class GatewayClient(VoiceClient):
         if self.phone_usb and not guard.bind_validity(lambda: self._view_current(devices)):
             return
         if self.phone_usb and getattr(visual, "explaining", False):
-            self._offer_caption(identifier + ":talk", caption, devices, guard)
+            from .phone_route import transfer_stops
+            talk = identifier + ":talk"
+            question = getattr(visual, "subject", "")
+            if (self._phone_check is None and self._remaining_inputs >= 10
+                    and (stops := transfer_stops(question)) and guard.work_plan is None
+                    and visual.request_jpeg and visual.request_jpeg is getattr(self._pipeline, "turn_jpeg", None)
+                    and guard.frame_permissions is not None and self._local_review(guard)):
+                self._phone_guard = guard
+                guard.protect(visual=False)
+                self._phone_check = asyncio.create_task(self._review_transfer(
+                    talk, caption, visual.request_jpeg, question, stops, devices, guard))
+                return
+            self._offer_caption(talk, caption, devices, guard)
             return
         if (self.phone_usb and visual.request_jpeg and self._phone_check is None and self._remaining_inputs >= 10):
             if visual.kind == "brand" and (caption in {"看不清品牌。", "这一帧没有取得清楚的描述。"}

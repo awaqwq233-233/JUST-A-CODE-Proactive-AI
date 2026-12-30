@@ -26,6 +26,20 @@ _RULER = re.compile(r"尺子|直尺|标尺|钢尺|木尺|米尺|卷尺|刻度尺
 _ENDS = re.compile(r"两端|首尾|一头到另?一头|从[\u4e00-\u9fff]{0,6}(?:头|端|尖|尾)到[\u4e00-\u9fff]{0,6}(?:头|端|尖|尾)")
 _LENGTH = re.compile(r"(?:多长|(?:几|多少)(?:厘米|公分|毫米|cm|mm)|"
                      r"(?:长[度短]?|相距|距离)[是为有]?多少)[啊呀呢嘛吗吧了么]{0,2}$")
+_SHARE = re.compile(
+    r"(?P<total>[\u4e00-\u9fffcm]{3,48}?)(?:要是|如果|假如|那么|再)?(?:我?把它)?"
+    r"(?:(?P<equal>平均分|均分|平分|等分)(?:成|为)?|分(?:成|为))"
+    r"(?P<count>[一二两三四五六七八九十0-9]{1,3})(?P<split>[段份]|等份|等分)(?:以?后|的话)?"
+    r"(?:每一?|一)小?[段份]的?(?:长度?(?:是|有|为)?多少|"
+    r"(?:长度|长)?(?:是|有|为|能有|可以有)?(?:多长|(?:几|多少)(?:厘米|毫米|公分|cm|mm)))[呢呀啊吗吧]{0,2}"
+)
+_MEASURE_ONE = re.compile(
+    r"(?:麻烦你?|请你?)?(?:帮我|给我|你)?(?:看看?|量(?:量|一?下)?|测(?:量)?(?:一?下)?)?"
+    r"[这那]一?[截条根段支片块件个张][\u4e00-\u9fff]{1,8}"
+    r"(?:量出来|量起来|量下来)?(?:总长|全长|长度|长)?(?:是|有)?"
+    r"(?:多长|(?:几|多少)(?:厘米|毫米|公分|cm|mm)?)[呢啊呀吗]{0,2}"
+)
+_SHARE_PREFIX = "按物体和尺子在同一平面估算，总长约"
 
 
 def ruler_question(question: str) -> bool:
@@ -52,6 +66,61 @@ def ruler_question(question: str) -> bool:
     return bool(re.search(r"(?:贴|挨|沿|靠|紧邻|旁|边上|并排|对照|对着|放在|放到|平放|按|比着)", subject)
                 and re.search(r"[这那一][根支段条件块片个张只]|[\u4e00-\u9fff]{1,9}(?:贴|挨|沿|靠|紧邻|放在)|"
                               r"(?:旁边|边上|旁|贴着|靠着|沿着|对照)的?[\u4e00-\u9fff]{1,8}(?:多长|长|有几)", subject))
+
+
+def _share_request(question):
+    """只允许单个实物的总长和同物等分，两个分句都完整时才接受段数与唯一单位。"""
+    if not isinstance(question, str) or not 8 <= len(question) <= 80:
+        return None
+    text = unicodedata.normalize("NFKC", question).lower()
+    if (not re.fullmatch(r"[\u4e00-\u9fffcm0-9 ,。!?.、]+", text)
+            or re.search(r"[.。]{2}|[0-9][ ,。!?.、]+[0-9]", text)):
+        return None
+    key = re.sub(r"[ ,。!?.、]", "", text)
+    match = _SHARE.fullmatch(key)
+    if not match or not (match["equal"] or match["split"].startswith("等")) or reported_speech(text):
+        return None
+    total = re.sub(r"(?:总共|一共)(?=有?多长|长|多少|几)", "", match["total"])
+    if (_EXCLUDE.search(total) or not _LENGTH.search(total) or compound(total)
+            or re.search(r"问|说|写|念|印|提到|转告|给他|听到|教我|剪|切|分成|均分|平分|等分|点击|点开|"
+                         r"题目|答案|等式|文字|字符|代码|消息|短信|微博|台词|新闻|音频|[这那]段路|道路|行程|路程", total)
+            or len(re.findall("几|多少|多长", total)) != 1):
+        return None
+    if not ruler_question(total) and ("尺" in total or not _MEASURE_ONE.fullmatch(total)):
+        return None
+    from .phone_dialogue import small_number
+    count = small_number(match["count"])
+    mm = bool(re.search("毫米|mm", key))
+    if not count or count < 2 or (mm and re.search("厘米|公分|cm", key)):
+        return None
+    return count, "毫米" if mm else "厘米"
+
+
+def share_question(question: str) -> bool:
+    """识别同尺测长再等分的整句，保留两问供一次同帧测量。"""
+    return _share_request(question) is not None
+
+
+def _share_line(total_mm, count, unit):
+    """按毫米报告总长，先用同一总长求商再舍入，不单独猜任一段。"""
+    if not 10 <= total_mm < 1000 or total_mm < count:
+        return ""
+    divisor = 1 if unit == "毫米" else 10
+    total = total_mm / divisor
+    part = round(total_mm / count, 1) / divisor
+    return f"{_SHARE_PREFIX}{total:g}{unit}，平分{count}段后每段约{part:g}{unit}。"
+
+
+def valid_share_line(text: str, question: str) -> bool:
+    """仅复核本机回执格式和等分算术，不能以文字校验代替图像读尺证据。"""
+    request = _share_request(question)
+    if not request or not isinstance(text, str) or len(text) > 72:
+        return False
+    match = re.match(_SHARE_PREFIX + r"([0-9]{1,3}(?:\.[0-9])?)(厘米|毫米)，", text)
+    if not match:
+        return False
+    total_mm = round(float(match[1]) * (10 if match[2] == "厘米" else 1))
+    return text == _share_line(total_mm, *request)
 
 
 @dataclass(frozen=True)
@@ -239,6 +308,9 @@ def _glyph(cv, ink, digit):
     best = score.reshape(len(labels), -1).min(axis=1)
     i, j = np.argsort(best)[:2]
     if digit:
+        # 细竖笔的 1 在重采样后可能只剩窄竖条，不能误当成宽体的 4 等数字。
+        if ratio < .48 and labels[i] != "1":
+            return ""
         if round(float(best[i]), 3) < .16 and round(float(best[j] - best[i]), 3) >= .04:
             return labels[i]
     elif i < 2 and round(float(best[i]), 3) < .23 and round(float(min(best[2:]) - best[i]), 3) > .10:
@@ -304,17 +376,22 @@ def _calibrated(cv, gray, scale):
     band = gray[round(y + .01 * p):round(y + .98 * p)]
     if not band.size:
         return False
-    ink = np.uint8((background - band.astype(np.float32)) * scale.polarity > max(20, contrast * .38))
-    marked = []
-    for slot, i in enumerate(range(scale.phase, len(scale.visible), scale.subdivisions)):
-        x = scale.start + p * i / scale.subdivisions
-        left, right = round(x - .48 * p), round(x + .48 * p)
-        if 0 <= left < right <= gray.shape[1]:
-            number = _number(cv, ink[:, left:right], p)
-            if number is not None:
-                marked.append((slot, number))
+    # 旋正后的粗字笔画可能粘连。可提高分割对比度补读，原来清晰的数字始终参与核验。
+    shade = (background - band.astype(np.float32)) * scale.polarity
+    marked = {}
+    for threshold in (.38, .54):
+        ink = np.uint8(shade > max(20, contrast * threshold))
+        for slot, i in enumerate(range(scale.phase, len(scale.visible), scale.subdivisions)):
+            x = scale.start + p * i / scale.subdivisions
+            left, right = round(x - .48 * p), round(x + .48 * p)
+            if 0 <= left < right <= gray.shape[1]:
+                number = _number(cv, ink[:, left:right], p)
+                if number is not None and marked.setdefault(slot, number) != number:
+                    return False
+        if len(marked) >= 4:
+            break
     step = 1 if tag == "cm" else 10
-    return len(marked) >= 4 and any(len({n - k * dx for k, n in marked}) == 1 for dx in (step, -step))
+    return len(marked) >= 4 and any(len({n - k * dx for k, n in marked.items()}) == 1 for dx in (step, -step))
 
 
 def _profile(mask, height):
@@ -340,6 +417,26 @@ def _profile(mask, height):
             return None
         tapered.append(narrow)
     return tapered
+
+
+def _edge(roi, end, step, y, h, pitch):
+    """沿平端中央多行以物体和局部背景的中间色定位，消去旋转和 JPEG 色边引入的虚长。"""
+    radius = max(3, round(.15 * pitch))
+    xs = end + step * np.arange(-radius, radius + 1)
+    if min(xs) < 0 or max(xs) >= roi.shape[1]:
+        return None
+    colors = np.median(roi[y + round(.27 * h):y + round(.73 * h), xs], axis=0)
+    outside = np.median(colors[-3:], axis=0)
+    contrast = np.median(colors[:3], axis=0) - outside
+    if np.max(abs(contrast)) < 38:
+        return None
+    fraction = (colors - outside) @ contrast / (contrast @ contrast)
+    crossing = np.flatnonzero(np.diff(fraction >= .5))
+    if len(crossing) != 1:
+        return None
+    i = crossing[0]
+    edge = xs[i] + step * (fraction[i] - .5) / (fraction[i] - fraction[i + 1])
+    return float(edge) if abs(edge - end) <= 2.5 else None
 
 
 def _extent(roi, origin, scale, mask, x, y, w, h):
@@ -384,6 +481,10 @@ def _extent(roi, origin, scale, mask, x, y, w, h):
         tail = roi[y + round(.35 * h):y + round(.65 * h), outside]
         if not reference.size or not tail.size or np.max(abs(np.median(reference, axis=(0, 1)) - np.median(tail, axis=(0, 1)))) > 11:
             return None
+        if not tips[side]:
+            end = _edge(roi, end, step, y, h, p)
+            if end is None:
+                return None
         ends[side] = end
     return float((ends[1] - ends[0]) / p)
 
@@ -395,7 +496,8 @@ def _object_length(cv, rect, scale):
     last = round(scale.base - max(1.5, .05 * p))
     if last <= 0:
         return None
-    roi = rect[max(0, round(last - 2.5 * p)):last, first:round(scale.end + 1.65 * p)]
+    # 稍宽的扁带也须在上缘之外留下可见背景，供两端分别比对。
+    roi = rect[max(0, round(last - 3.2 * p)):last, first:round(scale.end + 1.65 * p)]
     if roi.shape[0] < p * .6 or roi.shape[1] < p * 4:
         return None
     seen = np.max(roi, axis=2) > 3
@@ -456,7 +558,8 @@ def _measure(cv, image):
 
 def read_ruler(jpeg: bytes, question: str) -> str:
     """后台读取已授权的本轮单张基线 JPEG。无网络、不留存，不确定或解码失败不覆盖原答。"""
-    if (not ruler_question(question) or not isinstance(jpeg, bytes) or not 64 <= len(jpeg) <= 256 * 1024
+    request = _share_request(question)
+    if (not (request or ruler_question(question)) or not isinstance(jpeg, bytes) or not 64 <= len(jpeg) <= 256 * 1024
             or not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9")
             or jpeg.count(b"\xff\xd8") != 1 or jpeg.count(b"\xff\xc0") != 1
             or re.search(rb"\xff[\xc1-\xc3\xc5-\xc7\xc9-\xcb\xcd-\xcf]", jpeg)):
@@ -480,6 +583,8 @@ def read_ruler(jpeg: bytes, question: str) -> str:
         return ""
     if length is None or not 1 <= length < 100:
         return ""
+    if request:
+        return _share_line(round(length * 10), *request)
     if re.search("毫米|mm", unicodedata.normalize("NFKC", question).lower()):
         value = f"{round(length * 10)}毫米"
     else:

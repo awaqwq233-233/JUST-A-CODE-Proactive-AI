@@ -6,6 +6,16 @@ from .dialogue import incomplete_transcript, visual_key
 from .phone_schedule import schedule_question
 
 
+PRINTED_IDENTITY = "只读画面里印的品牌和型号保留字母数字和连字符不读其他字段"
+_IDENTITY = re.compile(
+    r"(?:我(?:在|正|正在|要)?(?:填|填写|登记|核对|记录)(?:个|一份)?(?:设备|资产|物品|产品)?(?:登记表|清单|台账|信息表)[呢啊]?)?"
+    r"(?:请你?|帮我)?(?:读一下|看看|看下|读读|看一下)?(?:[这那]一?[台件个部]?|它)?(?:设备|机器|产品|机身|机子)?的?"
+    r"(?:底下|底部|背面|背后|正面|底面|外壳|铭牌|标签|标牌|贴纸|包装盒)上?(?:印|标|写|刻)(?:着|的|了)?"
+    r"(?:的?是)?(?:哪个|哪家|什么|啥)?(?:品牌|牌子|厂牌)(?:是什么|是哪家|是哪个)?[呀啊呢]?"
+    r"(?:还有|和|跟|以及)?(?:产品|设备)?(?:型号|机型)(?:分别)?(?:是哪个|是啥|是什么|怎么写的?|写的是什么|是多少|怎么念|怎么读)[呀啊呢]?"
+)
+
+
 _WRONG_SOURCE = re.compile(
     r"[\x00-\x1f“”‘’「」『』\x22\x60<>@]|https?|隐私|保密|私人|密码|口令|验证码|序列号|账号|"
     r"身份证|证件|住址|地址|电话|联系|人脸|姓名|条码|二维码|收款|转账|支付|付款|银行卡|"
@@ -277,6 +287,8 @@ def view_only_question(text):
     key = visual_key(text)
     if not re.fullmatch(r"[a-z0-9一-鿿]{3,80}", key) or _WRONG_SOURCE.search(key):
         return ""
+    if _IDENTITY.fullmatch(key):
+        return PRINTED_IDENTITY
     if "打开" in key or re.search(r"开启|解开|松开", key):
         # 只认可明确要求后台照旧的独立旁语。它不构成后台继续、暂停、取消的授权。
         part = visual_key(_BACKGROUND.sub("", text))

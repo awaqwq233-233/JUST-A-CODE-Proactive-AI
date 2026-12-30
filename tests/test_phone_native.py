@@ -83,9 +83,24 @@ def test_every_twenty_item_sequence(voice):
                     assert np.array_equal(pcm[cursor:cursor+len(source)], source)
                     cursor += len(source)
                     delay = gap if i != end else 1920
+                    if i == 10 and step == -1 and i != end:
+                        delay = max(delay, 4800)
                     assert not pcm[cursor:cursor+delay].any()
                     cursor += delay
                 assert cursor == len(pcm)
+
+
+def test_separate_ten_from_the_next_digit(voice):
+    """只延长连读歧义处，边界索引和慢速倒数都仍由实际样本决定。"""
+    for line, delays in [("11、10、9、8。", (140, 200, 140)), ("11，10，9，8。", (350, 350, 350)),
+                         ("9、10、11。", (140, 140)), ("11、10。", (140,))]:
+        pcm, offsets = voice.count_audio(line)
+        assert len(offsets) == len(delays) + 1
+        for ((begin, clip), (end, _)), gap in zip(zip(offsets, offsets[1:]), delays):
+            assert end - begin - len(clip) == gap * 24
+            np.testing.assert_array_equal(pcm[begin:begin + len(clip)], clip)
+        start, clip = offsets[-1]
+        assert len(pcm) - start - len(clip) == 80 * 24
 
 
 @pytest.mark.parametrize("text", [

@@ -18,7 +18,7 @@ from .phone_interrupt import MAX_HOLD
 from .phone_labels import (CUE, NO_FRAME_CUE, SEARCH_CUE, SEARCH_FAILED, SEARCH_MISS, TARGET_CUE, WEB_FAILED, LabelReading,
                            label_answer, matches_labels, read_labels, valid_evidence)
 from .phone_products import BRANDS, matches, product_kind
-from .phone_receipt import failure, observation, valid_cloud_line
+from .phone_receipt import _PRIVATE, _sensitive, failure, observation, receipt, valid_cloud_line
 from .phone_recall import NO_RECALL
 from .phone_search import identify
 from .phone_target import target_frame, target_position
@@ -38,6 +38,107 @@ _BRAND_DETAIL = re.compile(r"[红蓝绿黄紫黑白灰粉橙金银棕]色|[单�
                            r"金属|塑料|玻璃|皮革|木质|圆形|长方|折叠|纹理|外形像|看起来像")
 _BRAND_GUESS = re.compile(r"可能|也许|或许|大概|猜|疑似|貌似|似乎|好像|应该|不一定|未必|不敢|"
                           r"不(?:是|像)|未确认|模糊|或者|还是|仿制|兼容|适配|配件|[？?]")
+_VALUE = r"(?:0|[1-9][0-9]{0,4})(?:\.[0-9]{1,3})?"
+_YEAR = r"(?:19|20)[0-9]{2}年"
+_DATE = r"(?:[1-9]|1[0-2])月(?:[1-9]|[12][0-9]|3[01])日"
+_EVENT = r"(?:发货|寄件|出库|签收|收货|购买|下单|付款|生产|到期)日期"
+_CLOCK = r"(?:[0-9]|1[0-9]|2[0-3])点(?:零[1-9]分|[1-5][0-9]分)?"
+_DAY = rf"(?:周[一二三四五六日末]|工作日|(?:{_YEAR})?{_DATE})"
+_HOURS = rf"{_CLOCK}到{_CLOCK}"
+_READOUT = {
+    "size": rf"标签上的尺寸是{_VALUE}乘{_VALUE}(?:厘米|毫米)。",
+    "ruler": rf"按物体和尺子在同一平面估算，长约{_VALUE}(?:厘米|毫米)。",
+    "room": rf"仪表显示的室温是-?{_VALUE}摄氏度。",
+    "water": rf"仪表(?:显示的室温是-?{_VALUE}摄氏度|上标的是室温)，不能据此确定水温。",
+    "schedule": (rf"(?:表上写着，{_DAY}(?:不开放|{_CLOCK}(?:开始|结束)开放|的开放时段是{_HOURS}(?:、{_HOURS}){{0,3}})"
+                 rf"|(?:按表上安排(?:来得及)?|来不及了|到时还不能进，{_CLOCK}开始开放)，{_DAY}{_CLOCK}停止入场)。"),
+}
+
+
+def _valid_readout(text, question):
+    """答句必须与提问所选的单一字段匹配。对照尺寸单位、指针和红线、测量边界及日期口径。"""
+    from .phone_instruments import _DAYS, readout_kind
+    kind = readout_kind(question)
+    if kind == "convert":
+        # 仅复算同帧首答给出的数值，不把换算结果当成第二次图像识别凭据。
+        from .phone_conversion import valid_conversion_line
+        return valid_conversion_line(text, question)
+    if kind == "panel":
+        from .phone_panel import panel_question, valid_gauge_line
+        panel = panel_question(question)
+        return (panel is not None and panel.mode == "gauge" and valid_gauge_line(text)
+                and bool(panel.target) == ("红线" in text)
+                and (not panel.unit or (panel.unit == "celsius") == ("摄氏度" in text)))
+    if kind == "chart":
+        from .phone_chart import valid_chart_line
+        return valid_chart_line(text, question)
+    if kind == "dial":
+        from .phone_dial import valid_dial_line
+        return valid_dial_line(text, question)
+    if kind == "share":
+        from .phone_ruler import valid_share_line
+        return valid_share_line(text, question)
+    if kind == "fit":
+        from .phone_fit import valid_fit_line
+        return valid_fit_line(text, question)
+    if kind in ("cm", "mm"):
+        if not text.endswith("厘米。" if kind == "cm" else "毫米。"):
+            return False
+        kind = "size"
+    if kind in _READOUT:
+        return bool(re.fullmatch(_READOUT[kind], text))
+    if label := _DAYS.get(kind.removesuffix("_year")):
+        if kind.endswith("_year") and re.fullmatch(rf"图里的{_YEAR}是新品标注，不能据此确定{label[:2]}年份。", text):
+            return True
+        # 相近日期只有明确说明所问字段缺失时才可以作为补充，不能拿发货日冒充签收日。
+        data = re.fullmatch(rf"图上标的({_EVENT})是{_YEAR}{_DATE}(?:，没读到({_EVENT}))?。", text)
+        return bool(data and (data[2] or data[1]) == label)
+    return False
+
+
+def _readout_line(text, question):
+    """只签本机核验器可重建的有限字段，不允许把自由转写、指令或整张表的文字送去补读。"""
+    if type(text) is not str or not 1 <= len(text) <= 112 or not _valid_readout(text, question):
+        return None
+    signed = receipt("completed", text, public=True)
+    return signed.cloud if signed.cloud == text else None
+
+
+def _same_readout(line, caption):
+    """等值读法保留实时原声。仅消去明确的字段引导语，绝不忽略小数点、单位、否定和限定词。"""
+    if bailian_prompt.matches(line, caption):
+        return True
+    value = unicodedata.normalize("NFKC", caption).strip()
+    if line.startswith("标签上的尺寸是"):
+        value = re.sub(r"^(?:(?:这张)?标签上?的?)?(?:尺寸(?:是|为))?", "", value)
+        value = re.sub("(?i)cm", "厘米", re.sub("(?i)mm", "毫米", value))
+        value = re.sub(r"(厘米|毫米)(?=\s*[xX×*乘].*\1[。.!！]?$)", "", value)
+        value = re.sub(r"(?<=\d)\s*[xX×*]\s*(?=\d)", "乘", value)
+        return bailian_prompt.matches(line.removeprefix("标签上的尺寸是"), value)
+    if line.startswith("仪表显示的室温是") and "水温" not in line:
+        value = re.sub(r"^(?:当前|现在|这里的|仪表显示的)?(?:室内温度|室温)(?:是|为)?", "", value)
+        value = re.sub(r"°[Cc]", "摄氏度", value)
+        return bailian_prompt.matches(line.removeprefix("仪表显示的室温是"), value)
+    if line.startswith("表上写着，"):
+        value = re.sub(r"^(?:表上写着|时间表上显示),?", "", value)
+        value = re.sub(r"^(?:星期|礼拜)", "周", value)
+        value = re.sub(r"(?:开门|开馆|开始营业)(?=[。.!！]?$)", "开始开放", value)
+        value = re.sub(r"(?:关门|闭馆|结束营业)(?=[。.!！]?$)", "结束开放", value)
+        return bailian_prompt.matches(line.removeprefix("表上写着，"), value)
+    if line.startswith("图上标的"):
+        return bailian_prompt.matches(line.removeprefix("图上标的"), value.removeprefix("单据上的"))
+    return False
+
+
+def readout_voice(client, text, gate):
+    """临时补读资格只属于正在验证的本次话轮、原音色和同一份回执，不能拿同文另开语音。"""
+    owner = getattr(gate, "readout_owner", None)
+    return (type(owner) is CloudReply and owner.client is client and owner._readout_gate is gate
+            and gate.playback is owner.guard and owner.readout_line is text and valid_cloud_line(text)
+            and not owner.cancelled() and owner.guard.preparing() and not owner.handles_task
+            and not owner.guard.manual and owner.complete and owner._view_access is not None
+            and owner._view_access in owner.guard.playback_permissions()
+            and _valid_readout(str(text), owner.recall_question))
 
 
 def catalog_voice(client, text, gate):
@@ -180,12 +281,15 @@ class CloudReply:
         self.calculation = ""
         self.frame = self.brand_frame = self.view = None
         self.table_frame = None
+        self.readout_frame = self.readout_line = self._readout_gate = self._view_access = None
         self.brand_question = self.brand_search = self.brand_narration = False
         self._brand_at_opening = getattr(client, "consent_brand_search", False) is True
         self.search_validity = None
         if item_id and client.phone_usb:
             # 在收到开口时定下可用路线。最终转写只会收窄资格，不能把旧图改投另一服务。
             self._bind_search_route()
+            if callable(access := getattr(client, "view_validity", None)):
+                self._view_access = access(devices)
         self.image_withheld = self.image_filtered = False
         self.audio = []
         self.samples = 0
@@ -228,6 +332,7 @@ class CloudReply:
         if self.check is not None and not self.check.done():
             self.check.cancel()
         self.frame = self.brand_frame = self.notice = self.pending_narration = self.detail_audio = None
+        self.readout_frame = self.readout_line = self._readout_gate = self._view_access = None
         self._detail_until = 0.
         self.label_evidence = self.recall_question = ""
         self.table_frame = None
@@ -306,6 +411,38 @@ class CloudReply:
         self.brand_search = (self._brand_at_opening and self.search_validity is not None and self._brand_allowed()
                              and target_position(text) != "unclear"
                              and self._bind_search_route(brand=True))
+
+    def confirm_readout(self, text, frame):
+        """只保留已绑定、已送主连接的单一视觉问题原帧。转述、隐私、操作和其他通道均不借用。"""
+        if (not self._view_access or not self.visual or self.recall_question != text or not self.committed
+                or self.guard.manual or self.guard.submitted or self.handles_task or self.recalling or self.fields
+                or self.image_withheld or self.image_filtered or self.brand_frame is not None or self.superseded
+                or type(frame) is not bytes or not 4 < len(frame) <= bailian_protocol.MAX_IMAGE_BYTES
+                or not frame.startswith(b"\xff\xd8") or not frame.endswith(b"\xff\xd9")
+                or not 1 <= len(text) <= 100 or reported_speech(text) or "\ufffd" in text
+                or _PRIVATE.search(re.sub(r"\s+", "", unicodedata.normalize("NFKC", text)))
+                or re.search(r"指令|姓名|电话|证件|订单号|二维码", text)):
+            return
+        try:
+            from .phone_instruments import wants_readout
+            from .phone_panel import panel_question
+            if (panel := panel_question(text)) and panel.mode != "gauge":
+                return
+            if wants_readout(text) and self.guard.bind_validity(self._view_access):
+                self.readout_frame = frame
+        except (ImportError, ValueError, RuntimeError):
+            self.client.count(phone_readout_errors=1)
+
+    def pending_readout(self):
+        """只为明确的短读数等主响应结束。超过暂存窗口或字幕不可信时永久回到原声，不再追补。"""
+        if self.readout_frame is None:
+            return False
+        if (self.samples <= 12 * 24000 and not self.guard.submitted and not self.response_cancelled
+                and not self.overflow and not self.voice_invalid and not self.caption_invalid
+                and (not self.complete or self.transcript_done and self.audible and self.audio and self.spoken)):
+            return True
+        self.readout_frame = None
+        return False
 
     def classify(self, text):
         """播放期间只放行明确的问句、纠正和招呼。插话识别失败时不触碰其他回答。"""
@@ -533,6 +670,8 @@ class CloudReply:
 
     def caption(self):
         """只取来源一致、非静音且已完整结束的语音字幕，不把纯文字或局部增量作为观察结果。"""
+        if self.readout_line is not None:
+            return self.label_evidence if self.guard.submitted and not self.cancelled() else ""
         if (not self.needs_caption or not self.complete or not self.transcript_done or not self.audible
                 or self.overflow or self.caption_invalid or self.voice_invalid or self.response_cancelled):
             return ""
@@ -608,7 +747,7 @@ class CloudReply:
             if (marker is self.guard and marker.answer_copy is not None
                     and name in ("phone_label_evidence", "phone_visual_recall")):
                 receipt = marker.model_receipt if name == "phone_label_evidence" else marker.repeat_model
-                if receipt is not None and receipt.caption == text:
+                if text is self.readout_line or receipt is not None and receipt.caption == text:
                     marker.answer_copy.append(pcm)
             self.client.callbacks.on_audio_chunk(pcm.tobytes())
             self.client.count(**{name + "_samples": len(pcm)})
@@ -622,6 +761,8 @@ class CloudReply:
     def deliver_pending_notice(self):
         """此前已合成的补查结果也要在实际出队时复核授权。被撤回时原始答复仍能完整交付。"""
         notice, self.notice = self.notice, None
+        if self.readout_line is not None and notice[0] is self.readout_line:
+            self.label_evidence = observation(self.readout_line)
         if self.guard.product_spec and notice[2] == "phone_label_evidence" and not self.cancelled():
             from .phone_product_question import spec_notice
             spec_notice(self.client.callbacks, self.guard.product_spec)
@@ -751,6 +892,9 @@ class CloudReply:
         if self._catalog and self._catalog[0] is text:
             gate.catalog_owner = self
             self._catalog_gate = gate
+        if self.readout_line is not None and text is self.readout_line:
+            gate.readout_owner = self
+            self._readout_gate = gate
         try:
             pcm = None if gate() else await self.client.prompt_audio(text, gate)
         except Exception:
@@ -760,6 +904,8 @@ class CloudReply:
         finally:
             if self._catalog_gate is gate:
                 self._catalog_gate = gate.catalog_owner = None
+            if self._readout_gate is gate:
+                self._readout_gate = gate.readout_owner = None
         if cancelled():
             return None
         if gate.deferred:
@@ -888,6 +1034,32 @@ class CloudReply:
         self.search_validity = access
         return await self._verify(None)
 
+    async def _verify_readout(self):
+        """一次同帧复核。失败或等值保留原声，确认有冲突后只允许交付核验句，即使补声失败。"""
+        caption = self.without_offer(self.spoken)
+        self.pending_text = self.spoken
+        try:
+            from .phone_instruments import readout_hint
+            if (not self.guard.preparing() or not caption.strip() or len(caption) > 512
+                    or _sensitive(unicodedata.normalize("NFKC", caption))
+                    or re.search(r"[\x00-\x1f\ufffd]|姓名|电话|证件|二维码|订单号|付款码", caption)):
+                return None
+            self.client.count(phone_readout_checks=1)
+            answer = await asyncio.wait_for(
+                asyncio.to_thread(readout_hint, self.readout_frame, self.recall_question, caption), 1.5)
+            if self.cancelled() or not self.guard.preparing() or not (line := _readout_line(answer, self.recall_question)):
+                return None
+            self.client.count(phone_instrument_readings=1)
+            if _same_readout(line, caption):
+                return None
+        except Exception:
+            self.client.count(phone_readout_errors=1)
+            return None
+        finally:
+            self.readout_frame = None
+        self.readout_line = line
+        return await self._narrate(line, "phone_label_evidence")
+
     async def _verify_brand(self):
         """可辨认的同帧商标优先。明确授权时才尝试单次补查，失败保留原声的有效线索。"""
         frame, self.brand_frame = self.brand_frame, None
@@ -996,6 +1168,8 @@ class CloudReply:
         if self.visual_without_frame:
             self.client.count(phone_visual_no_frame=1)
             return await self._narrate(NO_FRAME_CUE, "phone_no_frame_cue")
+        if self.readout_frame is not None:
+            return await self._verify_readout()
         if self.brand_frame is not None:
             return await self._verify_brand()
         if self.handles_task and not self.fields:

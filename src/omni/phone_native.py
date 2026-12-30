@@ -184,6 +184,9 @@ class NativeVoice:
             positions.append((start, clip))
             # 声卡只接收一整段，词间停顿与网络、GPU 负载和上行节拍无关。
             pause = tail_ms if i + 1 == len(words) else gap_ms
+            # 倒数时“十、九”紧连容易听成“十九”。仅在可连成另一个数词的边界留足间隙。
+            if word == "十" and i + 1 < len(words) and words[i + 1] in NUMBERS[1:10]:
+                pause = max(pause, 200)
             gap = np.zeros(OUTPUT_RATE * pause // 1000, dtype="<f4")
             pieces.extend((clip, gap))
             start += len(clip) + len(gap)

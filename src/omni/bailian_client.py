@@ -20,7 +20,7 @@ from .bailian_voice import selected_voice
 from .dialogue import playback_stop
 from .phone_address import not_addressed, request_text
 from .phone_playback_history import HeardReply, PlaybackHistory
-from .phone_cloud import MAX_REPLY_SECONDS, CloudReply, PhoneImagePreview, catalog_voice
+from .phone_cloud import MAX_REPLY_SECONDS, CloudReply, PhoneImagePreview, catalog_voice, readout_voice
 from .phone_dialogue import (LONG_COUNT_THRESHOLD, canonical_count, fact_followup, fact_relation, followup_request,
                              number_answer)
 from .phone_interrupt import RESUME_CUES, PhoneInterruption
@@ -403,9 +403,10 @@ class _Conversation:
                 continue
             if turn.waiting and (self.client.phone_usb or turn.protected):
                 return
-            if turn.guard.paused and (turn.handles_task or turn.brand_narration or turn.guard.product_question):
+            if turn.guard.paused and (turn.handles_task or turn.brand_narration or turn.guard.product_question
+                                      or turn.readout_frame is not None or turn.readout_line is not None):
                 return
-            if not turn.check and turn.pending_brand():
+            if not turn.check and (turn.pending_brand() or turn.pending_readout()):
                 if turn.complete and not turn.guard.paused:
                     self._start_check(turn, turn.verify(self._pump))
                 return
@@ -677,6 +678,8 @@ class _Conversation:
                 and not (failed or stop or switch or numeric or turn.handles_task or turn.plan_failed or turn.recalling
                          or turn.guard.product_followup or turn.brand_question)):
             related = fact_followup(text, turn.guard.prior_relation, self.interruption.clock())
+        # 分类后普通视觉问答会释放开口图。仅在同一完整输入项确实需要读数时才继续保留。
+        opening = turn.frame
         if not stop and (turn.guard.is_set() or turn.handles_task and turn is not self.turn
                          or not self._classify(turn, switch or related or text)
                          or (failed and self.client.phone_usb)
@@ -689,6 +692,8 @@ class _Conversation:
         if failed:
             self.callbacks.on_task_event("transcription_rejected", {"reason": "no_transcription"})
         else:
+            if bound and turn is self.turn and opening and not (stop or switch or related or numeric):
+                turn.confirm_readout(text, opening)
             self.callbacks.on_user_transcript(original_text)
             self.client.count(transcriptions=1)
         if stop:
@@ -1079,12 +1084,8 @@ class BailianClient(VoiceClient):
                 and all(type(value) is bool for value in routes) and self._brand_route == routes
                 and (not self.consent_image_search or self.search_settings is self.settings is not None))
 
-    def search_validity(self, devices, *, brand=False):
-        """固定本次查询的路线、连接和音色。声卡仅复查内存标志，不访问工作服务或播放标记。"""
-        image, web, reverse = self.consent_image_search, self.consent_web_search, self.consent_reverse_search
-        if (not all(type(value) is bool for value in (image, web, reverse)) or image + web + reverse != 1
-                or brand and not self._brand_allowed()):
-            return None
+    def view_validity(self, devices):
+        """本次画面只属原连接、采集和音色。声卡仅复查内存标志，不访问设备或其他服务。"""
         active, session = self._devices, self._phone_session
         voice, settings = self.voice, self.settings
         if (devices is None or active is not None and active is not devices
@@ -1092,16 +1093,29 @@ class BailianClient(VoiceClient):
             return None
 
         def current():
-            """只有原有授权和输入连接仍有效，已暂存的联网短句才能继续送到耳机。"""
+            """画面授权不含联网查图，单独撤销它即可撤回待播读数。"""
             return (self._devices is active and self._phone_session is session and self._view_allowed()
                     and self.voice == voice and self.settings is settings
-                    and (not brand or self.consent_brand_search is True)
-                    and self.consent_image_search is image and self.consent_web_search is web
-                    and self.consent_reverse_search is reverse and (not image or self.search_settings is settings)
                     and not getattr(devices, "disconnected", False) and not devices.error
                     and not devices.stop_event.is_set())
 
         return current if current() else None
+
+    def search_validity(self, devices, *, brand=False):
+        """联网短句在原画面授权之外另行绑定唯一检索路线与配置。"""
+        image, web, reverse = self.consent_image_search, self.consent_web_search, self.consent_reverse_search
+        if (not all(type(value) is bool for value in (image, web, reverse)) or image + web + reverse != 1
+                or brand and not self._brand_allowed()):
+            return None
+        view = self.view_validity(devices)
+
+        def current():
+            """已入队的联网语音不可跨越授权、配置或服务切换。"""
+            return (view() and (not brand or self.consent_brand_search is True)
+                    and self.consent_image_search is image and self.consent_web_search is web
+                    and self.consent_reverse_search is reverse and (not image or self.search_settings is self.settings))
+
+        return current if view and current() else None
 
     def test_phone_view(self, kind):
         """只接受二级调试菜单的两种固定动作，按键时定帧，所有耗时工作留在当前连接的异步队列。"""
@@ -1122,6 +1136,8 @@ class BailianClient(VoiceClient):
         """仅已授权的手机云端会话按需请求同音色播报。失败保留原字幕与用户的续播决定权。"""
         def allowed():
             """原厂答复必须持续持有当前话轮与原始授权，普通任务短句仍然不能脱离任务服务。"""
+            if type(cancelled) is bailian_prompt.NarrationGuard and getattr(cancelled, "readout_owner", None) is not None:
+                return readout_voice(self, text, cancelled)
             if type(cancelled) is bailian_prompt.NarrationGuard and getattr(cancelled, "catalog_owner", None) is not None:
                 return catalog_voice(self, text, cancelled)
             return not isinstance(text, CloudLine) or self.phone_work_factory is not None
@@ -1130,7 +1146,9 @@ class BailianClient(VoiceClient):
                 or getattr(cancelled, "catalog_claimed", False) is True or not allowed()
                 or not self.voice or self._stop.is_set() or cancelled() or not bailian_prompt.permitted(text)):
             return None
-        if type(cancelled) is bailian_prompt.NarrationGuard and getattr(cancelled, "catalog_owner", None) is not None:
+        if type(cancelled) is bailian_prompt.NarrationGuard and (
+                getattr(cancelled, "catalog_owner", None) is not None
+                or getattr(cancelled, "readout_owner", None) is not None):
             # 首次通过后立即消费本轮生成资格，不让并发重放重复计费。挂起后恢复会单独创建新门。
             cancelled.catalog_claimed = True
         key = self.voice, text
