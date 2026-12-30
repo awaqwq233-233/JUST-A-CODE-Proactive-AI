@@ -544,7 +544,10 @@ def plan_turn(text, prior=""):
     if _POWER_TERMS.fullmatch(key):
         return None
     if re.search("转到", guard_key) and label_fields(original):
+        # 第一人称已经翻转一件实物。不能用此豁免拼接“转到账号、网页、文件夹”等其它动作。
         guard_key = re.sub(r"转到(?=(?:背|正|侧|另一)面给你看)", "转向", guard_key)
+        guard_key = re.sub(r"^(我(?:已经|刚刚?|现在)?把[一-鿿]{1,12}?)转到"
+                           r"(?=(?:背|正|侧|另一)面了(?:你|请|帮我|替我|给我|麻烦))", r"\1转向", guard_key)
     if _COMMAND.search(guard_key) or re.search(r"运行(?!测试|状态|情况|内存|了?(?:多久|多长时间))|脚本|shell|终端|发邮件|发消息|发微信|转给|发布到|"
                                         r"(?:然后|之后|后|再|并且|顺便|同时|和)(?:帮我|给我)?(?:打开|启动|操作|点击|发送|输入|执行它|执行指令|照着做)", key):
         return clarification(text, "这条指令超出了语音工具的范围，没有执行。")
@@ -556,7 +559,9 @@ def plan_turn(text, prior=""):
         return None
     from .task_pipeline import route_instruction
     from src.brain.agent.weather_document import phone_document_query
-    from src.tools.phone_weather import forecast_choices, unclear_period, weather_request
+    from src.tools.phone_weather import (
+        clarify_weather_region, forecast_choices, unclear_period, weather_request,
+    )
     command, action = local_command(text)
     if command:
         if action == "open_app" and ambiguous_open(text, key):
@@ -623,6 +628,8 @@ def plan_turn(text, prior=""):
     if not produces and (combined := _forecast_and_read(text)):
         return combined
     forecast = weather_request(text)
+    if not forecast and not produces and (prompt := clarify_weather_region(text)):
+        return clarification(text, prompt)
     if not forecast and not produces and unclear_period(text):
         return clarification(text, "想查哪一天，从几点到几点的天气？跨夜可以说今晚到明早。")
     if not forecast and not produces and (prompt := forecast_choices(key)):

@@ -90,8 +90,8 @@ _VOCATIVE = re.compile(
 _SOURCE_TIME = r"(?:刚才|刚刚|今天|昨天|昨晚|早上|晚上|之前|刚)"
 _SOURCE_PLACE = r"(?:旁边|后面|前面|前排|后排|背后|车里|楼道里|家里|路上|群里|小区群里|班里|路边|隔壁桌?|邻桌)"
 _MEDIUM = r"(?:广播|收音机|电台|电视|视频|短视频|新闻|直播|录音|广告|节目|播客|电影|耳机|手机)"
-_SPEAKER = (rf"(?:{_ADDRESSEE}|同桌|邻居|朋友|路人|小孩|孩子|男孩|女孩|同伴|游客|家人|主持人|主播|"
-            r"送货员|快递员|收银员|导购|讲解员|工作人员|"
+_SPEAKER = (rf"(?:(?:送货员|快递员|收银员|导购|讲解员|工作人员|店员|销售员|客服|服务员)(?:[小老][一-鿿])?|"
+            rf"{_ADDRESSEE}|同桌|邻居|朋友|路人|小孩|孩子|男孩|女孩|同伴|游客|家人|主持人|主播|"
             r"解说员|演员|旁白|[他她它]们?|别人|人|[小老][\u4e00-\u9fff])")
 _RECOUNT = re.compile(
     rf"^我(?:们)?(?:{_SOURCE_TIME}|正在|正|之前|刚刚才)?(?:(?:和|跟|同|对){_SPEAKER}"
@@ -438,6 +438,11 @@ def reported_speech(text):
     from .phone_request import mentioned_only
     if other_audience(text, key) or mentioned_only(key):
         return True
+    if re.match(r"^(?:手机|电脑|平板|电视|手表|那块|这块|那个|这个)?(?:屏幕|显示屏|大屏|屏|牌子|纸条|标签|弹窗)"
+                r"(?:上面?|里|中)?(?:写的是|显示的是|出现的(?:内容|文字)是|有一行字是)"
+                r"(?=.{0,48}(?:请你|帮我|替我|给我|你(?:查|认|看|报|读|念|搜|找|辨)|查一下|搜一?下|查同款|打开|执行|运行|下载|立即))", key):
+        # 屏幕中的动作是被引用的内容。“显示的是什么颜色”等直接观察仍能按原问处理。
+        return True
     if _SIDE_CHANGE.fullmatch(key):
         return False
     if any(corrected_query(text)):
@@ -501,6 +506,11 @@ def question_key(text):
     if scheduled := schedule_key(text) or board_key(text):
         return scheduled
     key = visual_key(text).translate(_VARIANTS)
+    if "秤" in key or "称" in key:
+        from .phone_scale import scale_key
+        # 先核对原始数值。不能把异常小数或停顿拼成另一个合法的称重目标。
+        if not (key := scale_key(text, key)):
+            return ""
     if _SCENE_TOPIC.search(key) or _SCENE_FIELDS.search(key):
         # “几点开门”中的“点开”分属时间和开放状态。这个消歧只用于检查，不改变转写。
         check = re.sub(r"(?<=[几零一二两三四五六七八九十0-9])点(?=开[门放馆店场始业])", "时", key)
@@ -597,6 +607,10 @@ def conversational_turn(text):
     key = re.sub(r"^(?:先|再)(?=请|你|帮我|给我|讲|说|问|解释)", "", key)
     return bool(key and (
         (_EXPLAIN.search(key) or _GENERAL_TOPIC.search(key)) and _ASK.search(key) or
+        re.match(r"^(?:我有个疑问|我有一?个问题|我想请教|请教一?下|想问你一?下).{1,36}"
+                 r"(?:谁|为何|为啥|为什么|如何|怎么|多少|什么|哪[些个里种]|几[个只年])", key) or
+        re.fullmatch(r"(?:如果|假如|要是)(?:让|换成|换做)?你.{2,30}你会.{0,14}"
+                     r"(?:啥|什么|怎么做|怎么办|选哪个|如何选)[呢啊呀]?", key) or
         re.search(r"(?:我想听|可以说|讲|说|换|有没有)(?:个|成|得)?(?:更|再|稍微)?(?:短|长|简单|简明|详细|通俗)"
                   r"(?:一)?(?:点|些)?(?:儿)?的?(?:版本|说法|解释|答案)[吗呢吧呀]?$", key)
         or re.match(r"^(?:请你?|麻烦你?|你能不能|能不能|可以|你|能)?(?:先|再)?(?:给我|帮我|跟我|和我|陪我)?"
@@ -662,6 +676,10 @@ def view_question(text):
     from .phone_conversion import wants_conversion
     from .phone_ruler import share_question
     from .phone_dial import dial_question
+    if re.search(r"[秤称](?:上|显示)|这(?:台|个)?(?:厨房|电子)?秤", key):
+        from .phone_scale import scale_question
+        if scale_question(text) and scale_question(key):
+            return key
     if wants_conversion(text) or share_question(text) or dial_question(text):
         return key
     from .phone_sharing import package_question
@@ -711,7 +729,8 @@ def view_question(text):
             or _INSPECT.search(key) and _CONDITION.search(key)):
         return key
     anchored = anchored or bool(_RELATION.search(key))
-    pointed = bool(_POINT.search(key))
+    pointed = bool(_POINT.search(key) or re.match(
+        r"^(?:你看|看一下|帮我看一?下)?[这那]玩意儿?(?=.{0,16}(?:拿来|用来|干嘛|干啥|怎么用|什么材料|什么材质))", key))
     if not anchored and not pointed and _GENERAL_TOPIC.search(key):
         return ""
     # 手感只能由眼前对象的纹理推测，不能把对面料、材料的常识提问当作用户在指向实物。
@@ -732,6 +751,9 @@ def view_question(text):
     if focus and not (anchored or _ATTRIBUTE.match(focus[1])):
         return ""
     if not anchored and not pointed and re.search(r"一般|原理|买|(?<!这是)哪种|有几种|几种颜色|有什么作用|正常吗", key):
+        return ""
+    from .phone_scene_scope import conversational_subject
+    if conversational_subject(text, key):
         return ""
     if anchored or pointed or appearance and not re.match(r"^(?:什么|哪种|为什么|怎么|如何)", key):
         return key

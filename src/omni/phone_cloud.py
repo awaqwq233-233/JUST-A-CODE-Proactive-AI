@@ -63,6 +63,9 @@ def _valid_readout(text, question):
     from . import phone_geometry
     if kind in phone_geometry.KINDS:
         return phone_geometry.valid_geometry(kind, text, question)
+    if kind == "scale":
+        from .phone_scale import valid_scale_line
+        return valid_scale_line(text, question)
     if kind == "portions":
         from .phone_labeled_quantity import valid_labeled_total
         return valid_labeled_total(text, question)

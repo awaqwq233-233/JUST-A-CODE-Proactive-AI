@@ -60,7 +60,7 @@ _SCENE = re.compile(
     r"(?:我)?想赶(?:第一拨|最早一拨|头一拨)(?:卖菜|卖花|买菜|买票|排队|入场)的|(?:外面|天上|天色)(?:灰蒙蒙|阴沉沉|黑压压)的|"
     r"(?:我)?(?:这趟|周末|春节|中秋|端午|假期)去哪儿?我?还没想好)")
 _AFTER = re.compile(rf"(?:我|我们)(?:打算|计划|想|准备|正要|要|得)(?:去|到|在)?(?:河边|海边|湖边|户外|公园|郊外|外面)?{_LIFE}$")
-_ASK = re.compile(r"!|多少|几[成级度点]|几(?:小时|公里|毫米)|百分之几|还是|多[大高低冷热]|怎么|怎样|如何|什么|哪[几段个一天些]|大不大|强不强|会不会|下不下|有没|没[有雪]|"
+_ASK = re.compile(r"!|多少|几[成级度点]|几(?:小时|公里|毫米)|百分之几|还是|多[大高低冷热]|怎么|怎样|如何|什么|哪[几段个一天些里边]|大不大|强不强|会不会|下不下|有没|没[有雪]|"
                   r"(?:[雨雪雾]|太阳|零[上下])[不没]|一比|比一下|差不差|[吗么](?=在|就|我|@|$)")
 _PHRASE = re.compile(
     r"(?:我问的是|那边|那时候|那个点儿?|那阵儿?|那会儿?|那个时候|当天|那天|市区|海边|海滨|外头|外面|室外|稍微|"
@@ -71,15 +71,35 @@ _JOINED = re.compile(rf"{_DAY_RELATION}|D(?:跟|和|与|及)?D|H(?:和|跟|与|�
 
 @lru_cache(maxsize=1)
 def _places():
-    """同城市的全称和简称归一，省名、指代和歧义地名不能独立构成联网参数。"""
+    """按首字记录已知地名的长度，避免首次问答时为数千个别名编译大正则。"""
     choices = {n: c.name for n, c in w._CITIES.items() if n not in w._AMBIGUOUS and
                n not in w._REGIONS and c.name not in w._AMBIGUOUS and c.name in w._CITIES}
-    return choices, re.compile("|".join(map(re.escape, sorted(choices, key=len, reverse=True))))
+    lengths = {}
+    for name in choices:
+        lengths.setdefault(name[0], set()).add(len(name))
+    return choices, {first: sorted(widths, reverse=True) for first, widths in lengths.items()}
 
 
-def _clean(text):
+def _locate(text):
+    """从左到右优先完整上级和区县组合。原句和清理后的地名必须逐一相同。"""
+    choices, lengths = _places()
+    words, parts, pos = [], [], 0
+    while pos < len(text):
+        for width in lengths.get(text[pos], ()):
+            if pos + width <= len(text) and (name := text[pos:pos + width]) in choices:
+                words.append(name)
+                parts.append("@")
+                pos += width
+                break
+        else:
+            parts.append(text[pos])
+            pos += 1
+    return words, "".join(parts)
+
+
+def _clean(text, *, clarification=False):
     """先验完整原句，拒绝引语、撤回、数字被拆开或带有其它指令的请求。"""
-    if not isinstance(text, str) or not 5 <= len(text) <= 88 or not _TRIGGER.search(text):
+    if not isinstance(text, str) or not (4 if clarification else 5) <= len(text) <= 88 or not _TRIGGER.search(text):
         return ""
     compact = unicodedata.normalize("NFKC", text)
     if (not re.fullmatch(r"[一-龥0-9 ,。!?、]+", compact)
@@ -91,7 +111,9 @@ def _clean(text):
         return ""
     compact = re.sub(r"瞧瞧|瞅瞅", "看看", compact)
     compact = re.sub(r"[瞅瞧](?=一?[眼下])", "看", compact).replace("帮着", "帮忙")
-    if not (_POS.search(compact) or _ASK.search(compact)):
+    # “某地今天气温”只允许在本机提示地名不明，不能据此扩展可查询的外部请求。
+    if not (_POS.search(compact) or _ASK.search(compact) or
+            clarification and re.search("天气(?:预报)?|气温|温度|湿度|风速|云量|紫外线|能见度", compact)):
         return ""
     # 只去掉礼貌口头词和末尾复问，剥离后仍要存在一个独立、完整的询问。
     compact = re.sub(r"^(?:呃|嗯|啊|那个|你好){1,2}", "", compact)
@@ -128,12 +150,11 @@ def _time(raw, dates, periods, clocks):
 def _abstract(text, original):
     """只略去已知日常活动。所有地点和时间均先登记，不因位于背景句而失去冲突检查。"""
     text = re.sub("^(?:周末|假期|春节|暑假|中秋|国庆)(?:还远着呢|还早着呢|还早呢)", "", text)
-    choices, lookup = _places()
-    locations = list(lookup.finditer(text))
-    if not 1 <= len(locations) <= 2 or [m[0] for m in locations] != lookup.findall(original.replace(" ", "")):
+    choices, _ = _places()
+    locations, key = _locate(text)
+    if not 1 <= len(locations) <= 2 or locations != _locate(original.replace(" ", ""))[0]:
         raise ValueError
-    cities = tuple(dict.fromkeys(choices[m[0]] for m in locations))
-    key = lookup.sub("@", text)
+    cities = tuple(dict.fromkeys(choices[name] for name in locations))
     if "市区" in text:
         key = key.replace("@区", "@市区")
     key = _AFTER.sub("", key)

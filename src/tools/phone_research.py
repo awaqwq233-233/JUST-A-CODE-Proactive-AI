@@ -161,7 +161,7 @@ class Digest:
         """只选有直接答案且可按原文完整朗读的一项，不为冲突结果擅自选边。"""
         if not self.conflict:
             for item in self.entries:
-                if (item.get("focused", True) and not item.get("venue_side")
+                if (item.get("focused", True) and not item.get("venue_side") and not item.get("page_field")
                         and (line := _spoken(item["excerpt"], item["quality"]))):
                     return line
         return ""
@@ -231,7 +231,9 @@ _DERIVED_NAME = re.compile(r"\s*(?:色|光圈|光斑|图案|纹理|斑纹|造型
                            r"形(?:状|的|图)|状(?:的|物)|图像|照片|视频|图片|滤镜|预警|预报|路径|示意图)")
 _OPENING = re.compile(r"不开放|开放|开馆|开门|营业(?!额|收入|利润|成本|收益)|闭馆|闭门|闭园|休馆|休息|暂停参观|"
                       r"开园|开市|闭市|休市|停业|歇业|迎客|关门|(?:开始|停止)?入(?:场|馆)")
-_LOCATION = re.compile(r"分布(?:在)?|在哪里|在哪儿|在哪(?:个|座|一)?站?|位置|什么地方|地址|哪里|哪(?:一|个|座)?站")
+_LOCATION = re.compile(r"分布(?:在)?|(?:在|位于)(?:哪里|哪儿|什么地方)|在哪(?:个|座|一)?站?|"
+                       r"(?:地理|所在)?位置|什么地方|地址|哪里|哪(?:一|个|座)?站")
+_PLACE_ASK = re.compile(r"(?:在|位于)(?:哪[里儿]|什么地方)|在哪(?:呢|儿)?[?。]?$|(?:地理|所在)位置")
 _TRANSIT = re.compile(r"换乘|转乘|中转|转车|换车")
 _PROTOCOL = re.compile(r"蓝牙|bluetooth|wi-?fi|usb|hdmi|固件|系统|安卓|android|ios")
 _VERSION = re.compile(r"(?:蓝牙|bluetooth|wi-?fi|usb|hdmi|版本号?|固件|安卓|android|ios|v)"
@@ -556,7 +558,10 @@ def _alternate(query):
 def _queries(query, focus, attempts):
     """已有明确实体的关键词请求直接使用高辨识度写法，把剩余的两次查询保留给任务模型。"""
     from .phone_venues import visit
+    from .phone_landmarks import landmark
     if attempts > 1 and (request := visit(query)) and (words := request.queries()):
+        return words
+    if attempts > 1 and not focus.period and (named := landmark(query)) and (words := named.queries()):
         return words
     if focus.period:
         if attempts <= 1:
@@ -602,8 +607,10 @@ class _Sources:
     def __init__(self, focus, should_stop=None, *, official=False):
         """每轮最多三页；仅案例调研允许再核对至多三篇同域静态新闻。"""
         from .phone_venues import visit
+        from .phone_landmarks import landmark
         self.focus = focus
         self.visit = visit(focus.question)
+        self.landmark = landmark(focus.question)
         self.camera_url = focus.camera_url if official is True else ""
         self.should_stop = should_stop
         self.cases = focus.kind == "案例" and not focus.period
@@ -624,6 +631,8 @@ class _Sources:
             points += 5
         if self.visit:
             points += self.visit.priority(title, item["url"], preview)
+        if self.landmark:
+            points += self.landmark.priority(title, preview)
         if focus.ticket:
             # 票种和常规收费说明优先于主题日、特殊人群、预约或停车信息。
             points += 6 * int(focus.ticket in preview)
@@ -675,6 +684,15 @@ class _Sources:
             (rest if host in hosts else first).append(item)
             hosts.add(host)
         batch = (first + rest)[:3]
+        if self.visit and len(batch) == 3:
+            # 同一机构可能列出两个各有独立路径的具名服务入口。只替换末位的泛词条，不增加读页数。
+            for candidate in rest:
+                if candidate in batch or _fold(candidate["title"]).strip() not in self.visit.names:
+                    continue
+                if (self._priority(candidate) > self._priority(batch[-1])
+                        and urlsplit(candidate["url"]).path not in ("", "/", "/index.html", "/index.php")):
+                    batch[-1] = candidate
+                    break
         self.seen.update(item["url"] for item in batch)
         return batch
 
@@ -867,6 +885,7 @@ _DIMENSIONS = (
 )
 _OTHER_MEASUREMENT = re.compile(r"海拔|高程|高度|长度|宽度|厚度|直径|距离|相距|上升|下降|落差|增长|减少|"
                                 r"充电|充满|加热|烹煮|充电盒|收纳盒|包装|配件|电源线|线长|重量|毛重|净重")
+_DISPUTED = re.compile(r"并非|不实|误传|错误|更正|传言|说法|存疑|修正|有误|争议|不详|辟谣|推翻|实为|实测|实际")
 
 
 def _dimension_matches(focus, text):
@@ -879,7 +898,43 @@ def _dimension_matches(focus, text):
     return True
 
 
-def _quantity(focus, text):
+def _elevation(focus, text, title, values):
+    """把海拔绑定在明确的测量对象上。周围山峰、水深和落差不能替代湖面标高。"""
+    name = re.sub(r"\s+", "", focus.topic)
+    heading = re.sub(r"\s+", "", title)
+    if not re.fullmatch(r"[一-龥0-9]{2,24}", name) or _DISPUTED.search(heading):
+        return 0, ""
+    subjects = {name}
+    # 省略父级地名时，标题还须逐字点明父级和具名子项。只取直接作主语的子项。
+    if pair := re.fullmatch(r"(.{1,14}?(?:山|岭|景区|公园|保护区))([一-龥]{1,9}(?:湖|池|峰|顶|潭|谷|峡|岛))", name):
+        if (heading.startswith(pair[1]) and pair[2] not in {"主峰", "山顶", "山谷"}
+                and re.search(rf"(?:{pair[1]}的?|[:、,|]){pair[2]}(?:$|[:、,|与])", heading)
+                and not re.search(r"对比|比较|周边|附近", heading)):
+            subjects.add(pair[2])
+    for match in values:
+        before = re.sub(r"\s+", "", text[:match.start()])
+        label = re.fullmatch(r"(.{0,24}?)(?:的)?(?:水面|湖面)?(?:海拔(?:高度)?|高程)(?:为|约为|是|达|约|:)?", before)
+        if not label or not (label[1] in subjects or not label[1] and heading == name):
+            continue
+        if match[2] not in {"米", "m", "公里", "千米", "km"}:
+            return 0, ""
+        tail = text[match.end():].strip()
+        if tail and tail[0] not in ",。;!":
+            return 0, ""
+        if re.search(r"海拔|高程|原本", tail) or _DISPUTED.search(tail):
+            return 0, ""
+        # 同句可附带长度、深度等独立字段。另一个没有归属的同量纲数字应整句放弃。
+        if any(not re.search(r"(?:[长宽深](?:度|处)?|直径|落差)(?:约|为|达|约为)?\s*$", text[:extra.start()])
+               for extra in values if extra.start() > match.start()):
+            return 0, ""
+        if not re.search(r"约|大概|左右|超过|不到|不|曾", before):
+            number, unit = match.groups()
+            return 12, f"距离={float(number) * _UNITS['距离'][unit]:.12g}"
+        return 10, ""
+    return 0, ""
+
+
+def _quantity(focus, text, title=""):
     """同类参数才比较。跨币种、多个数值、区间及否定句保留口径，不擅自选出某个数。"""
     kind = focus.kind
     if not _dimension_matches(focus, text):
@@ -903,6 +958,8 @@ def _quantity(focus, text):
         if kind == "价格" and _FREE.search(text) and not re.search(r"不免费|非免费|并非免费", text):
             return 8, "价格=0"
         return 0, ""
+    if kind == "距离" and "海拔" in focus.cue:
+        return _elevation(focus, text, title, values)
     label = ""
     if len(values) == 1 and not re.search(r"约|大概|左右|超过|不到|至|不(?!锈钢)|曾|~|[-—]\d|[万千百]余", text):
         number, unit = values[0].groups()
@@ -1059,16 +1116,44 @@ def _cause_score(focus, line, title):
            for source in (line, title)):
         return 0
     before, _, after = line.partition(subject)
+    if re.match(r"\s*的(?!(?:形成|产生|出现|发生|成因|起源)(?:是|由|因|主要|通常|一般|与|,|原因|需要))", after):
+        return 0
+    if re.match(r"\s*(?:常常|经常|往往|可能|还)?会?(?:使得?|导致|引发|引起|造成|影响)", after):
+        return 0
     # 对象可在前或在后。比如“霜由水汽凝华形成”和“水汽凝华成霜”。
     origin = re.match(r"\s*(?:的?(?:形成|产生|成因|出现|发生)(?:的?原因)?)?\s*(?:主要|通常|一般|往往)?"
                       r"(?:是因为|是由于|是由|由|源于|起因于|来自|是因|受到|缘于|与.{1,12}有关)", after)
     result = re.search(r"(?:形成|变成|凝结成|凝华成|产生|造成|引发|导致|便是|就是|称为|成为|演变为)(?:了|出)?\s*$", before)
+    # 动词后的整段宾语必须是所问现象。“导致某现象的变化”说的是变化的原因。
+    if result and not re.match(r"\s*(?:现象|奇观|景观)?(?:$|[。,、;!])", after):
+        return 0
     if origin and not re.search(r"观测|观察|看到|出现时间|观赏", before):
         return 10 + 2 * int(process)
-    if result and len(before) > 6 and not re.match(r"(?:需要|要有|时|后|之前|以后|的条件|迅速|逐渐|减弱|增强|移动|消散|有影响)", after):
+    if result and len(before) > 6:
         return 9 + 2 * int(process)
     if process and re.search(r"当|由于|因[为此]|形成|产生|从而|现象|通过|过程|在.{1,12}作用下", line):
         return 11
+    return 0
+
+
+def _location_score(focus, line, title):
+    """要求位置词指向所问的具名对象，不把“在某年开展工作”或某机构内部布局当成地理位置。"""
+    entity = re.sub(r"\s+", "", focus.topic)
+    if (not _PLACE_ASK.search(_fold(focus.question))
+            or not re.fullmatch(r"[一-龥0-9]{2,24}", entity)):
+        return 7 if re.search(r"在|分布|坐落|地处|位于|路|街|广场|附近|校区|入口|出口|楼|站|[东西南北]侧", line) else 0
+    text = re.sub(r"\s+", "", line)
+    if _DISPUTED.search(text + title) or re.search(r"原址|曾经|不再|迁至|迁往|拟建|何处|哪里|哪儿", text):
+        return 0
+    predicate = r"(?:主要|集中|广泛|通常|大多)?(?:位于|分布[在于]|地处|坐落[于在]?|所在位置(?:是|为))"
+    place = (re.search(rf"(?:^|[,、:;“]){entity}”?,?{predicate}([^,。]{{2,}})", text)
+             or re.match(rf"{predicate}([^,。]{{2,30}})的{entity}(?:[,。]|是)", text)
+             or title.strip() == entity and re.match(rf"{predicate}([^,。]{{2,}})", text))
+    if place:
+        # 同为定位说明，优先保留可直接复核的行政区划。不得从标题或另一个分句补齐。
+        return 11 + 2 * int(bool(re.search(r"(?:省|自治区|市)[一-龥]{1,9}(?:市|区|县|镇)", place[1])))
+    if re.search(rf"(?:^|[,、:;]){entity}在(?!\d)[^,。]{{1,20}}(?:省|市|县|区|村|街|路|站|楼|侧|岸|镇|部|带)[,。]", text):
+        return 9
     return 0
 
 
@@ -1135,7 +1220,7 @@ def _answer(focus, line, title):
     if kind == "时间" and _CLOCK.search(line):
         return _clock_answer(line)
     if kind in _UNITS:
-        return _quantity(focus, line)
+        return _quantity(focus, line, title)
     if kind == "原因":
         return _cause_score(focus, line, title), ""
     if kind == "开闭":
@@ -1175,8 +1260,7 @@ def _answer(focus, line, title):
         if focus.cue == "换乘":
             located = re.search(r"(?:在|到|经|前往).{1,16}(?:换乘|转乘|转车|中转)|.{1,12}站(?:内|外|台)?", line)
             return (9, "") if located and not re.search(r"换乘攻略|方法如下|换乘方法|换乘指南", line) else (0, "")
-        good = re.search(r"在|分布|坐落|地处|位于|路|街|广场|附近|校区|入口|出口|楼|站|东侧|西侧|南侧|北侧", line)
-        return (7, "") if good else (0, "")
+        return _location_score(focus, line, title), ""
     if kind == "材质":
         values = set(_MATERIAL.findall(line.replace(focus.topic, "")))
         if not values or re.search(r"放心使用|更出众|值得购买|值得入手|必买|推荐购买|黑科技|安全无毒|零风险", line):
@@ -1317,6 +1401,29 @@ def focus_quote(query, text, title=""):
     return _inspect_quote(query, text, title)[0]
 
 
+def subject_question(query):
+    """只有单一主体的短事实问句才用已核对的原句同步报告，保留复合调研的原有流程。"""
+    if (not isinstance(query, str) or len(query) > 48
+            or re.search(r"[,，;；、\n]|和|与|跟|以及|还有|同时|分别|顺便|对比|比较|整理|列出|总结|分析", query)):
+        return False
+    focus = _focus(query)
+    text = _fold(query).strip(" ?!。呢啊呀")
+    if "全线" in text and re.search(r"建成|竣工|完工", text):
+        from .phone_excerpts import resolve
+        return resolve(query, "") is not None
+    name = focus.topic
+    if not re.fullmatch(r"[一-龥0-9]{2,24}", name) or name not in text:
+        return False
+    if focus.kind == "地点" and not focus.cue and _PLACE_ASK.search(text):
+        return bool(re.fullmatch(rf"{name}(?:的)?(?:分布|位置)?(?:{_LOCATION.pattern})", text))
+    if focus.kind == "距离" and "海拔" in focus.cue:
+        return bool(re.fullmatch(rf"{name}的?海拔(?:高度)?(?:是|有|为)?多少(?:公里|千米|米)?", text))
+    if focus.cue == "成因":
+        form = "(?:" + _FORMATION.pattern + ")"
+        return bool(re.fullmatch(rf"(?:{name}(?:的|是)?{form}(?:的|是什么|有哪些)?|{form}{name})", text))
+    return False
+
+
 def quote_claim(query, text, title=""):
     """只为范围明确、置信度足够的整句提供同口径比较值，不影响展示或发音。"""
     return _inspect_quote(query, text, title)[1]
@@ -1351,6 +1458,7 @@ def dated_page(query, title, text, truncated=False):
 def _rank(focus, item):
     """以问题为中心比较同一页的正文和摘要，具体答案、可公开整句优先于泛泛的前言。"""
     from .phone_excerpts import resolve
+    from .phone_public_fields import indexed_field
     from .phone_venues import matches_scope, read_hours, visit
     raw_title = str(item.get("title", ""))[:200]
     title = re.sub(r"(?<=\w) +/ +(?=\w)", "、", subject_title(raw_title) if focus.period else raw_title)
@@ -1372,6 +1480,8 @@ def _rank(focus, item):
                     claim=phone_camera_specs.claim(line), retrieved_at=page.get("retrieved_at", ""),
                     date_metadata=page.get("date_metadata", {}))
     heading = _fold(title)
+    if not focus.period and (field := indexed_field(focus.question, item)):
+        return field
     if focus.period:
         years = period(title).years
         if years and focus.period.years and years.isdisjoint(focus.period.years):
@@ -1422,6 +1532,11 @@ def _rank(focus, item):
                 continue
             if assessed := _assess(focus, line, heading, title_hits, title_facets):
                 base, focused, claim = assessed
+                # 省略父地名的海拔须同时经索引与实际页面标题确认。跳转后的同名子项不能借用旧标题。
+                if (focused and quality == "正文" and focus.kind == "距离" and "海拔" in focus.cue
+                        and focus.topic not in _fold(line)
+                        and not _quantity(focus, _fold(line), _fold(page.get("title") or ""))[0]):
+                    continue
                 if comparison:
                     focused, claim = False, ""
                 if quality == "正文" and (comparison or focus.schedule):

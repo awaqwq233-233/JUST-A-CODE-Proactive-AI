@@ -5,6 +5,7 @@ from datetime import date
 from decimal import Decimal
 import re
 
+from .phone_landmarks import landmark
 from .phone_research import _fold, _sentences, _spoken, can_relay, safe_query
 
 
@@ -44,7 +45,7 @@ def _text(raw):
 
 _METRES = r"(\d{1,5}(?:\.\d{1,3})?)米"
 _SECTION = rf"([一-龥]{{1,7}}[座杆架身顶冠体部像])高(?:为|度为?)?{_METRES}"
-_TOTAL = rf"(?:建筑)?总高(?:度)?(?:为|达)?{_METRES}"
+_TOTAL = rf"(?:整体)?(?:建筑)?总高(?:度)?(?:为|达)?{_METRES}"
 
 
 def _total_height(query, rows):
@@ -60,11 +61,13 @@ def _total_height(query, rows):
         totals.update(Decimal(n) for n in re.findall(_TOTAL, text))
         if len(re.findall(_METRES, text)) < 3:
             continue
-        if re.search(r"不|曾|仅|预计|设计|规划|拟建|约|可能|超过|并非|原高|未|最多|最低|左右|据说|估计|错误|有误|谣言",
+        if re.search(r"不|曾|仅|预计|设计|规划|拟建|约|可能|超过|并非|原高|未|最多|最低|左右|据说|估计|错误|有误|谣言|"
+                     r"虚假|传闻|传言|误传|假设|存疑|失实|谣传|更正|反例|典型错误|夸大",
                      text.replace("不仅是", "")):
             return EMPTY
         # 只容许原句末尾的非数值描述，不能从否定、对比或带其他数值的句子中截取高度。
         clean = re.sub(r",(?:不仅是|以)[一-龥、,]{1,46}$", "", text)
+        clean = re.sub(r",(?:建成时)?(?:为|是|成为|属于)[一-龥、]{2,40}(?:建筑|高楼|塔|景点|地标)$", "", clean)
         prefix = re.match(rf"^(?:实际上,)?(?:“{subject}”|{subject})", clean)
         if not prefix or text.count(subject) != 1 or re.search(r"[,，、:：]。$", raw):
             return EMPTY
@@ -89,6 +92,7 @@ def _total_height(query, rows):
 _EVENT_WORDS = {
     "立项": r"(?:批准|获批|正式)?立项", "奠基": r"(?:正式)?奠基", "开工": r"(?:正式)?(?:开工|动工|开建)",
     "建成": r"(?:正式)?(?:建成|竣工|完工|落成)", "开放": r"正式(?:对外)?(?:开放|开馆|开园)",
+    "全线建成": r"(?:正式全线|全线(?:正式)?)(?:建成|竣工|完工)",
     "开业": r"(?:正式)?开业", "启用": r"(?:正式)?启用", "始建": r"始建",
     "成立": r"(?:正式)?(?:成立|创立)", "开幕": r"开幕|开场|开始", "闭幕": r"闭幕|结束",
 }
@@ -113,17 +117,46 @@ def _event_target(query):
     if tag in {"开幕", "闭幕"} and (not (match[1] or match[3]) or re.search("放假|假期|调休|安排|上班|补班", match[2])):
         return None
     ask = match[4] or match[7]
-    return match[2], tag, match[1] or match[3], bool(re.search(r"天|月|日期", ask)), "年" in ask
+    subject = match[2]
+    if tag == "建成" and subject.endswith("全线") and len(subject) >= 4:
+        subject, tag = subject[:-2], "全线建成"
+    return subject, tag, match[1] or match[3], bool(re.search(r"天|月|日期", ask)), "年" in ask
+
+
+def _completion(subject, event, text):
+    """一座建筑的起讫事件成对出现时，校验先后与两个公历日期，只取明确完工的后一个。"""
+    if span := re.fullmatch(
+            rf"{subject}(?:的)?(?:建设始于|开工于|始建于)(\d{{4}})年(代(?:初|中|末)?)?,"
+            rf"(?:最终|后)?(?:于|在)?(\d{{4}})年({event})", text):
+        start = int(span[1])
+        if not start or span[2] and start % 10:
+            return ""
+        start += {"代中": 3, "代末": 7}.get(span[2], 0)
+        return f"{subject}于{span[3]}年{span[4]}" if start <= int(span[3]) else ""
+    day = r"(\d{4})年(\d{1,2})月(\d{1,2})日"
+    if span := re.fullmatch(rf"{subject}(?:于|自)?{day}(?:动工|开工|开建),?(?:于|至|到){day}({event})", text):
+        try:
+            begin = date(*map(int, span.groups()[:3]))
+            end = date(*map(int, span.groups()[3:6]))
+        except ValueError:
+            return ""
+        if begin < end:
+            return f"{subject}于{end.year}年{span[7]}"
+    return ""
 
 
 def _history(target, rows):
     """同句内的年份、主语、事件须一一对应；拒绝预计、否定、网页更新和无效日期。"""
     subject, tag, year, calendar, annual = target
     event = "(?:" + _EVENT_WORDS[tag] + ")"
-    if tag == "建成":
+    if tag in {"建成", "全线建成"}:
         event += "(?:并?(?:通车|投入使用|投用|通航))?"
     options = {}
     for raw, text in rows:
+        if tag == "全线建成":
+            # “全线于某年建成”和“于某年全线建成”只在事件核验时同义，签收仍取完整原句。
+            text = re.sub(rf"^{subject}全线((?:于|在)?\d{{4}}年(?:{_MONTH_DAY})?)(?=(?:正式)?(?:建成|竣工|完工))",
+                          rf"{subject}\g<1>全线", text)
         if subject not in text or not re.search(event, text):
             continue
         # 静态页把文章标题、日期行与首段按空格压平时，只拆重复且逐字印证同一日期的题头。
@@ -140,6 +173,18 @@ def _history(target, rows):
         if (f"{subject}的{tag}" in text and
                 not re.search(r"\d{3,4}|\d+[年月日号]|并非|未|不实|辟谣|传言|计划|预计|假设|暂|有误|可能", text)):
             continue
+        # 只有前一分句已经完整点明建筑、年份和建成事件时，才可不播后续定性描述。
+        # 来源仍保留整个句子，第二个年份、否定或其他阶段都不能靠去掉后半句绕过。
+        head, comma, tail = text.partition(",")
+        described = (tag == "建成" and annual and comma and "建成" in head
+                     and re.match(r"(?:是|成为|标志着|连接|位于|为)", tail)
+                     and not re.search(r"\d{2}|[年月日]|[?？]|不|未|无|有误|取消|辟谣|错误|实际|"
+                                       r"假设|预计|计划|延迟|更正|或许|失实|传闻|谣言|疑问|虚假|谎言|"
+                                       r"传说|存疑|错别字|误传|谣传|改为|" + _EVENT, tail))
+        if described:
+            text = head
+        completion = _completion(subject, event, text) if tag == "建成" and annual else ""
+        text = completion or text
         matched = re.fullmatch(
             rf"(?:(\d{{4}}年(?:{_MONTH_DAY})?),?{_APPOSITION})?{subject}(?:于|在|的)?"
             rf"(?:({_DATE}){event}|{event}(?:时间)?(?:是|为|于|在)?({_DATE}))", text)
@@ -157,7 +202,8 @@ def _history(target, rows):
             return EMPTY
         key = day.isoformat() if calendar else str(day.year)
         # 只对完整的建筑里程碑按年答复。通车单独出现不证明建成，称号也不随回执播出。
-        spoken = f"{subject}于{day.year}年建成。" if tag == "建成" and annual and "建成" in text and "——" in raw else ""
+        spoken = (f"{subject}于{day.year}年建成。"
+                  if tag == "建成" and annual and "建成" in text and ("——" in raw or described or completion) else "")
         options[key] = raw, spoken
     if len(options) != 1:
         return EMPTY
@@ -438,7 +484,7 @@ def _admission(query, rows):
 
 def resolve(query, body, title="", *, clipped=False):
     """显式区分未支持的普通问题与已支持却缺有效证据的问题。仅接纳同页完整公开正文。"""
-    if not isinstance(query, str) or not re.search(r"年|日|天|月|时|预约|免费|票|周|星期|礼拜|谁|哪|何|週|時|預約|高", query):
+    if not isinstance(query, str) or not re.search(r"年|日|天|月|时|预约|免费|票|周|星期|礼拜|谁|哪|何|週|時|預約|高|长|海拔", query):
         return None
     if not safe_query(query) or not isinstance(body, str) or title and not can_relay(title):
         return EMPTY
@@ -466,6 +512,13 @@ def resolve(query, body, title="", *, clipped=False):
             if (re.search(r"临时|假期|季节|专场|试行|\d{1,4}[年月日号]", heading)
                     or asked and stated and asked.isdisjoint(stated)):
                 return EMPTY
+    if outcome is None and (site := landmark(query)) and site.field != "建成":
+        # 普通摘录只能交付带原始主体的整句。省略主语的字段需另外核实实际页面标题及原始索引。
+        value = site.measure(body, title)
+        if not value or site.name not in value[0]:
+            return EMPTY
+        line, claim, narration = value
+        outcome = _proof((line,), claim, narration=narration)
     if outcome is not None and (clipped or len(body) >= 3500):
         return EMPTY
     if outcome and outcome.text and body.count(outcome.text) != 1:

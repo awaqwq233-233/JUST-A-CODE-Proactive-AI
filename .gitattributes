@@ -4,3 +4,6 @@ genie_assets/onnx/* filter=lfs diff=lfs merge=lfs -text
 
 # 补丁空白上下文行必须带空格前缀，不按普通源码尾空格处理。
 new_computer_download/patches/*.patch whitespace=-blank-at-eol
+
+# 预报点按 UTF-8 原字节校验，Windows 检出时也保持换行一致。
+src/tools/phone_regions.tsv text eol=lf

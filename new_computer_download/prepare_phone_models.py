@@ -139,6 +139,11 @@ def self_check():
     from src.omni.phone_dialogue import label_fields
     from src.omni.phone_voice_gate import PlaybackSpeech
     from src.omni.phone_semantic import propose
+    from src.tools.phone_weather import clarify_weather_region, weather_request
+    from src.tools.phone_regions import SHA256, TABLE
+    if (not TABLE.is_file() or hashlib.sha256(TABLE.read_bytes()).hexdigest() != SHA256
+            or not weather_request("杭州市西湖区明天天气") or not clarify_weather_region("鼓楼区天气怎么样")):
+        raise RuntimeError("手机天气区县表校验失败，请恢复仓库中的 src/tools/phone_regions.tsv")
     picture = np.full((416, 512, 3), 210, dtype=np.uint8)
     cv2.rectangle(picture, (160, 40), (350, 370), (20, 40, 80), thickness=-1)
     jpeg = cv2.imencode(".jpg", picture)[1].tobytes()

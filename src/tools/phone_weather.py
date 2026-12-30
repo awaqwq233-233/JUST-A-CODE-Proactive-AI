@@ -6,7 +6,9 @@ from datetime import date, datetime, timedelta, timezone
 import re
 from zoneinfo import ZoneInfo
 
+from .phone_regions import load_regions
 from .phone_weather_detail import DETAIL_TOPIC, FREEZING, RAIN_END, RAIN_RANK, TEMP_RANK, detail_answer
+from .phone_weather_fields import CLOUD_SHARE, cloud_tenths
 from .phone_weather_language import (OVERRIDE_MARKER, REPLACEMENT, RETRACTION, TRANSFER, isolated_request,
                                      spoken_conditions, spoken_periods)
 from .phone_weather_slots import FORECAST_SUFFIX, Slots, parse_slots
@@ -38,7 +40,7 @@ class WeatherReply:
 
 @dataclass(frozen=True)
 class City:
-    """预先核对的城市中心点；不使用 GPS、IP 定位或任意输入的坐标。"""
+    """预先核对的城市或行政区代表点；不使用 GPS、IP 定位或任意输入的坐标。"""
 
     name: str
     lat: float
@@ -91,6 +93,8 @@ _AMBIGUOUS = {
     "海南州": "你想查青海海南州的哪个城市？",
     "青海海南州": "你想查青海海南州的哪个城市？",
 }
+_DISTRICTS = load_regions(City, _CITIES.keys() | _AMBIGUOUS.keys() | _REGIONS.keys())
+_CITIES.update(_DISTRICTS.points)
 _NEAR = {"", "我这里", "我这儿", "我这边", "这边", "这里", "这儿", "我这", "本地", "当地", "附近", "外面",
          "所在城市", "我所在的城市", "当前位置", "我现在的位置", "我现在这个地方", "我所在的地方"}
 _SEPARATOR = re.compile(r"和|跟|与|还有|以及|、|,")
@@ -105,7 +109,7 @@ _TEMPERATURE = r"(?:室外)?(?:气温|温度)"
 _ESTIMATE = r"(?:大约|大概|预计|估计|可能)?(?:会|能|可以)?"
 _QUESTION = re.compile(
     r"(?:天气(?:预报|情况|状况|预报情况)?(?:怎么样|如何|怎样|是什么|好不好|咋样|好吗|情况如何|会怎么样|咋样了)?|"
-    rf"{DETAIL_TOPIC}|"
+    rf"{DETAIL_TOPIC}|{CLOUD_SHARE}|"
     r"(?:天气|气温)?(?:会不会|会|要|有没有|是否会|是不是会)?(?:降温|升温|变冷|变热|回暖|降低|升高)(?:吗|么|了|多少度?)?|"
     r"(?:最高|最低)(?:气温|温度|温)?(?:和|跟|与|以及|、|,)?(?:最高|最低)(?:气温|温度|温)?"
     r"(?:分别|各自|各)?(?:是|有|为|会有|能到)?(?:多少度?|几度)|"
@@ -223,8 +227,16 @@ def _calendar_number(match):
 
 
 def _names(place):
-    """先核对完整城市名，避免把“和田”中的和当作连接词。"""
-    return [place] if place in _CITIES or place in _REGIONS else _SEPARATOR.split(place)
+    """先认完整地名，避免将呼和浩特、和平县中的“和”误拆成两个地点。"""
+    if place in _CITIES or place in _REGIONS:
+        return [place]
+    parts = _SEPARATOR.split(place)
+    if len(parts) > 2 and "和" in place:
+        pairs = [[place[:m.start()], place[m.end():]] for m in _SEPARATOR.finditer(place)
+                 if place[:m.start()] in _CITIES and place[m.end():] in _CITIES]
+        if len(pairs) == 1 and not all(name in _CITIES for name in parts):
+            return pairs[0]
+    return parts
 
 
 def _point(text, start=None):
@@ -491,6 +503,9 @@ def _existing_request(text):
     if not question:
         return None
     topic = question[0]
+    if topic != "云量占几成" and re.fullmatch(CLOUD_SHARE, topic):
+        topic = "云量占几成"
+        query = query[:question.start()] + topic
     advice_statement = question.re is _ADVICE and not re.search("不|是否|吗|么|呢|嘛|啥|几点|哪一?天|什么时候", topic)
     trip_statement = question.re is _TRIP_SKY and not re.search("不|是否|吗|么|呢|有没有", topic)
     if _STATEMENT.fullmatch(topic) or advice_statement or trip_statement:
@@ -609,6 +624,31 @@ def weather_request(text: str) -> tuple[str, ...] | None:
     if request is None:
         return None
     return ("weather_city",) if request.place in _NEAR else ("web", request.query)
+
+
+def clarify_weather_region(text: str) -> str:
+    """仅在完整天气问题中澄清未匹配的区县。不给转述、否定、其他任务或正常城市查询另签指令。"""
+    if not isinstance(text, str) or not 4 <= len(text) <= 88:
+        return ""
+    query = phone_weather_current._clean(text, clarification=True)
+    if not query:
+        return ""
+    query = _PREFIX.sub("", query).replace("这会儿", "现在")
+    question = _PAIR.search(query) or _QUESTION.search(query) or _ADVICE.search(query)
+    if not question or not (span := _period(query[:question.start()].rstrip("的"))):
+        return ""
+    where = re.sub("^(?:我们?)?(?:在|去|到)", "", _PREFIX.sub("", span[0]))
+    where = re.sub(phone_weather_current._POS.pattern + "$", "", where)
+    if where in _CITIES or where in _REGIONS or where in _AMBIGUOUS or where in _NEAR or _city_area(where):
+        return ""
+    if prompt := _DISTRICTS.unresolved(where, _CITIES, _AMBIGUOUS):
+        return prompt
+    names = _names(where)
+    if 1 < len(names) <= 3:
+        prompts = [_DISTRICTS.unresolved(n, _CITIES, _AMBIGUOUS) for n in names if n not in _CITIES]
+        if prompts and all(prompts):
+            return prompts[0]
+    return ""
 
 
 def spoken_weather_override(text: str) -> str:
@@ -989,7 +1029,7 @@ def _voice(request, reports):
     if _PAIR.fullmatch(request.topic) and len(reports) == 2 and not TEMP_RANK.fullmatch(request.topic):
         return _pair(request, reports)
     if answer := detail_answer(request, reports):
-        return answer
+        return cloud_tenths(answer) if request.topic == "云量占几成" else answer
     if _TREND.search(request.topic) and len(reports) == 2:
         before, after = reports
         return (f"{after.city.name}{after.day.month}月{after.day.day}日{after.period}预计{after.sky}，"
@@ -1172,6 +1212,8 @@ def forecast(query: str, should_stop=lambda: False) -> WeatherReply | None:
     if hourly := [name for name in providers if name in homepage]:
         sources += ("https://www.geonames.org/", "https://creativecommons.org/licenses/by/4.0/")
         attribution = "、".join(hourly) + " 预报，GeoNames 城市坐标。中文摘译与汇总，CC BY 4.0。"
+        if any(r.city.name in _DISTRICTS.points for r in reports):
+            attribution += "区县按 GeoNames 行政代表点取样，坐标保留两位小数，名称与 yescallop/areacodes 2025 核对。"
     if "中国天气网" in providers:
         issued = dict.fromkeys(r.city.name + " " + r.issued.isoformat(timespec="minutes") for r in reports if r.issued)
         attribution += "中国天气网文字预报，发布时间 " + "、".join(issued) + "。"

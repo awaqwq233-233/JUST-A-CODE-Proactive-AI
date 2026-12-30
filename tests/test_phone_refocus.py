@@ -1,5 +1,6 @@
 """显式换对象、插话寻址和完整授权边界。使用本机队列与云端分类器，均不打开设备。"""
 
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -17,7 +18,7 @@ from test_phone_scene_language import dispatch
 
 def _cloud(q):
     """让同一口语经过云端受保护话轮的正常计划与问题分类。"""
-    client = SimpleNamespace(phone_usb=True, count=Mock(), consent_brand_search=True,
+    client = SimpleNamespace(phone_usb=True, count=Mock(), consent_brand_search=True, _stop=asyncio.Event(),
                              consent_cloud=True, consent_devices=True,
                              _brand_allowed=lambda: True, search_validity=lambda *a, **kw: lambda: True)
     reply = CloudReply(client, SimpleNamespace(disconnected=False), None, "refocus", True,

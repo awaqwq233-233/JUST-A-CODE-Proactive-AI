@@ -207,6 +207,8 @@ cmake --build "$JAC_ENGINE_DIR/build" --target llama-omni-server llama-omni-cli 
 
 [室内复测与已知限制](docs/INSTALL.md#phone-retest)
 
+区县天气可以连城市一起问，例如“杭州市西湖区明天会下雨吗”。[区县代表点与适用范围](docs/PHONE_REGIONS.md)随代码提供，无需定位权限。
+
 <a id="upgrade-phone"></a>
 
 **已有安装升级。** 已经有本地后端的机器，先停止后端并退出工作台。工作台保存过引擎目录时，在项目根目录运行下方命令。已按第 3 步用当前补丁新建后端的机器及只用百炼语音的机器可以跳过。

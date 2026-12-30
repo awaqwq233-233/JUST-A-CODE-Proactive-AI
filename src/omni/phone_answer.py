@@ -73,7 +73,7 @@ def visual_prompt(question, *, retry=False):
     return combined if re.fullmatch(r"[a-z0-9\u4e00-\u9fff]{2,64}", combined) else question
 
 
-def refine_answer(question, sentence, raw):
+def refine_answer(question, sentence, raw, *, paired=False):
     """识别只给物品名的用途或材质答案。先尝试取回已生成的第二句，再按需申请一次复查。"""
     from .phone_view_only import PRINTED_IDENTITY
     if question == PRINTED_IDENTITY:
@@ -87,13 +87,13 @@ def refine_answer(question, sentence, raw):
         return fields.rstrip("。.") + "。", not bool(re.search("型号|机型|代号", fields) or re.search(r"[A-Za-z][A-Za-z0-9-]*\d", fields))
     if not question or _ACTION.search(raw):
         return sentence, False
-    if compound(question) and raw.strip().startswith(sentence):
+    if (paired or compound(question)) and raw.strip().startswith(sentence):
         remaining = raw.strip()[len(sentence):].strip()
         combined = sentence
         # 一句可能回答数量，下一句讲位置，最后一句才讲用途。最多接回用户问过的三项。
-        many = len(re.findall(rf"多少|几[{ITEM_UNITS}]|有几|分别|什么|啥|哪里|在哪|哪个|怎么|为何|是否", question)) >= 3
+        many = not paired and len(re.findall(rf"多少|几[{ITEM_UNITS}]|有几|分别|什么|啥|哪里|在哪|哪个|怎么|为何|是否", question)) >= 3
         parts = re.split(r"(?<=[。！？!?])|(?<=\.)\s+", remaining, maxsplit=2)
-        if (not many and len(parts) > 1 and re.search("往哪|哪[一]?[边侧]|怎么走|方向", question)
+        if (not paired and not many and len(parts) > 1 and re.search("往哪|哪[一]?[边侧]|怎么走|方向", question)
                 and re.search(r"(?:往|向|朝|沿).{0,6}[上下左右前后]|直走|左转|右转", parts[1])):
             # 路线图中常先说明起点、终点，再补实际移动方向，后一句仍属于原问。
             many = True

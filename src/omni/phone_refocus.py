@@ -214,25 +214,50 @@ _FOCUS_AFTER = re.compile(
     r".{1,14}[这那]一?[条根件枝只棵片株个块瓶台把支颗盏粒][一-龥]{1,13}$")
 
 
+_DIRECTED_CAMERA = re.compile(
+    r"^(?:给你看|你看|看|瞧|看下|看看)?(?:我|镜头|我把镜头|摄像头|我把摄像头)"
+    r"(?:这会儿?|现在|正|正在|已经|刚刚?){0,2}(?:对着|朝着|对准了?|拍着|拍的|拍到的|拍到)"
+    r"(?=[这那一-鿿]{1,16})")
+_SURFACE_QUERY = re.compile(
+    r"(?:[这那](?:上头|上边|上面|里头|一?[盒箱袋瓶包张罐本件双台个只])|(?:标签|包装|说明书|牌子)上)"
+    r".{0,16}(?:写的?|印的?|标的?|(?:说明|标签|标识|标牌|图标|提示|须知|说明书)[上中里]?)"
+    r".{0,16}(?:多久|多长|何时|几[个天周年次]|哪[个天种里]|什么|多少|有没有说|能不能|可以吗|行吗)")
+_OFFERED_DETAIL = re.compile(
+    r"(?:是|像|看着像|看起来像).{1,9}的[吧吗嘛呢啊]$|"
+    r"(?:哪个|哪一?处|哪一?块|哪里|哪儿|哪边).{0,12}(?:空着|亮着|开着|关着|缺着|坏了|没[有放人]|还有|能用|有空)|"
+    r"(?:该|要|得|还需要)(?:往.{1,4})?(?:转|挪|移|旋转|移动|按|调|拧|翻|推|拨)(?:几|多少|哪一?[个边侧头格])|"
+    r"(?:了没(?:有)?|有没(?:有)?|了?吗)(?:你|请你?|帮我|给我|麻烦你?){1,3}(?:看|瞧|瞅)(?:一?眼|一?下)$")
+
+
 def inferred_observation(text, key):
     """经整句问法确认后，让本地话题弥补不熟悉的实物名称。只允许读图，不写入任务或查图。"""
     from .phone_semantic import suggestion
     from .phone_scene_scope import _SENSITIVE, _NOT_ASKING
     from .phone_view_only import _WRONG_SOURCE
     proposal = suggestion(text)
-    if (not proposal or proposal.topic != "view" or proposal.margin < .16 or proposal.abstain >= .52
-            or not 7 <= len(key) <= 56):
+    if not proposal or not 7 <= len(key) <= 56 or proposal.abstain >= .52:
         return False
-    anchor = _VIEW_LEAD.match(key) or _VIEW_LOCATION.search(key) or _PLACED_FOR_LOOK.match(key) or _PRESENTED.search(key)
-    relation = _ORIENTED.search(key) or _FOCUS_AFTER.search(key)
+    # 当前相机动作是取景背景，不能把“请拍、去保存、点开”当成这种背景。指路只读图，不代点。
+    camera = _DIRECTED_CAMERA.match(key)
+    location = (camera and proposal.topic in {"task", "view"} and re.search(
+        r"(?:到|去|在|从|往)(?:哪儿|哪里|哪边|哪一?个|什么地方)(?:能|能找|可以|有|找|看|按|点|取|拿|选)", key))
+    surface = _SURFACE_QUERY.search(key)
+    if not location and (proposal.topic != "view" or proposal.margin < .16 and not surface):
+        return False
+    anchor = camera or _VIEW_LEAD.match(key) or _VIEW_LOCATION.search(key) or _PLACED_FOR_LOOK.match(key) or _PRESENTED.search(key)
+    choice = (re.match(r"^(?:我)?(?:看着|看到|看见|看起来)(?:有|还剩)[一两二三四五六七八九几0-9](?:个|台|只|处|辆|组|格|排)", key)
+              and re.search(r"(?:能|该|要|可以|应该)(?:往|去|到|用|放|选)?(?:哪[儿里边个一档种]|几号)", key))
+    relation = (location or choice or surface or _ORIENTED.search(key) or _FOCUS_AFTER.search(key)
+                or (anchor or key.startswith(("那边的", "这边的", "前方的", "前面的"))) and _OFFERED_DETAIL.search(key))
     # “挪到旁边”只说明摆放位置，“旁边有人说”仍是第三方叙述。
     guard = re.sub(r"(?<=[挪移放推])(?:到|往)旁边|往旁边(?=[挪移放推])", "到一侧", key)
+    observed = key[camera.end():] if camera else key
     if (not (relation or anchor and (_OBSERVABLE.search(key) or _LOCATE.search(key)))
             or not re.fullmatch(r"[a-zA-Z0-9一-鿿，,。？！!?、 ]+", text)
             or withheld(key) or _SENSITIVE.search(key) or _NOT_ASKING.search(guard)
-            or _EXCLUDE.search(key) or _WRONG_SOURCE.search(key)
+            or _EXCLUDE.search(observed) or _WRONG_SOURCE.search(key)
             or re.search(r"查|搜|网上|拍|录|型号|品牌|牌子|外发|传给|命令|文档|帮我做|帮我拿|"
                          r"等会|如果|假定|比方|示例|传图|别的|一般|通常|教程|天[气空]|电影|游戏里|"
-                         r"后天|明天|前天|故事里|听说|说了|提过|老师|有人|节目|请教|解释|为什么", key)):
+                         r"后天|明天|前天|故事里|听说|说了|提过|老师|有人|节目|请教|解释|为什么", observed)):
         return False
     return True

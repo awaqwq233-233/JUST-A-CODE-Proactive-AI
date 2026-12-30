@@ -14,6 +14,7 @@ from .phone_evidence import product_source
 from .phone_handset import pro_family
 from .phone_product_shapes import shape_query
 from .phone_products import BRANDS, matches, product_code
+from .phone_series import broad_series
 
 _FINISH = r"(?:冰川蓝|冰蓝|浅蓝|天蓝|深蓝|藏蓝|酒红|樱桃红|[红黄橙绿青蓝紫灰白银金黑])色?"
 _FINISH_PAIR = re.compile(rf"{_FINISH}\s*[和与、]\s*{_FINISH}\s*(?:对比|比较)")
@@ -699,6 +700,8 @@ def reconcile(photo, value, status, pairs, sources):
         if candidate := _similar_product(photo, result, valid, sources):
             return candidate, "appearance"
         if line := _shared_line(photo, result, pairs, sources):
+            return line, "photo_series"
+        if line := broad_series(photo, result, pairs, sources):
             return line, "photo_series"
         if not result[0] and (maker := _competing_brands(photo, pairs, sources)):
             return maker, "photo_brand"

@@ -172,6 +172,21 @@ def ordinary_topic(key):
         or re.search(r"为什么(?:刚|常|总|会|经常)|最早是|我一直好奇", key)))
 
 
+def conversational_subject(text, key):
+    """只在最后的弱指代分支区分泛问和现场问题。“这两个词”和“门口”本身不足以证明在看图。"""
+    from .phone_semantic import suggestion
+    if (_EXPLICIT.search(key) or _HERE.search(key) or _IMAGING.search(key)
+            or re.search(r"眼下这|我(?:正|正在)?(?:指|举|拿|穿|戴|按|背|拍)|朝着|手边|这个|这儿|这里|"
+                         r"(?:帮我|麻烦你?|给我|你)(?:看|数|找|读|指|瞧|认|瞅)|"
+                         r"(?:写|印|刻|标)(?:着|了|的)|(?:上|下面)那[件个台]|[这那]一?[件块张支个只]", key)):
+        return False
+    if re.search(r"(?:怎么|为什么|为啥)(?:总是?|老是?|会|总觉得)?(?:感觉|觉得|看起来|看上去).{3,}", key):
+        return True
+    hint = suggestion(text)
+    return bool(hint and hint.topic == "ordinary" and re.search(
+        r"为啥|为什么|怎么|有什么办法|如何|疑问|请教|什么意思|要是|如果|假如|帮我想|给.{1,12}起名", key))
+
+
 def nonvisual_reading(key):
     """本机读数和异地天气不能仅凭“这台、这边、外面”启动画面分析。实物表盘和图文仍可读。"""
     if (_EXPLICIT.search(key) or re.search(

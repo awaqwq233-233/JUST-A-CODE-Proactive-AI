@@ -177,6 +177,9 @@ _REHEARSAL = re.compile(
 
 def _cancelled_question(key):
     """仅把同一话轮中先提出后撤回的问题静音。独立的停播、撤销任务和局部限定保留给各自入口。"""
+    if re.search(r"(?:我|哦|啊|哎|噢)?(?:自己|已经|刚刚)?(?:看见|看到|看清楚?|听见|听清楚?|查到|知道|找到)了"
+                 r"(?:你)?(?:不用|不必|别)再?(?:答|说|报|念|读|查|讲)(?:了|啦|了啊)?$", key):
+        return True
     match = _DECLINE.search(key) or _DROPPED.search(key)
     if not match or match.start() < 3:
         return False

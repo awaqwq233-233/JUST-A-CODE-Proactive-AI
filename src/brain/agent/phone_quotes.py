@@ -8,7 +8,8 @@ from urllib.parse import urlsplit
 from src.omni.phone_receipt import receipt, spoken_units
 from src.tools import phone_camera_specs
 from src.tools.phone_excerpts import resolve
-from src.tools.phone_research import can_relay, claims_disagree, focus_quote, quote_claim
+from src.tools.phone_public_fields import indexed_parent, read_field, verified_field
+from src.tools.phone_research import can_relay, claims_disagree, focus_quote, quote_claim, subject_question
 from src.tools.phone_venues import Hours, compare, matches_scope, read_hours, visit
 from src.tools.web_search import SearchError, public_url
 from .action_policy import scope
@@ -192,6 +193,7 @@ class Quote:
     narration: str = ""
     side: Hours | None = None
     url: str = ""
+    partial_field: bool = False
 
     def speak(self, *, direct=False):
         """有原问题且已核对的正文可以直接作答。搜索摘要始终标记来源，保留未经整理的原始引文。"""
@@ -274,8 +276,9 @@ def _excerpt_read(raw, ranges, item):
     """按检索材料的完整行核对，不能从标题或另一行的型号、否定词中间截取相同子串。"""
     text = item["excerpt"]
     heading = f"{item.get('id', '')} {item['quality']} {item.get('title', '')[:44]}  "
+    allowed = (heading + text,) if item.get("page_field") else (text, heading + text)
     for line in re.finditer(r"[^\r\n]+", raw):
-        if line[0] in (text, heading + text) and _covered(line.start(), line.end(), ranges):
+        if line[0] in allowed and _covered(line.start(), line.end(), ranges):
             return True
     return False
 
@@ -295,6 +298,11 @@ def _candidate(key, text, title, query, meta, *, preview=False, preferred=False)
     """按原问复核。旧记录缺少查询词时，只允许已有焦点标记、首选简摘或明确引用的完整原句。"""
     if not can_relay(text) or re.search(r"…|\.{3}|[?？]", text) or (title and not can_relay(title)):
         return None
+    if meta.get("page_field"):
+        if preview or not (field := verified_field(query, meta)):
+            return None
+        return Quote(key, text, False, False, True, query, field.claim, _origin(meta),
+                     narration=field.answer, partial_field=field.partial)
     if "field_offset" in meta:
         if (preview or not can_relay(meta.get("title")) or not can_relay(meta.get("source_excerpt"))
                 or not phone_camera_specs.verified_quote(query, meta)):
@@ -372,6 +380,15 @@ def _lines(key, row, ranges, query, *, sources):
         # 先核同一份正文的全部条件，再验证每个字的读取范围。不能拿已读的第一句代替未读例外。
         title = row.get("title", "")
         clipped = bool(meta.get("truncated"))
+        # 复读页的换行是文本块分隔符，每个换行只替换成一个空格，以保留原始字符范围。
+        if field := read_field(query, raw, title, clipped=clipped):
+            offset = raw.replace("\n", " ").find(field.text)
+            if (indexed_parent(query, title, meta, sources)
+                    and raw.startswith(title + "\n") and _covered(0, len(title), ranges)
+                    and offset > len(title) and _covered(offset, offset + len(field.text), ranges)):
+                yield Quote(key, field.text, False, False, True, query, field.claim, _origin(meta),
+                            narration=field.answer, partial_field=field.partial)
+            return
         proof = resolve(query, raw, title, clipped=clipped)
         plan = visit(query)
         if not matches_scope(plan, raw, title):
@@ -467,15 +484,15 @@ def _spoken_choices(quotes, first):
         if not (exact or quote.preferred or quote.focused):
             continue
         text = quote.narration or quote.text
-        rank = (bool(_CROSS_REFERENCE.search(text)), not exact, quote.preview,
+        rank = (quote.partial_field, bool(_CROSS_REFERENCE.search(text)), not exact, quote.preview,
                 bool(_HEADLINE.search(text)), not quote.preferred, len(text) > 54)
         choices.append((rank, quote, exact))
     for _, quote, exact in sorted(choices, key=lambda choice: choice[0]):
         if line := quote.speak(direct=exact or bool(quote.query)):
-            yield quote.key, line
+            yield quote, line
 
 
-def select_quote(tools, citations, answer=""):
+def _choose_quote(tools, citations, answer=""):
     """优先回答所问的事，保留已核对的数字、条件和否定。只选已引用的整句，不能截掉前后缀。"""
     quotes, conflict = [], []
     cited = dict.fromkeys(citations)
@@ -505,25 +522,31 @@ def select_quote(tools, citations, answer=""):
     attributed = {_PREFIX.sub("", text) for _, _, text in _sentences(answer)} if disputed else ()
     pair = _dispute(quotes, attributed)
     if pair:
-        return _conflicts(pair), list(dict.fromkeys(q.key for q in pair))
+        return _conflicts(pair), list(dict.fromkeys(q.key for q in pair)), False
     if conflict:
-        return _CAUTION, conflict
+        return _CAUTION, conflict, False
     if disputed or _ABSTAIN.search(first) or _omitted_dispute(tools, cited, quotes):
-        return "", []
+        return "", [], False
     for left in quotes:
         if not left.side or left.side.index != 0 or not left.url:
             continue
         for right in quotes:
             if (right.side and left.query == right.query and right.url and left.url != right.url
                     and (line := _spoken(compare(visit(left.query), left.side, right.side)))):
-                return line, list(dict.fromkeys((left.key, right.key)))
-    for key, line in _spoken_choices(quotes, first):
+                return line, list(dict.fromkeys((left.key, right.key))), False
+    for quote, line in _spoken_choices(quotes, first):
         # 听到异步回执时画面可能已变。省略主语的养护、用法、参数都要带上原物名，一起核验口语长度。
         if subject and subject not in line:
             line = _spoken("看起来像" + subject + "。" + line)
         if line:
-            return line, [key]
-    return "", []
+            return line, [quote.key], quote.partial_field
+    return "", [], False
+
+
+def select_quote(tools, citations, answer=""):
+    """向语音回执保留原有的正文、引用编号接口，适用条件缺项已经写进口语。"""
+    line, keys, _ = _choose_quote(tools, citations, answer)
+    return line, keys
 
 
 def grounded_arguments(tools, args):
@@ -533,25 +556,28 @@ def grounded_arguments(tools, args):
             or not source.get("query") or not public_lookup(tools)):
         return args
     cited = [part.strip() for part in args.get("citations", "").split(",") if part.strip()]
+    single = subject_question(source["query"])
     for key in cited:
         row = tools.materials.sources.get(key)
         if not row:
             continue
         meta = row["provenance"]
         if meta.get("kind") == "web":
-            if not any(item.get("verified_group") for item in meta.get("results", ())):
+            if not single and not any(item.get("verified_group") for item in meta.get("results", ())):
                 continue
         elif meta.get("kind") == "web_page":
             plan = visit(source["query"])
-            if (not (plan and plan.direction) and
+            if (not single and not (plan and plan.direction)
+                    and not read_field(source["query"], row["text"], row.get("title", ""),
+                                       clipped=bool(meta.get("truncated"))) and
                     resolve(source["query"], row["text"], row.get("title", ""), clipped=bool(meta.get("truncated"))) is None):
                 continue
         else:
             continue
-        answer, selected = select_quote(tools, cited)
+        answer, selected, partial = _choose_quote(tools, cited)
         if not answer or not selected:
             raise AgentRefused("请先完整核对并引用原问对应的正文和适用条件")
-        return {**args, "answer": answer}
+        return {**args, "answer": answer, "status": "partial" if partial else args["status"]}
     return args
 
 

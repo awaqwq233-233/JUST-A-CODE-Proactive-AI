@@ -21,7 +21,8 @@ _SINGLE = re.compile(
     r"(?:几点|几时|何时|什么时候|是否|还)?(?:闭馆|关门|闭园|开馆|开园|开放|开门|休馆|开不开(?:馆|门)?|开不开放|开|"
     r"停止入[馆园场]|停止售票|营业|营不营业)(?:时间)?|"
     r"最[晚迟](?:到)?几点(?:还)?(?:能|可以)?(?:进[去馆园场]|入[馆园场]|[买购]票))(?:吗|呢|嘛|呀)?")
-_VENUE_HINT = re.compile(r"开放时间|开闭馆时间|开馆时间|参观须知|读者须知|入馆须知|参观指南|入馆时间|预约须知")
+_VENUE_HINT = re.compile(r"开放时间|开闭馆时间|开馆时间|参观须知|读者须知|入馆须知|参观指南|入馆时间|预约须知|"
+                         r"参观服务|馆服务|服务时间|参观导览|开放安排|服务指南")
 _VISIT_PATH = re.compile(r"/(?:visit|guide|opening|service|hours|cgb|cgsj|kfsj)", re.I)
 
 
@@ -33,6 +34,13 @@ class Visit:
     when: str
     field: str
     direction: str = ""
+
+    @property
+    def parent(self):
+        """分馆全名中逐字出现的单个上级机构，不能拿地名或泛称当机构。"""
+        if len(self.names) == 1 and (kind := _VENUE.search(self.names[0])):
+            return self.names[0][:kind.end()]
+        return ""
 
     def queries(self):
         """同一机构补查时保留地域、分馆和日期，双机构各分一轮，检索词绝不取自网页。"""
@@ -48,18 +56,26 @@ class Visit:
             # 用完整馆名补查官方导览，核验时始终用原问。具体日期、人群、预约条件不省略。
             guide = (weekly or not self.when) and self.field in {"开门", "闭门", "入场", "售票", "开闭"}
             words = (f"{name}{self.when} {suffix}", name if guide else f'"{name}" {topic} {self.when}'.strip())
+            if weekly and self.field == "开闭" and self.parent and self.parent != name:
+                # 普通周休规则允许补看所属机构，未列分馆名的规则只能标为待核对。
+                words = (name, self.parent)
         return words if all(safe_query(w) and can_relay(w) for w in words) else ()
 
     def priority(self, title, url, preview):
         """读页前只按名称与栏目相关性排序，不把标题、域名或摘要当成参观规则。"""
         heading = re.sub(r"\s+", "", title)
-        literal = any(name in heading for name in self.names)
-        if not literal:
+        explicit = any(name in heading for name in self.names)
+        if not explicit and self.parent and self.parent in heading:
+            # “东馆服务 - 某市图书馆”与“某市图书馆东馆”都可排到前面读，取证仍要检查实际标题。
+            explicit = self.names[0][len(self.parent):] in heading
+        if not explicit:
+            if self.parent and self.parent in heading:
+                return 6 + 8 * int(bool(_VENUE_HINT.search(heading)))
             return 0 if any(name in preview for name in self.names) else -10
         exact = any(heading.startswith(name) and heading[len(name):] in ("", "官网", "官方网站") for name in self.names)
-        points = 14 + 20 * int(exact) + 7 * int(bool(_VENUE_HINT.search(heading)))
-        points += 11 * int(bool(_VISIT_PATH.search(urlsplit(url).path)))
-        points -= 7 * int(bool(re.search(r"攻略|打卡|游记|推荐|百科|问答|排行榜", heading)))
+        points = 16 + 13 * int(exact) + 18 * int(bool(_VENUE_HINT.search(heading)))
+        points += 15 * int(bool(_VISIT_PATH.search(urlsplit(url).path)))
+        points -= 15 * int(bool(re.search(r"攻略|打卡|游记|推荐|百科|问答|排行榜|馆藏|书目|讲解", heading)))
         return points
 
 

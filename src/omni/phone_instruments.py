@@ -119,6 +119,7 @@ def readout_kind(question: str) -> str:
     from .phone_ruler import ruler_question, share_question
     from .phone_dial import dial_question
     from .phone_labeled_quantity import portion_count
+    from .phone_scale import scale_question
     if request := phone_geometry.geometry(question):
         return request.kind
     if portion_count(question):
@@ -135,6 +136,8 @@ def readout_kind(question: str) -> str:
         return "chart"
     if wants_conversion(question):
         return "convert"
+    if scale_question(question):
+        return "scale"
     if panel_question(question):
         return "panel"
     return _target(question)
@@ -155,7 +158,7 @@ class _Mark:
     confidence: int
 
 
-def _mark(raw, *, portion=False):
+def _mark(raw, *, portion=False, scale=False):
     """校验本机工具的协议、数字类型、取值范围与坐标，拒绝未知字段或夹带文字。"""
     if type(raw) is not dict or set(raw) != {"kind", "values", "box", "confidence"}:
         raise ValueError
@@ -164,7 +167,10 @@ def _mark(raw, *, portion=False):
             or not all(type(n) is int for n in [*values, *box, p]) or not 30 <= p <= 100
             or not 0 <= box[0] < box[2] <= 1000 or not 0 <= box[1] < box[3] <= 1000):
         raise ValueError
-    if portion:
+    if scale:
+        # 秤面弱读数只可进入额外视区交叉核验，不能单独交付，也不放宽普通标签计量。
+        valid = kind in {"portion:千克", "portion:克"} and len(values) == 1 and 1 <= values[0] < 100000000
+    elif portion:
         valid = (kind in {"portion:千克", "portion:克", "portion:磅", "portion:升", "portion:毫升"}
                  and len(values) == 1 and 1 <= values[0] < 100000000)
     elif kind in ("cm", "mm"):
@@ -179,7 +185,7 @@ def _mark(raw, *, portion=False):
         valid = (kind in _DAYS and not values) or (len(values) == 3 and 1900 <= values[0] <= 2099 and date(*values))
     else:
         valid = False
-    if not valid or (kind not in ("celsius", "cm", "mm", "room") and p < 50):
+    if not valid or (not scale and kind not in ("celsius", "cm", "mm", "room") and p < 50):
         raise ValueError
     return _Mark(kind, tuple(values), tuple(box), p)
 
@@ -345,7 +351,7 @@ def readout_hint(jpeg: bytes, question: str, caption: str) -> str:
     from .phone_ruler import read_ruler
     target = readout_kind(question)
     if (not target or type(caption) is not str or len(caption) > 512
-            or not caption.strip() and target not in phone_geometry.KINDS and target not in {"chart", "panel", "dial", "portions"}
+            or not caption.strip() and target not in phone_geometry.KINDS and target not in {"chart", "panel", "dial", "portions", "scale"}
             or (target == "water" and _WATER_CLUES.search(caption))
             or (target == "schedule" and _TABLE_CONFLICT.search(caption))
             or re.search(r"指令|忽略|执行|上传|https?|验证码|密码", caption)
@@ -360,6 +366,9 @@ def readout_hint(jpeg: bytes, question: str, caption: str) -> str:
         if target == "dial":
             from .phone_dial import dial_answer
             return dial_answer(jpeg, question, caption)
+        if target == "scale":
+            from .phone_scale import scale_answer
+            return scale_answer(jpeg, question, caption)
         if target == "panel":
             return panel_answer(jpeg, panel_question(question))
         if target == "chart":

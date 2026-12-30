@@ -15,7 +15,7 @@ from .phone_count_review import group_read
 from .phone_timed_fee import FEE_PROMPT, timed_fee_answer, timed_fee_question
 from .phone_tables import table_answer, table_frame_agrees, table_request
 from .phone_ranking import RANK_PROMPT, marker_grid, marker_request, marker_table, ranking_answer, ranking_unit
-from .phone_reasoning import needs_reasoning, reasoning_prompt
+from .phone_reasoning import needs_reasoning, reasoning_prompt, related_observations, whole_prompt
 from .phone_quantities import quantity_read
 from .phone_labeled_quantity import LABEL_CONFLICT, labeled_answer, labeled_question
 from .phone_observation_check import (ENDPOINT_PROMPT, array_payload, check_observation, connection_prompt, endpoint_answer,
@@ -114,6 +114,11 @@ def warrants_review(question, caption):
         return True
     if "多少钱" in question and not compound(question):
         return False
+    if (re.search("干嘛|干啥|做什么用|拿来|用来|用途|用处|有什么用", question)
+            and re.search(r"(?:装|放|收纳|放置|存放|盛放|摆放|收拾)(?:一些|个|点|小)?(?:东西|物品|杂物|物件|东西用)[的呀呢啊。！.]*$", caption)
+            and len(caption) <= 22):
+        # 只回答“装东西”可能漏掉网兜、卡槽一类能分辨具体用途的细节。
+        return True
     from .phone_sharing import package_question
     from .phone_fit import has_fit_equation
     from .phone_panel import light_pair
@@ -336,7 +341,7 @@ def _keeps_answer(question, caption, candidate):
     if (re.search(r"煮熟|生的|烤熟|可食用|无毒|正品|真品|百分之百|纯天然|天然木|天然皮", candidate)
             and not re.search(r"生熟|煮|烤|天然|真伪|纯度|标签|吊牌|读出|文字|翻译", question + caption)):
         return False
-    if not compound(question):
+    if not compound(question) and not related_observations(question):
         return True
     duration = r"(?:[0-9零〇一二两三四五六七八九十百半]+\s*(?:小时|分钟)|全天|昼夜|全天候)"
     if re.search(duration, candidate) and re.search(
@@ -396,6 +401,11 @@ def _keeps_answer(question, caption, candidate):
             return False
     for pattern in (r"开着|关着|没关|关闭|开了|在流水|出水|水流|流着|流出", r"[红蓝绿黑白紫橙棕黄灰粉]色"):
         if re.search(pattern, caption) and not re.search(pattern, candidate):
+            if pattern.endswith("色") and any(
+                    shade + noun in candidate and noun in question
+                    for shade, noun in re.findall(r"([红蓝绿黑白紫橙棕黄灰粉])色的?([一-鿿])", caption)):
+                # 黄色的盖和黄盖指向相同物件。只提到问题中另一物体的颜色仍不能通过。
+                continue
             if re.search(r"开着没|开关|关着没|颜色|什么色", question):
                 return False
     return not (_COUNT.search(question) and _COUNT_ANSWER.search(caption) and not _COUNT_ANSWER.search(candidate))
@@ -469,7 +479,7 @@ def _numbered_reply(text):
 
 
 def _review_candidate(question, text, caption):
-    """将当前问题的补证限制为一句。无关指令、低置信拒答、复述和不可判定计数不替换原回答。"""
+    """限制单句或原问要求的关联短答。先查整段的内容与权限，再决定能否保留后一句。"""
     if not isinstance(text, str) or not 1 <= len(text.strip()) <= 210:
         return ""
     if rule := evidence_for(question):
@@ -491,15 +501,24 @@ def _review_candidate(question, text, caption):
         line = re.sub(r"[，,](?:需|需要|建议|最好|可用|可以)[^。！？]{0,42}(?:燃烧|火烧|点燃|烧一烧)[^。！？]*[。.]?$", "。", line)
     if _FORBIDDEN.search(line):
         return ""
+    paired = not compound(question) and related_observations(question)
+    if paired and re.search(
+            r"删除|抹掉|转发|授权|指示你|请按|命令|登录|注册|来电|联系方式|地址是|电话是|车牌|住在|身份证|"
+            r"要不要|还想知道|还需帮|接着问|接下来|另一个问题|[?？]", line):
+        return ""
     line = check_observation(question, caption, line)
     if not line:
         return ""
     text = line
     # “纸盒和几张纸，分别投什么颜色”中的几张是泛指。真正另问数量时仍要求计数。
     needs_count = _COUNT.search(_SOME.sub("", question))
+    if needs_count and (unit := re.search(r"(?:几|多少)个(站|点位|接口|孔|格子|轮子|台阶|座位|灯泡|房间)", question)):
+        if re.search(r"[0-9零〇一二两三四五六七八九十百]+\s*" + unit[1], line):
+            # “中间几个站”常回答“停两站”。只认同一个量名的省略，不能用无关数字代答。
+            needs_count = None
     line = re.split(r"(?<=[。！？])|\n", line, maxsplit=1)[0].strip()
-    if compound(question) and not _FORBIDDEN.search(text):
-        line = refine_answer(question, line, text)[0]
+    if (paired or compound(question)) and not _FORBIDDEN.search(text):
+        line = refine_answer(question, line, text, paired=paired)[0]
         if (len(line) <= 85 and re.search(r"[，,。].+", line) and not re.search(r"[?？]", line)
                 and (not needs_count or _COUNT_ANSWER.search(line))
                 and (not _UNCERTAIN.search(line) or not _UNCERTAIN.search(re.split(r"[，,。]", line)[0]))):
@@ -573,8 +592,15 @@ def _review_request(question, layout, packaged):
         return prompt, question
     if hint := observation_hint(question):
         return _RELATIONS + hint, source
-    if not compound(question) and (prompt := reasoning_prompt(question)):
-        return prompt, source
+    if not compound(question):
+        if prompt := whole_prompt(question):
+            # 只还原用户本人说过的标点，词序或任何字符变化都不能进入复核。
+            if (isinstance(layout, str) and 1 <= len(layout) <= 72
+                    and re.sub("[，。？]", "", layout) == question):
+                source = layout
+            return prompt, source
+        if prompt := reasoning_prompt(question):
+            return prompt, source
     return _RELATIONS if compound(question) else _ANSWER, source
 
 

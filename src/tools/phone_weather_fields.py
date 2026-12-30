@@ -3,6 +3,11 @@
 import re
 
 
+CLOUD_SHARE = (r"(?:(?:天空|天上)?(?:云量|云彩|云层覆盖率|云层|云)(?:多不多|多吗|有多少)?"
+               r",?(?:大概|大约|预计|约)?(?:占|有|覆盖|能占|会占|能有|会有)?(?:几成|多少成)(?:天空)?|"
+               r"(?:天空|天上)(?:会有|有)?(?:几成|多少成)(?:云层|云彩|云))(?:呢|吗)?")
+
+
 # 只在原句中的地点、日期、活动及询问意图已经全部验明后使用。没有通用的“跳过陌生词”。
 _LEXICON = {
     "天气": "天气 天况", "气温": "气温 温度 空气温度 实际温度 实际气温", "体感": "体感 体感温度 体感气温",
@@ -54,11 +59,22 @@ for _a in ("气温", "天气", "最高", "最低"):
 _SIGNATURE = {frozenset(words.split()): value for words, value in _TYPES.items()}
 
 
+def cloud_tenths(answer):
+    """只换算本机云量模板内经过单位和范围验证的整数百分数，不改变其它数字和缺测提示。"""
+    def render(match):
+        """按一成等于百分之十保留一位小数，区间的两个端点分别换算。"""
+        return "云量约" + "到".join(f"{int(v) / 10:g}成" for v in match.groups() if v is not None)
+
+    return re.sub(r"云量约(\d{1,3})%(?:到(\d{1,3})%)?", render, answer)
+
+
 def spoken_fields(text, dates, slots):
     """按原句提取所有指标。没有请求的风向选项不当主语，毫米、公里和米每秒不能跨量纲使用。"""
     text = re.sub(r"(?<=[雨雪雾上下])不$", "吗", text)
     if len(dates) == 2 or len(slots) == 2:
         text = re.sub(r"^(?:对比一下|比较一下|比一比|比)", "", text)
+    elif re.fullmatch(CLOUD_SHARE, text):
+        return "云量占几成"
     if re.fullmatch(r"(?:气温|温度)?(?:最低温度?|最低气温|最低)?(?:会|能)?(?:降|跌)?(?:到|至)?(?:零下|[0零]度以下)吗?", text):
         return "最低温低于0度吗"
     if re.fullmatch(r"(?:气温|温度)?(?:最高温度?|最高气温|最高)?(?:会|能)?(?:升)?(?:到|至)?零上吗?", text):
