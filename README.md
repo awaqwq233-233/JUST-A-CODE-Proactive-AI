@@ -50,7 +50,7 @@ python3.11 new_computer_download/setup_new_computer.py --only gateway
 
 **macOS 26 及以上默认使用 SwiftUI 和 AppKit 原生工作台。** 安装器用本机 macOS 26 或更新 SDK 编译并签名，模型滑块和操作按钮使用 Apple Liquid Glass。已有安装沿用原启动命令，首次启动时自动构建。较早系统或本机编译失败时保留 Qt 界面。[原生界面、检查与兼容模式](docs/INSTALL.md#mac-workbench)
 
-使用 MIX 2S 时，从仓库根目录执行[手机安装](docs/INSTALL.md#phone-usb)。**已有本地后端的机器先做[补丁升级](#upgrade-phone)，再安装手机组件。**安装器验证 USB 桥接、Vision 和查图浏览器，首次另下载约 575 MB 的 SigLIP 2 与 SenseVoiceSmall。已配置本地后端时还会准备同一参考音的数字和常用提示。只用云端声音可加 `--skip-phone-voice`，仍可在 Mac 比对图片。
+使用 MIX 2S 时，从仓库根目录执行[手机安装](docs/INSTALL.md#phone-usb)。**已有本地后端的机器先做[补丁升级](#upgrade-phone)，再安装手机组件。**安装器验证 USB 桥接、Vision 和查图浏览器，首次最多另下载约 600 MB 的 SigLIP 2、SenseVoiceSmall 和 BGE 编码器。已有校验通过的 BGE 文件时可离线复用。在 Mac 上用随附的公开示例和合成语料拟合小型口语分类器，不读个人记忆或录音。已配置本地后端时还会准备同一参考音的数字和常用提示。只用云端声音可加 `--skip-phone-voice`，仍可在 Mac 比对图片。
 
 ```bash
 python3.11 new_computer_download/setup_new_computer.py --only phone
@@ -175,6 +175,8 @@ cmake --build "$JAC_ENGINE_DIR/build" --target llama-omni-server llama-omni-cli 
 首次使用本地语音时，打开「设置 → 语音服务 → 后端路径设置」，选择第 3 步的 Demo、引擎和模型目录。点击顶部「启动后端」，等后端就绪。首页可切换输入来源和耳机。「设置 → 输入与输出」提供设备刷新、摄像头、Mac 麦克风与增益，「语音服务」提供转写和参考音频。点击「启动语音」后按 macOS 提示授权。左侧「后台任务」显示正在执行的步骤、进度和交付文件。暂停可直接操作，取消前核对选中的任务。Qt 兼容界面和可选桌面控制见[安装指南](docs/INSTALL.md#mac-workbench)。
 
 在首页选择「USB 手机后摄与麦克风」，保留本地转写或选择百炼语音。在设置的 **问型号时** 选择[联网方式](docs/INSTALL.md#phone-search)。启动语音时确认本次授权。对准单个物品，直接问“这是什么型号”“这是什么手柄”或“这部手机是哪一款”。系统取开口时的一张照片，不要求物品上有文字、Logo 或包装。对有可核对型号的同一物品，还可接着问“后盖什么材质”“那边框呢”。画面变化时会重新判断所指对象。
+
+**口语和核对。** 可以先讲背景再问型号，也可以说“只在本机看，别上传”。只想问常识或改口时，原句中的限制会参与取景判断。百炼语音可能在转写完成前已收到开口图。需要全程本地时，请在开始前选本地语音并关闭联网搜索和云端任务。两路都能在 Mac 上核对部分仪表和实物计数。型号、参考款和系列分别报告，[实测记录](docs/PLAN.md#spoken-proof)列出了仍可能认错的情况。
 
 **取景和测试。** 首页显示 MIX 2S 实时画面。展开「测试工具」才会出现「识别当前画面」和「识别物品型号」。手动测试读取点击时的画面，沿用本次会话的授权。百炼每次测试可能另发一张图并产生费用。
 

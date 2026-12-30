@@ -37,8 +37,16 @@ _PAD_NAMES = (
     ("GameSir G7 HE", r"(?:盖世小鸡|gamesir)\s*g7\s*he"),
     ("Razer Wolverine V3 Pro", r"(?:razer\s*wolverine|雷蛇\s*幻影战狼)\s*v3\s*pro"),
 )
-_THIRD_PARTY = re.compile(r"scuf|8bitdo|八位堂|gamesir|盖世小鸡|razer|雷蛇|飞智|flydigi|雷切|raikiri|"
+_THIRD_PARTY = re.compile(r"scuf|8bitdo|八位堂|gamesir|盖世小鸡|razer|雷蛇|飞智|flydigi|雷切|raikiri|罗技|logitech|"
                           r"良值|iine|谷粒|gulikit|powera|北通|beitong|hori\b", re.I)
+_LOGI_KIND = r"(?:(?:无线|有线|振动|震动|wireless|wired|rumble)\s*){0,2}(?:(?:游戏)?手柄|游戏控制器|game\s*pad|game\s*controller)"
+_LOGI_PAD = re.compile(
+    rf"(?<![a-z0-9])(?:罗技|logitech)\s*(?:F\s*([357]10)\s*{_LOGI_KIND}|{_LOGI_KIND}\s*F\s*([357]10))(?![a-z0-9])",
+    re.I)
+_LOGI_REJECT = re.compile(
+    r"接收器|转接器|驱动|按键|胶套|电池|拆机|套装|摇杆帽|收纳|替芯|贴纸|面壳|底壳|塑料壳|说明书|教程|"
+    r"掌机|索尼|任天堂|微软|\b(?:receiver|dongle|drivers?|battery|buttons?|bundle|manual|instructions?|"
+    r"stickers?|bag|parts?|sticks?|microsoft|xbox|playstation|sony|nintendo)\b", re.I)
 _IINE = re.compile(r"(?:良值|iine)\s*[lL][- ]?(\d{3})(?![a-z0-9])", re.I)
 _PAD = [(name, re.compile(r"(?<![a-z0-9])(?:" + pattern + r")(?![a-z0-9])", re.I))
         for name, pattern in _PAD_NAMES]
@@ -84,6 +92,19 @@ def _phones(title):
 def _controllers(title):
     """具名手柄没有数字也可识别。标准与精英版、不同代际不合并。"""
     found = set()
+    # 罗技的短代号需紧邻厂牌和手柄全称。多个候选、接收器或平台兼容描述不能支持整机。
+    if match := _LOGI_PAD.search(title):
+        tail = title[match.end():]
+        code = match[1] or match[2]
+        rest = re.sub(r"罗技|logitech", "", title[:match.start()] + " " + tail, flags=re.I)
+        if (_LOGI_REJECT.search(title) or _SUFFIX.match(tail) or re.match(r"[-./][a-z0-9]", tail, re.I)
+                or _THIRD_PARTY.search(rest)
+                or (code == "710" and re.search(r"有线|\bwired\b", title, re.I))
+                or (code == "310" and re.search(r"无线|\bwireless\b", title, re.I))
+                or len(re.findall(r"F\s*\d{3}", title, re.I)) != 1
+                or any(pattern.search(title) for _, pattern in _PAD)):
+            return found
+        found.add("罗技 F" + code + " 手柄")
     for name, pattern in _PAD:
         if name.startswith(("Sony ", "Xbox ", "Nintendo ")) and _THIRD_PARTY.search(title):
             continue
@@ -134,6 +155,7 @@ _CONTROLLER_FAMILIES = {
     "Sony DualSense": "Sony DualSense", "Sony DualSense Edge": "Sony DualSense",
     "Xbox Wireless Controller": "Xbox 手柄", "Xbox Elite Series 2": "Xbox 手柄",
     "Nintendo Switch Pro": "Nintendo Switch 手柄", "Nintendo Switch 2 Pro": "Nintendo Switch 手柄",
+    **{f"罗技 F{n} 手柄": "罗技 F 手柄" for n in (310, 510, 710)},
 }
 
 
@@ -152,7 +174,7 @@ def model_family(name):
 
 def series_message(name):
     """说明哪一处差异仍缺证据，避免把标准款和同名系列混在一起。"""
-    detail = {"Sony DualSense": "标准版和 Edge 版还分不清", "Xbox 手柄": "标准版和精英版还分不清",
+    detail = {"Sony DualSense": "标准版和 Edge 版还分不清", "Xbox 手柄": "具体代际和是否为精英版还分不清",
               "Nintendo Switch 手柄": "两代 Pro 手柄还分不清", "iPhone Pro": "外形相近的几代还分不清"}
     if re.fullmatch(r"iPhone [0-9]{2} Pro", name):
         return f"相似图指向{name}系列，Pro 和 Pro Max 还分不清。"

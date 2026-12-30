@@ -43,7 +43,9 @@ def visual_prompt(question, *, retry=False):
         instruction = "先读底部横向占地宽度和单位与空间比较再判定"
     elif rule := evidence_for(question):
         instruction = rule.prompt + ("没有就说看到的标记和缺哪项" if retry else "")
-        if rule.topic in {"容量", "重量"} and asks_for_total(question):
+        if rule.labeled:
+            instruction = "只读同种物品的件数和每件的标注量保留原单位"
+        elif rule.topic in {"容量", "重量"} and asks_for_total(question):
             instruction = "请读出有几份以及每份的数值和单位"
         elif compound(question):
             instruction = "逐项简答能看到的部分再说缺的依据"

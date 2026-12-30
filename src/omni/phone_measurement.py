@@ -5,6 +5,9 @@ from decimal import Decimal
 import re
 import unicodedata
 
+from .phone_labeled_quantity import labeled_answer, labeled_question, labeled_topic, specifies_group
+from .phone_observation_check import state_pair
+
 
 @dataclass(frozen=True)
 class Evidence:
@@ -16,6 +19,7 @@ class Evidence:
     fallback: str
     units: str = ""
     excluded: str = ""
+    labeled: bool = False
 
 
 _RULES = (
@@ -54,6 +58,7 @@ _POWER = Evidence("电池容量", r"电池|充电宝|电芯|电源|毫安|瓦时
 _DIGITAL = Evidence("存储容量", r"手机|内存|存储|储存|电脑|硬盘|闪存|u盘|平板|相机|gb|tb",
                     "只读存储空间显示或容量标记", "存储容量可以看设备的存储空间页面，同样的外壳可能有不同容量。",
                     r"(?:gb|tb|mb|吉字节)")
+_PIECES = Evidence("件数", "", "请读出标签上的件数和每件内装数量", "没读到同一规格的件数和每件数量。")
 _IGNORE = re.compile(r"比如|一般|大概|估计|估算|猜一下|多少度角|角度|怎么(?:量|称|测|装)|能(?:收纳|放|装)(?:下|进|什么|哪些)|"
                      r"可以放|适合放|能放什么|多重(?:要|复|叠)|(?:这个词|这首歌|这部|电影|歌曲|用品|植物|花|树|商品|地标|景点|物品|东西).{0,8}名字")
 _SOURCE = re.compile(r"标(?:签|注|牌|有|为|示|明|的|着|了|识)|印有|印着|写着|写的|表上|这里说|文字说明|说明(?:里|上|书|中)|铭牌|刻度|温度计|"
@@ -82,6 +87,7 @@ _DIGITS = r"[0-9零〇一二两三四五六七八九十百千万]{1,10}(?:[点.]
 _DATE = re.compile(rf"(?:{_DIGITS}年)?{_DIGITS}月(?:{_DIGITS}[日号])?|{_DIGITS}年|{_DIGITS}[日号]|"
                    r"(?<!\d)(?:\d{4}[./-])?\d{1,2}[./-]\d{1,2}(?!\d)")
 _QUALIFIERS = {
+    "件数": r"数量|标签|件数|包装|规格",
     "温度": r"温度|体温|水温|室温|度数|测温|温控|冷热|温标|计时器",
     "重量": r"重量|克数|克重|称量|称重|净重|毛重|重多少|多重|称出|秤|读数|净含量|皮重",
     "容量": r"容量|体积|容积|毫升|多少升|刻度|液面|剩余|余量|墨水量|净含量|水量",
@@ -117,6 +123,8 @@ _ALIAS = {"g": "克", "kg": "千克", "公斤": "千克", "mg": "毫克", "lb": 
 
 def compound(question):
     """识别同一可见对象上并列的多个问题，只扩展回答范围，不增加任何工具权限。"""
+    if labeled_question(question) or state_pair(question):
+        return True
     question = re.sub(rf"([这那])几(?=[{ITEM_UNITS}])", r"\1些", question)
     return bool(_MULTIPLE.search(question) or len(_PAIRS.findall(question)) > 1 or
                 re.search(r"[这那它].{0,5}是(?:啥|什么).{1,20}还是", question) or
@@ -141,6 +149,8 @@ def partial_count(question, answer):
 
 def asks_for_total(question):
     """只在按标注合计净含量时启用。同一图片上的剩余量、总毛重和营养成分需要其他依据。"""
+    if labeled_question(question):
+        return True
     return bool(re.search(r"合计|总共|一共|加起来|总净|装了多少|总容量|总含量", question)
             and re.search(r"标签|包装|印|标注|标的|说明|每[一小]?[" + _PACKS + "]", question)
             and not re.search(r"还剩|剩余|实际|毛重|含包装|连包装|总重|吃|喝|药|卡路里|热量|配比|减去|除去", question))
@@ -160,6 +170,8 @@ def _pack_numbers(text):
 
 def label_total(question, detail):
     """只用同一视图中明确的份数与每份重量或容量重新计算合计，拒绝多规格、跨单位及隐含换算。"""
+    if specifies_group(question):
+        return labeled_answer(question, detail)
     if (not asks_for_total(question) or not detail or _BLOCKED.search(detail) or _UNKNOWN.search(detail)
             or re.search(r"约|可能|总[重量]|赠|另|送|实称|毛重|含包装|热量|能量|建议|多种|[-+~至]", detail)):
         return ""
@@ -186,6 +198,9 @@ def evidence_for(question):
     """只处理当前图可读的标记、实际测量或遮挡关系，保留一般知识、估算及用途问法。"""
     if not question or _IGNORE.search(question):
         return None
+    if topic := labeled_topic(question):
+        rule = next((item for item in _RULES if item.topic == topic), _PIECES)
+        return replace(rule, labeled=True)
     if "分" in question:
         # 独立核对包装明示的总量和每份数量，不要求看到未拆封的实物。
         from .phone_sharing import package_question
@@ -290,6 +305,9 @@ def grounded(rule, line, question=""):
     if (not line or line == rule.fallback or _BLOCKED.search(line) or _UNKNOWN.search(line)
             or _span_conflict(rule, line, question)):
         return False
+    if rule.labeled:
+        # 只有完整复算过的标准句可以直出。普通字幕仍走已有的第二次同帧核对，不先播单件量。
+        return labeled_answer(question, line) == line
     if (rule.topic in {"容量", "重量"} and asks_for_total(question)
             and not re.search("一共|总共|合计|总净|总量|总容量|总含量", line)):
         return False
@@ -413,6 +431,8 @@ def _visible_count(question, first, second):
 
 def resolve_evidence(rule, first, second, question=""):
     """对照同轮两次观察。有一致依据时读出结果，有遮挡时描述遮挡，未测量时给出相应核对办法。"""
+    if rule.labeled:
+        return labeled_answer(question, first, second, allow_partial=True) or rule.fallback
     if rule.topic in {"容量", "重量"} and asks_for_total(question):
         totals = {result for line in (first, second) if (result := label_total(question, line))}
         if len(totals) == 1:

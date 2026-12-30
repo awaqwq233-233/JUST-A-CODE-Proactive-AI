@@ -21,6 +21,7 @@ from .phone_dialogue import (PhoneGuard, corroborated_count, count_review_key, d
 from .phone_interrupt import PhoneInterruption, RESUME_CUES, control_hint
 from .phone_playback_history import HeardReply, PlaybackHistory
 from .phone_recall import NO_RECALL, recall_request
+from .phone_semantic import bind as bind_intent, propose, suggestion
 from .voice_activity import VadSegmenter
 from .transcription_worker import WhisperProcess, DEFAULT_MODEL_DIR
 from src.tools.search_query import web_instruction
@@ -747,10 +748,21 @@ class TaskPipeline:
 
     def _activate_phone(self, text, *, resumed="", plan=None, dialogue_only=False, related=""):
         """只有本次单独授权的手机服务能获得已确认的任务原话。"""
+        from .phone_view_only import local_view_required
         sequence, guard = self.response_sequence, self.response_guard
+        private_view = local_view_required(text)
+        if private_view:
+            # 限制跟随这次问题，不能在排队、挂起或重新分类后恢复到会话级搜图权限。
+            guard.frame_permissions = frozenset({"review"} if guard.frame_permissions
+                                                and "review" in guard.frame_permissions else ())
+            guard.catalog_at_opening = False
+            plan = None
+            self.counters["phone_local_view_only"] += 1
         self._phone_text = text
         self.interruption.bind(guard)
-        fields, greeting = label_fields(text), greeting_answer(text)
+        fields, greeting = (() if private_view else label_fields(text)), greeting_answer(text)
+        # 未领取的查图问题被插话挂起时，恢复要按同一原话再做整句裁决。只保留已采用的本轮建议。
+        guard.intent = suggestion(text) if fields == ("model",) else None
         previous = self.visual_intent
         self.visual_intent, self.visual_subject = None, ""
         self.response_policy = "block"
@@ -810,7 +822,7 @@ class TaskPipeline:
             return
         if answer := number_answer(text):
             return self._activate_number(answer, guard, sequence)
-        if self.phone_work and not guard.manual:
+        if self.phone_work and not guard.manual and not private_view:
             if plan is None and not resumed and not prior_brand:
                 plan = self.phone_work.plan(text)
             if plan is not None:
@@ -820,7 +832,7 @@ class TaskPipeline:
                     return
                 fields, text = plan.fields, plan.view
                 self.phone_work.observe(guard, "")
-        if not fields and not guard.manual and guard.work_plan is None:
+        if not private_view and not fields and not guard.manual and guard.work_plan is None:
             from .phone_product_question import product_question
             if pair := product_question(text):
                 guard.product_question = pair
@@ -912,13 +924,14 @@ class TaskPipeline:
             if isinstance(guard, PhoneGuard) and guard.preparing():
                 return
             while self._phone_questions:
-                text, opening, added = self._phone_questions.popleft()
+                text, opening, added, intent = self._phone_questions.popleft()
                 if time.monotonic() - added > 45:
                     self.counters["phone_followups_expired"] += 1
                     self._notify("reply_audio_failed", {"code": "followup_expired"})
                     continue
                 self._response_started(candidate_frame=opening)
-                self._activate_phone(text)
+                with bind_intent(intent):
+                    self._activate_phone(text)
                 return
 
     def take_resume_offer(self):
@@ -942,7 +955,8 @@ class TaskPipeline:
                 guard.set()
                 self._response_started(candidate_frame=opening)
                 self.response_guard.view_time = guard.view_time
-                self._activate_phone(text, resumed=subject, plan=guard.work_plan)
+                with bind_intent(guard.intent):
+                    self._activate_phone(text, resumed=subject, plan=guard.work_plan)
 
     def _decide_phone(self, utterance, text, reason):
         """整句优先处理停播和续播。插话可以接管前台，不能隐式暂停或取消后台任务。"""
@@ -1071,7 +1085,7 @@ class TaskPipeline:
                 self.counters["phone_followups_full"] += 1
                 self._notify("reply_audio_failed", {"code": "followup_full"})
                 return
-            self._phone_questions.append((question, opening, time.monotonic()))
+            self._phone_questions.append((question, opening, time.monotonic(), suggestion(question)))
             self.counters["phone_followups_queued"] += 1
             return
         if candidate or changed:
@@ -1537,6 +1551,8 @@ class TaskPipeline:
                     text = self._verify_homophone(utterance, text)
                 if not reviewed and text is None:
                     text = self._retry_visual_question(utterance, segments, reason)
+                # 转写工作线程负责 CPU 编码。排队与声卡锁只在拿到建议后短暂持有，候选作废则丢弃。
+                proposal = propose(text) if self.perception_only and text and not reviewed else None
                 with self.lock:
                     if not self._current_utterance(utterance):
                         continue
@@ -1548,7 +1564,8 @@ class TaskPipeline:
                                 text = confirmed
                             else:
                                 self.counters["phone_stop_review_rejected"] += 1
-                        self._decide_phone(utterance, text, reason)
+                        with bind_intent(proposal):
+                            self._decide_phone(utterance, text, reason)
                         continue
                     stop = playback_stop(text)
                     if time.monotonic() - utterance.ended_at > 15:

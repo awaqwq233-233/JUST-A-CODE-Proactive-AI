@@ -3,20 +3,22 @@
 import re
 import unicodedata
 
+from .phone_machine import EXTRA, corrected_metric, local_source, metric
+
 # 前后都可以说“帮我看看”。逐段剥离固定成分，不从句中任意抽取主题。
 _COURTESY = re.compile(
     r"^(?:哎|诶|呃|嗯|那个|先|麻烦(?:你)?|劳驾|你?(?:能不能|能否|可不可以|可以|能)|请问(?:一?下)?|请你?|你给我|帮我|帮忙|给我|"
-    r"我想(?:知道|问问|问一下|问|看看|看|听听|听|了解)|想知道|我问一下|问你一下|问一下|你?告诉我(?:一?下)?|跟我说说|给我说说|你?说说|"
+    r"我想(?:知道|问问|问一下|问|看看|看|听听|听|了解|核实一?下|确认一?下)|想知道|我问一下|问你一下|问一下|你?告诉我(?:一?下)?|跟我说说|给我说说|你?说说|"
     r"再(?=看|查|读|念|测|报|瞅|瞧|确认)|"
     r"你?(?:帮|替|给)我|你?(?:报|说|念|读|查|看|瞄|瞧|瞅|测|听|确认|核实|播报|读出)(?:一?下|一?遍|一?声|一?个|一眼|给我(?:听)?)|"
-    r"瞧瞧|瞅瞅|瞄瞄|念念|读读|报报|读一读|看一看|查一查|测一测|"
-    r"(?:查看|检查|查询|检测|汇报)(?:一?下)?|查查|看看|报一下|播报|显示|读出|你看看?|你查查?|你报|你(?=现在|这台|当前|帮我|在充电|还在充电|有没有在充电)|jac|贾维斯)")
-_TAIL = re.compile(r"(?:吗|呢|呀|啊|吧|啦|嘛|么|呗|了|来着|谢谢|好吗|行不行|可以吗|可不可以|好不好|给我听听?|给我听一?下|给我|"
+    r"瞧瞧|瞅瞅|瞄瞄|念念|读读|报报|读一读|看一看|查一查|测一测|念(?=处理器|芯片|型号|机型|cpu)|"
+    r"(?:查看|检查|查询|检测(?!到)|汇报)(?:一?下)?|查查|查(?=本机|电脑|这台|系统盘)|看看|报一下|播报|显示|读出|你看看?|你查查?|你报|你(?=现在|这台|当前|帮我|在充电|还在充电|有没有在充电)|jac|贾维斯)")
+_TAIL = re.compile(r"(?:吗|呢|呀|啊|吧|啦|嘛|(?<![什怎])么|呗|了|来着|谢谢|好吗|行不行|可以吗|可不可以|好不好|给我听听?|给我听一?下|给我|"
                    r"(?:帮我|给我|替我|麻烦你|能否|能不能|能)?(?:看看|查查|说说|报一下|说一下|看一下|查一下|告诉我(?:一?下)?|报给我(?:听)?))$")
 _WHEN = re.compile(r"此时此刻|此刻|这会儿?|眼下|当前|现在|目前|这时候|当下|今天|今儿|刚好|已经|如今")
 _OWNER = re.compile(r"这台电脑|这台机器|这个电脑|这电脑|本地电脑|这部电脑|主机|笔记本电脑|笔记本|电脑|"
                     r"这(?:台|部)(?=主机|笔记本|mac|计算机|苹果电脑|设备)|"
-                    r"计算机|本机|机器|macbook(?:pro|air)?|mac|苹果电脑|咱们|自己|在我|我这边|我的|我(?=这台|电脑|笔记本|mac)")
+                    r"计算机|本机|机器|macbook(?:pro|air)?|mac(?!os)|苹果电脑|咱们|我们(?=这台|的电脑|电脑)|自己|在我|我这边|我的|我(?=这台|电脑|笔记本|mac)")
 _CLOCK = re.compile(
     r"(?:是|都|到|有|差不多|已经)?(?:几点(?:钟|几分|几分几秒)?|几时(?:几分)?|什么时(?:间|候)|哪个时间|"
     r"(?:几月)?几号|几月几日|几月|(?:星期|礼拜|周)几|哪天|哪一天|哪一年|(?:几月)?几号(?:是)?(?:星期|礼拜|周)几)|"
@@ -55,21 +57,21 @@ _MEMORY = re.compile(
     r"率|情况|大概|为|总量|大小|总容量|容量|百分之|吉|个g|gb|gib|g|怎么样|如何|怎样|咋样|了|"
     r"空着|富余|多高|占比|用到|实际|余量|用量|够不够|已|正|正在){1,10}|"
     r"(?:还|有|剩余|剩|剩下|能用|可用|空闲|空了|空着|一共|大约|用了|占了|占用|总共|了){0,5}"
-    r"(?:多少|几)(?:gb|gib|个g|g|吉)?(?:的)?(?:运行|可用|空闲|剩余)?内存(?:可用|能用|可以用|空闲)?")
+    r"(?:多少|几)(?:gb|gib|个g|g|吉)?(?:的)?(?:运行|物理|统一|可用|空闲|剩余)?内存(?:可用|能用|可以用|空闲)?")
 _OVERVIEW = re.compile(r"(?:机器|系统|整个系统|设备|这边)?(?:运行|工作|运转)?(?:得|的)?"
                        r"(?:总体|整体|实时)?(?:情况|状况|状态|性能|负载|负荷|资源使用情况|资源占用情况)"
                        r"(?:怎么样|如何|怎样|咋样|好不好|正常吗|还好吗|正常不正常)?")
 _QUESTION = re.compile(r"几|多少|多高|多大|多忙|多不多|情况|状态|怎么样|如何|怎样|咋样|率|占用|负载|负荷|够用|够不够|忙不忙|高不高|什么程度")
 _DISK_NAME = r"(?:系统盘|启动盘|数据盘|磁盘|硬盘|磁碟)"
 _FREE_SPACE = r"(?:剩余|可用|空闲|空余|富余)"
-_DISK = re.compile(rf"(?:{_FREE_SPACE}的?|已用)?{_DISK_NAME}(?:的|总|存储|容量|空间|还|有|剩|下|{_FREE_SPACE}|"
+_DISK = re.compile(rf"(?:{_FREE_SPACE}的?|已用)?{_DISK_NAME}(?:的|总共|一共|合计|总|存储|容量|空间|还|有|剩|下|{_FREE_SPACE}|"
                    r"能用|可以用|空着|用|已|了|占用|掉|大概|多少|多大|几|个|gb|gib|g|吉|t|tb|是|够用|够不够|够){1,12}|"
                    rf"(?:还|有|剩|下|{_FREE_SPACE}|大概){{0,4}}(?:多少|多大|几)(?:个?(?:gib|gb|g|吉))?的?"
                    rf"(?:{_FREE_SPACE}的?)?{_DISK_NAME}(?:(?:的?{_FREE_SPACE}的?)?(?:空间|容量))?"
                    rf"(?:能用|可以用|(?:还?是)?{_FREE_SPACE}的?)?")
-_BOOT = re.compile(r"(?:从|自从|上次|最后一次|上回|最近一次|距离|离|是|哪天|什么时候|几点|几时|多久){0,4}"
+_BOOT = re.compile(r"(?:从|自从|上次|最后一次|上回|最近一次|本次|这回|这次|距离|离|是|哪天|什么时候|几点|几时|多久|已){0,4}"
                    r"(?:开机|启动)(?:的|时间|时长|以来|之后|起|过去|经过|距离|到|现在|目前|已经|一共|总共|运行|跑|有|多长|多久|了|是|在|什么时候|哪天|几点|几时){0,8}")
-_DEVICE = re.compile(r"电脑|笔记本|这台(?:设备|机器)|系统|本机|主机|mac|cpu|gpu|处理器|内存|ram|电池|电量|充电器|"
+_DEVICE = re.compile(r"电脑|笔记本|这台(?:设备|机器)|系统|本机|主机|mac|cpu|gpu|处理器|芯片|静音|外接屏|显示器|进程|内存|ram|电池|电量|充电器|"
                      r"电源|充电|硬盘|磁盘|系统盘|数据盘|存储空间|蓝牙|wi-?fi|无线网|网络|网速|网卡|开机|开了多久")
 _ACTIVE = re.compile(r"现在|此时|此刻|目前|当前|眼下|当下|这会儿?|正在|刚才|刚刚|最近|上次|本机|机器|这台|电脑上|"
                      r"登录的?|在用|连着|接入的|连接的|正连|还剩|还空|剩余|还可用|实际用了|已经占|速率|用到百分之")
@@ -86,10 +88,107 @@ _LEARNING = re.compile(r"原理|工作机制|区别|定义|解释|含义|科普|
 _NUM = r"(?:100|[0-9]{1,2}|一?百|[一二两三四五六七八九]?十[一二三四五六七八九]?|[零一二两三四五六七八九])"
 _LIMIT = re.compile(
     r"(?P<ask>还?够不够|够没够|有没有|有没|是否|是不是|到了?没到|超没超|过没过)?"
-    r"(?P<verb>充到|剩下|达到|低于|高于|超过|少于|多于|至少有?|不到|够|到了?|还?有)?"
-    rf"(?:百分之(?P<pct>{_NUM})|(?P<symbol>{_NUM})%|(?P<tenth>{_NUM})成(?P<extra>半)?|(?P<half>半成|一半))"
+    r"(?P<verb>充到|剩下|达到|低于|高于|超过|过(?=半)|少于|多于|至少有?|不到|够|到了?|还?有)?"
+    rf"(?:百分之(?P<pct>{_NUM})|(?P<symbol>{_NUM})%|(?P<tenth>{_NUM})成(?P<extra>半)?|(?P<half>半成|一半|(?<=过)半))"
     r"(?:的?电量?)?(?P<end>了吗|了没(?:有)?|吗|没(?:有)?|呢)?[呀啊啦嘛]?$"
 )
+
+# 新增指标必须明确归属本机或是独立的读数请求。整句匹配，不接受屏幕、外设、远程主机或具名应用。
+_HOST = r"(?:(?:我|咱们)的?)?(?:这台|这部|这个)?(?:本机|主机|电脑|机器|笔记本(?:电脑)?|计算机|mac(?:book(?:pro|air)?)?)"
+_READOUT = re.compile(r"(?:你|请你?)?(?:只)?(?:查|看|读|报)(?:一?下|个)?(?:实际|实测|真实|具体)(?:数值|数字|读数|数据)(?:就好|就行|即可)?$")
+_PROCESSOR_NAME = r"(?:cpu|芯片|处理器|中央处理器)"
+_DISPLAY = r"(?:(?:外置|外接|外部|额外)(?:的)?(?:显示器|屏幕|屏)|第二块屏幕)"
+_CORES = r"(?:(?:物理|逻辑)?(?:cpu|处理器)?(?:物理|逻辑)?(?:核心|核)(?:数量|数目|数)?)"
+_DETAILS = {
+    "chip": re.compile(
+        rf"(?:用的?|装的|搭载的?|配的|使用的?)?(?:是|有)?(?:什么|哪一?[个颗款种代]|啥)(?:型号的?)?{_PROCESSOR_NAME}|"
+        rf"{_PROCESSOR_NAME}的?(?:具体|实际)?(?:型号|名称|型号名称)?(?:是|叫)?(?:什么|哪一?[个颗款种代]|啥)(?:型号)?|"
+        rf"{_PROCESSOR_NAME}的?(?:具体|实际)?(?:型号|名称)"),
+    "cpu_cores": re.compile(
+        rf"(?:{_PROCESSOR_NAME}的?)?(?:总共|一共|合计|共|总)?(?:是|有|用了|配了)?(?:几|多少)个?{_CORES}(?:的)?|"
+        rf"(?:用的|装的|配的|搭载的)?(?:是|有)?(?:几|多少)核的?{_PROCESSOR_NAME}|"
+        rf"{_PROCESSOR_NAME}的?{_CORES}(?:一共|总共)?(?:是|有|为)?(?:多少|几)个?(?:核心|核)?|"
+        rf"{_PROCESSOR_NAME}的?(?:物理|逻辑)?(?:核心|核)(?:数量|数目|数)"),
+    "muted": re.compile(
+        r"(?:默认|当前)?(?:系统|输出|扬声器|声音|音量|音频|电脑声音)?(?:的)?(?:现在|当前|目前)?"
+        r"(?:是不是|有没有|有没|是否|还|是)?(?:已|在|已经|处于|开启了|开着|被|设置了)?"
+        r"静音(?:了?没(?:有)?|状态|模式|开着|开没开|开启了?没(?:有)?|开着没(?:有)?)?"),
+    "external_display": re.compile(
+        rf"(?:现在|当前|目前)?(?:有没有|有没|是不是|是否|有|还|总共|一共)?(?:正?在|已|已经)?"
+        rf"(?:连接|连|接入|接上|接|插)(?:着|了|上)?(?:几|多少)?(?:个|块|台)?(?:{_DISPLAY}|显示器|外屏)|"
+        rf"(?:有|一共有|总共有|有没有|还连着)(?:几|多少)?(?:个|块|台)?{_DISPLAY}|"
+        rf"{_DISPLAY}(?:有没有|是不是|现在|是否)?(?:连上|连接|接着|接入|连着|接上)(?:了?没(?:有)?)?"),
+    "battery_health": re.compile(
+        r"(?:内置)?电池(?:的)?(?:现在|目前|当前)?(?:健康(?:度|状态|状况|情况)?|最大容量(?:百分比)?)"
+        r"(?:现在|目前|当前)?(?:是|为|有|还有|还剩|大概|剩下)?(?:多少|百分之几|百分之多少|几成|什么|好吗|怎么样|如何|怎样|正常|好不好)?"),
+    "process_count": re.compile(
+        r"(?:系统|电脑)?(?:里|中|上)?(?:后台|前后台)?(?:一共|总共|合计|共|目前|现在)?(?:有|运行|跑|开)(?:着|了|在)?"
+        r"(?:几|多少)(?:个|条)?(?:后台|系统)?进程(?:在(?:跑|运行)|运行中)?|"
+        r"(?:后台|系统)?(?:(?:正在)?运行的|运行中)?进程的?(?:数|总数|数量|数目)?(?:一共|总共)?(?:是|有|为)?(?:多少|几)个?|"
+        r"(?:后台|系统)?(?:正在运行的|运行中)?进程的?(?:数|总数|数量|数目)"),
+    "os_version": re.compile(
+        r"(?:(?:装|安装|运行|用)的?(?:是|着)?|是)?(?:哪个|什么|啥|哪一?个)?版本的?(?:操作系统|系统|macos)|"
+        r"(?:(?:装|安装|运行|用)的)?(?:操作系统|系统|macos)(?:的)?(?:版本号?)(?:是|为)?(?:多少|几|什么|哪个|啥|几号|哪一?个)?|"
+        r"(?:(?:装|安装|运行|用)的?是)?(?:什么|哪个|哪一?个)(?:版本的?)?(?:操作系统|系统|macos)|"
+        r"(?:操作系统|系统|macos)(?:现在|目前|当前)?(?:用的|装的|安装的|运行的)?是?(?:哪个|什么|啥|几)版本"),
+    "battery_cycles": re.compile(
+        r"电池(?:的|已经)?(?:充放电|充电)?循环(?:的)?(?:次数|计数|数)(?:是|有|到)?(?:多少|几次|多少次)?|"
+        r"电池(?:已(?:经)?)?(?:充放电|充电)?循环(?:充电)?了?(?:多少|几)(?:次|回)"),
+    "swap": re.compile(
+        r"(?:交换(?:内存|空间|分区|区)|swap(?:空间|内存)?)的?(?:当前|目前|现在)?"
+        r"(?:(?:有没?有|是否|是不是|有|已经|开始)?(?:在|开始)?用(?:上|到|了|着)?了?[吗没]?)?"
+        r"(?:(?:大概|大约|目前|现在|实际)?(?:占用|使用|用|占|用了|使用了|占了|用掉|已用|使用量|用量|占用量|占用了|还剩|还有)?"
+        r"(?:是|有)?(?:多少(?:个?g(?:ib|b)?)?|几[个]?g|多大|情况))?|"
+        r"(?:用|占)了多少(?:个?g)?(?:交换(?:内存|空间|区)|swap)|"
+        r"(?:交换(?:内存|空间|区)|swap)(?:占用量|使用量|用量)|(?:有没有在?|有在|是否在)用(?:swap|交换(?:内存|空间|区))"),
+    "low_power": re.compile(
+        r"(?:(?:现在|目前)?(?:开没开|(?:有没有|是否|是不是)(?:开|开启了?|启用了?)|开着|开了|在用|开启了|启用了|处于|是|是不是))"
+        r"(?:低电量|低功耗|省电)模式|(?:低电量|低功耗|省电)模式(?:现在|当前|目前)?(?:是|有没有|是否|是不是)?"
+        r"(?:开没开|开着|开的|关着|关了|开启|打开|启用|开了|开|在用|启用了?|生效|状态)(?:了?没(?:有)?)?"),
+    "thermal": re.compile(
+        r"(?:系统|设备|cpu|处理器)?的?(?:热状态|温控状态|散热状态)(?:现在|当前)?(?:如何|怎么样|正常不正常|正常|是什么|怎样)?|"
+        r"(?:有没有|是否有|是不是|有没|有|是不是有|出现了?)?(?:因|因为)?(?:过热|高温|温控|发热)(?:而|导致)?(?:降频|限频|性能限制)?"
+        r"(?:的)?(?:提示|警告|告警|迹象|警报)?"),
+    "pressure": re.compile(
+        r"(?:系统)?内存压力(?:的)?(?:现在|当前|目前)?(?:是|有|在|显示)?"
+        r"(?:什么颜色|啥颜色|哪种颜色|绿色|黄色|红色|什么级别|哪个等级|正常|大不大|大|多大|高不高|高|如何|怎样|怎么样|情况|状态)?"),
+    "process_memory": re.compile(
+        rf"(?:现在|当前)?(?:哪个|哪一个|哪款|什么)(?:进程|应用(?:程序)?|程序|软件)(?:的|在{_HOST}上?)?"
+        r"(?:(?:内存(?:占用|占|用|消耗|使用|占用量|使用量)|(?:占用|占|用|消耗|使用)的?内存)(?:得|的|了)?(?:最多|最大|最高)|"
+        r"最(?:占用|占|消耗|吃|耗)内存)|"
+        r"(?:(?:占用|使用|用)内存|内存(?:占用|使用量|占用量))(?:最[多高大])的?(?:进程|程序|应用)(?:是)?(?:哪一?个|谁)"),
+}
+DEVICE_FIELDS = frozenset(_DETAILS) | frozenset(EXTRA) | {"process_cpu"}
+PROCESS_FIELDS = frozenset({"process_cpu", "process_memory"})
+_HOST_ONLY = frozenset({"chip", "cpu_cores", "muted", "external_display", "battery_health", "process_count"}) | frozenset(EXTRA)
+_BATTERY_SOURCE = r"(?:正在|在)?(?:使用|用|靠)?电池(?:供电)?"
+_EXTERNAL_SOURCE = r"(?:在|靠|用)?(?:接着|接了|接的?|接上了?|插着|连着)?(?:外接)?(?:充电器|电源)(?:供电)?"
+_POWER_CHOICE = re.compile(
+    rf"(?:是|靠|由|用的?是)?(?:{_BATTERY_SOURCE}还是{_EXTERNAL_SOURCE}|{_EXTERNAL_SOURCE}还是{_BATTERY_SOURCE})")
+_LOCAL_INFO = re.compile(
+    rf"^(?:你|请你?|先|直接|只|仅|就){{0,3}}(?:从|在|读取|读一?下|读|查看|查一?下|看一?下)"
+    rf"{_HOST}的?(?P<source>系统信息|硬件信息|系统状态|状态|电池信息)(?:里面?|中)?"
+    r"(?:再|然后)?(?:你|请)?(?:查一?下|看看|看一?下|确认一?下|告诉我)?(?P<question>.+)$")
+_REJECT_OTHER = re.compile(
+    r"^(?:我|请你?|先){0,2}(?:不用|不需要|不必|别|不要|没让你|没有让你|不是要你?|不是让你|不是(?=查|看))"
+    r"(?:关(?:闭)?(?:程序|应用)|重启(?:电脑|系统)?|调(?:整)?音量|开(?:启)?相机|"
+    r"拍(?:摄)?(?:电脑屏幕|屏幕|机身上?的?字|照片)|看(?:电脑屏幕|屏幕|任务管理器的照片|活动监视器的截图)|"
+    r"(?:把)?(?:电脑)?(?:屏幕)?截图(?:给我)?|购买建议|(?:上网|联网)(?:(?:查|搜)(?:参数|资料|规格))?|"
+    r"(?:查|看)(?:(?:外面|外边|室外|当地)的?)?(?:气温|温度|天气))(?:了|啊|呀)?")
+_REJECT_AFTER = re.compile(r"(?:不用|别|不需要|不要)(?:打开|开|启用)?(?:相机|摄像头|拍照|拍屏幕|上网|联网)(?:了|啊|呀)?$")
+_READ_INSTEAD = re.compile(
+    r"^(?:我只?(?:想知道|问的是|要问的是)|(?:直接|单纯|先|就|只|仅|请)(?:告诉我|说|报|念|读取|读|查一?下|看看)|"
+    r"你?从|看看|看一?下|读一?下|查一?下)")
+_SIZE = rf"(?:[1-9][0-9]{{0,4}}|{_NUM})(?:个)?(?:[mgt](?:i?b)?|吉|兆)"
+_CAPACITY = re.compile(
+    rf"(?:{_HOST}的?)?(?:{_DISK_NAME}|存储空间|储存空间)(?:的)?(?:空位|空间|可用空间|剩余空间)?"
+    r"(?:现在|目前)?(?:还)?(?:有|能|可以|足?够|够不够|剩至少|剩下至少)?")
+_FIT_FIRST = re.compile(
+    rf"(?:我(?:们)?要|我?(?:准备|打算|计划|想)要?)(?:导出|存下?|保存|下载|放|拷贝|复制)(?:一个|个|一份)?"
+    rf"(?P<size>{_SIZE})的?(?:文件|视频|照片|数据|压缩包)(?P<volume>.+?)(?:还)?(?:够吗|够用吗|够不够(?:用)?|能放下吗|放得下吗)")
+_FIT_LAST = re.compile(
+    rf"(?P<volume>.+?)(?:放得下|容得下|放下?|存得下|存下?|装下|装得下|剩|有|够)(?:一个|个|一份)?"
+    rf"(?P<size>{_SIZE})(?:的?(?:文件|视频|照片|数据|压缩包))?(?P<ask>吗|么|没|没有)?")
 
 
 def _number(value):
@@ -101,6 +200,94 @@ def _number(value):
         return int(digits)
     high, _, low = digits.partition("十")
     return int(high or 1) * 10 + int(low or 0)
+
+
+def disk_requirement(text):
+    """只计算明确问本机能否容纳的整数文件大小。单字母沿用 GiB 口径，GB 等十进制单位另算。"""
+    if not isinstance(text, str) or len(text) > 108 or re.search(r"\d\s*[,，.。]\s*\d", text):
+        return None
+    key = re.sub(r"[\s，,。！？!?；;]", "", unicodedata.normalize("NFKC", text)).lower()
+    if not 5 <= len(key) <= 72 or not re.search(r"[mgt兆吉]", key):
+        return None
+    key = re.sub(r"^(?:请问|麻烦你?|帮我|给我|查一?下|查查|看一?下|看看){0,4}", "", key)
+    if not (match := _FIT_FIRST.fullmatch(key) or _FIT_LAST.fullmatch(key)):
+        return None
+    volume = match["volume"]
+    if match.re is _FIT_LAST and not (match["ask"] or "够不够" in volume):
+        return None
+    if not _CAPACITY.fullmatch(volume) or not re.search(rf"{_HOST}|{_DISK_NAME}", volume):
+        return None
+    size = re.fullmatch(r"(.+?)个?([mgt](?:i?b)?|兆|吉)", match["size"])
+    amount = _number(size[1])
+    if not amount:
+        return None
+    unit = {"兆": "m", "吉": "g"}.get(size[2], size[2])
+    base = 1000 if unit in {"mb", "gb", "tb"} else 1024
+    return amount * base ** {"m": 2, "g": 3, "t": 4}[unit[0]], f"{amount}{unit.upper()}"
+
+
+def disk_rate(text):
+    """判定要求的是可用比例还是已用比例，两者都用实际卷读数，不用一方反推另一方。"""
+    if not re.search(r"百分之|几成|使用率|占用率|百分比|占比|比例|过半|\d+%", text):
+        return ""
+    return "free" if re.search(r"剩余|还剩|空闲|可用|余下", text) else "used"
+
+
+def corrected_read_fields(text):
+    """仅允许明确否定另一动作后改问本机的一项完整只读指标。不能删去用户对读数本身的否定。"""
+    if not isinstance(text, str) or not 5 <= len(text) <= 108 or not re.search(r"没|不|别|刚|之前|先前", text):
+        return ()
+    key = re.sub(r"[\s，,。！？!?；;]", "", unicodedata.normalize("NFKC", text)).lower()
+    if corrected := corrected_metric(key, _HOST, _one):
+        return corrected
+    if first := _REJECT_OTHER.match(key):
+        question = key[first.end():]
+        lead = _READ_INSTEAD.match(question)
+        if not lead:
+            return ()
+        if not _LOCAL_INFO.fullmatch(question):
+            question = "查一下" + question[lead.end():]
+    elif tail := _REJECT_AFTER.search(key):
+        question = key[:tail.start()]
+    else:
+        return ()
+    if not re.search(_HOST, question) or re.search(
+            r"屏幕|画面|镜头|相机|天气|气温|拍照|文件|软件里|说的|别|不想|不查|不要|取消|算了", question):
+        return ()
+    fields = _one(question)
+    return fields if fields and fields != ("all",) else ()
+
+
+def _detail(key, text, owner, asked, present):
+    """完整主语、标明读数的问句或明确查阅动词缺一不可。形如“开启省电模式”不算读取。"""
+    machine = owner and re.search(_HOST, key)
+    if machine:
+        text = re.sub(r"^(?:上(?!次|回|一次)面?|里面?)的?", "", text)
+    text = re.sub(r"(?<=电池)(?:现在|目前|当前)", "", text)
+    if _POWER_CHOICE.fullmatch(text) and (machine or asked):
+        return ("battery",)
+    if measured := metric(key, text, bool(machine), asked, present):
+        return measured
+    question = re.search(r"哪一?[个颗款代种]|谁|什么|啥|多少|几|多大|没有|有没有|是否|是不是|开没开|如何|怎么样|"
+                         r"怎[样么]|不[高大好]|[吗没呢么][啊呀]?$", key)
+    if not (asked or question):
+        return ()
+    for field, pattern in _DETAILS.items():
+        if not pattern.fullmatch(text):
+            continue
+        if field in _HOST_ONLY and not machine:
+            return ()
+        if field in {"muted", "external_display"} and not (question or text.endswith("静音状态")):
+            return ()
+        if field == "muted" and re.match(r"^(?:请你?|帮我|替我|给我|你能不能|能不能)?(?:把|让|给|设置|打开|启动|开启|关闭|切换)", text):
+            return ()
+        if field == "low_power" and not re.search(
+                r"开没开|是否|是不是|有没有|没[有呢]?|开着|关着|在用|开了|是开|启用了|开启了|处于|生效|模式(?:开|关)了?吗|模式状态", key):
+            return ()
+        if field == "thermal" and not (machine or re.search(r"系统|设备|cpu|处理器|主机", key)):
+            return ()
+        return (field,)
+    return ()
 
 
 def percentage_limit(text):
@@ -146,7 +333,22 @@ def _one(key):
     """不允许网络或模型选择设备。显式本机状态与当前时间均可直接读取。"""
     if not 2 <= len(key) <= 72:
         return ()
-    key = _BUSY.sub("", key).replace("运存", "内存")
+    key = local_source(_BUSY.sub("", key).replace("运存", "内存"))
+    key = re.sub(r"^我(?=系统盘|启动盘|硬盘|磁盘)", "我的", key)
+    key = re.sub(r"^(?:你能|能否|请你?|帮我)?从(" + _HOST + r")读出来?", r"读一下\1", key)
+    key = re.sub(r"(?:帮我|给我|请你)?(?:念|说|读|报)(?:一?下|出来)(?:给我)?$", "告诉我", key)
+    key = re.sub(r"(?:给我?|说)(?:个|一个)(?:准数|准确数字|准确数值)$", "", key)
+    key = re.sub(r"(?:看|查)(?:本机|本机的|电脑的)(?:系统|硬件)?信息$", "", key)
+    if info := _LOCAL_INFO.fullmatch(key):
+        # 只展开完整的“从本机系统信息查…”语法，不能把任意带“系统”后缀的叙述变成请求。
+        query = info["question"]
+        if info["source"] == "电池信息":
+            query = "电池" + query.removeprefix("电池")
+        if _LOCAL_INFO.fullmatch(query):
+            return ()
+        key = "查一下本机" + query
+    if disk_requirement(key):
+        return ("disk",)
     if re.search(r"(?:(?:念|读|播报|报|说)(?:给我|出来)|告诉我(?:一?下)?)$", key):
         key = re.sub(r"^((?:请你?|麻烦你?|帮我|给我|替我|现在){0,4})把", r"\1", key)
     key = re.sub(r"(?<=电池)容量(?=(?:现在|当前|还剩|是){0,2}百分之)", "", key)
@@ -159,6 +361,8 @@ def _one(key):
             return ("battery",)
         field = _one("查一下" + base)
         if field == ("memory",) and re.search("占用|使用率|占比", base) and not re.search("剩|可用|空闲", base):
+            return field
+        if field == ("disk",) and disk_rate(base):
             return field
         return field if field in {("battery",), ("cpu",)} else ()
     clock = _CLOCK_TAIL.sub("", _CLOCK_LEAD.sub("", key))
@@ -180,6 +384,14 @@ def _one(key):
         if not (_CLOCK.fullmatch(text) or (asked or present) and text in {"时", "时间", "日期", "钟点", "时刻"}):
             return ()
     text = text.removeprefix("具体").replace("大约", "大概")
+    text = _READOUT.sub("", text)
+    if owner and re.search(_HOST, key):
+        text = re.sub(r"^(?:里面?|上面?)的?(?=有多少|还剩多少|多少|几[个]?g)", "", text)
+    if more := _detail(key, text, owner, asked, present):
+        return more
+    if re.fullmatch(rf"(?:自从|从|自)?(?:这回|本次|此次|这次|上次|上回)?(?:开机|启动)(?:到现在|至今|以来)"
+                    rf"(?:{_HOST})?(?:已经|一共|共|一直)?(?:开|跑|运行|工作)(?:了|有)?(?:多久|多长时间)", text):
+        return ("boot",)
     text = re.sub(r"(时钟|日期|时间)(?:现在|目前|此刻|当前)", r"\1", text)
     text = re.sub(r"(时间|日期)和(?:今天|现在|当前)的?(?=日期|时间)", r"\1和", text)
     if (asked or present) and text in {"时", "时间", "日期", "星期", "星期几", "当前时刻", "时刻", "钟点"}:
@@ -200,9 +412,12 @@ def _one(key):
             _CLOCK.fullmatch(text) and (present or owner or asked or re.search(r"几点|几时|几月几|报(?:个|一下)?时", text))):
         return ("time",)
     # 只忽略和状态名直接相邻的时间副词，“明天”“上周”以及非本机的主语一律留在原句中。
-    text = re.sub(r"(内存|ram|电量|电池|cpu|处理器|本机|系统|硬盘|磁盘|数据盘|使用率|利用率|占用率|负载)"
+    text = re.sub(r"(内存|ram|电量|电池|cpu|处理器|本机|系统|硬盘|磁盘|系统盘|启动盘|数据盘|使用率|利用率|占用率|负载)"
                   r"(?:现在|目前|此刻|眼下|当前|这会儿?|刚刚)", r"\1", text)
     text = text.replace("用掉", "用了").replace("占掉", "占了")
+    if re.fullmatch(r"(?:cpu|处理器|中央处理器)(?:有多忙|忙不忙|负载高不高|现在忙吗)(?:请|帮我|给我)?"
+                    r"(?:报|说|查|看)(?:一?个|一?下|出)?(?:具体|当前|实际)?(?:占用|使用|利用)率", text):
+        return ("cpu",)
     if (owner or re.search("电池|电量", text) and (asked or present)) and re.fullmatch(
             r"(?:电池|电量|电池电量|(?:还剩|还有|剩下)多少电量?)?(?:还|大概|预计)?(?:能|可以|需要|要)?(?:再)?(?:用|撑|坚持|续航|充电?)?"
             r"(?:多久|多长时间|几个?小时|多少(?:个?小时|分钟))(?:能|才能|可以)?(?:充满)?", text) and re.search(r"充|能用|可以用|撑|坚持|续航", text):
@@ -235,6 +450,10 @@ def _one(key):
         text = re.sub(r"^(?:上面?|里面?)", "", text).replace("储存空间", "存储空间")
         if not re.search(_DISK_NAME, text):
             text = "磁盘" + text
+    if re.fullmatch(rf"{_DISK_NAME}(?:的)?(?:存储空间|空间|容量)?(?:现在|目前|已(?:经)?)?"
+                    r"(?:使用|用了|占用|占了|剩余|还剩|空闲|可用|占)?(?:率|比例|百分比|占比|几成|了几成|百分之多少)"
+                    r"(?:是|有|占)?(?:多少|几成|百分之多少)?", text) and (owner or asked or _QUESTION.search(text)):
+        return ("disk",)
     if _DISK.fullmatch(text) and (_QUESTION.search(text) or asked or owner):
         return ("disk",)
     if _BOOT.fullmatch(text) and re.search(r"开机|上次启动|最近一次启动", text) and re.search(r"时间|时长|多久|几|哪|多长|什么时候", text):
@@ -267,7 +486,13 @@ def reading_clauses(key):
     for chunk in chunks:
         direct = _one(chunk)
         field = direct or _one("查一下" + chunk)
-        if not field or field == ("all",):
+        if not field and fields and re.search(_HOST, chunks[0]):
+            # 仅在首项已是明确的本机读数后省略同一个主语，不为后续命令或其他设备补本机。
+            prefix = "电池" if "battery" in fields and chunk.startswith(("健康", "最大容量")) else ""
+            bound = _one("查一下本机" + prefix + chunk)
+            if bound and bound[0] in _HOST_ONLY:
+                field = bound
+        if not field or field[0] == "all" or field[0] in PROCESS_FIELDS:
             return {}
         name = field[0]
         if name in fields:
@@ -282,6 +507,15 @@ def reading_clauses(key):
 
 def read_fields(key):
     """联合问句的每一段必须都是完整状态请求，防止把带有第二个操作的整句授权为简单读取。"""
+    if not isinstance(key, str) or not 2 <= len(key) <= 108:
+        return ()
+    key = re.sub(r"\s+", "", unicodedata.normalize("NFKC", key)).lower().strip("，,。？！!?；;")
+    if re.search(r"\d[,.，]\d", key):
+        return ()
+    if re.search(r"[，,。？！!?；;]", key):
+        if parts := reading_clauses(key):
+            return tuple(parts)
+        key = re.sub(r"[，,。？！!?；;]", "", key)
     if single := _one(key):
         return single
     if not 3 <= len(key) <= 72:

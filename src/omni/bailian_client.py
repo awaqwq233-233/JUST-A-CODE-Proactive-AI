@@ -583,6 +583,7 @@ class _Conversation:
             return
         original_text = text
         if self.client.phone_usb:
+            turn.limit_view(original_text)
             text = request_text(text)
         active = (self.interruption.playback_action(item, text)
                   if self.client.phone_usb and bound and not turn.superseded else "")
@@ -886,12 +887,27 @@ class _Conversation:
             elif kind in ("input_audio_buffer.speech_stopped", "input_audio_buffer.committed"):
                 self._committed(event)
             elif kind == "conversation.item.input_audio_transcription.delta":
-                if self.pending_image and self.pending_image.preview and event.get("item_id") == self.item_id:
-                    self.pending_image.preview.note(event, self.sent_ms)
-                    await self._try_image()
+                if self.phone and self.pending_image and self.item_id and event.get("item_id") == self.item_id:
+                    # 草稿只准拦住仍在本地的原帧。不能凭草稿发图、触发工具、停播或更改已绑定的权限。
+                    from .phone_view_only import local_view_required
+                    words, tail = event.get("text"), event.get("stash", "")
+                    if (type(event.get("content_index")) is int and event["content_index"] == 0
+                            and type(words) is str and type(tail) is str and len(words) + len(tail) <= 128
+                            and local_view_required(words + tail)):
+                        self._drop_image(filtered=True)
+                        self.client.count(phone_images_local_limit=1)
+                    elif self.pending_image.preview:
+                        self.pending_image.preview.note(event, self.sent_ms)
+                        await self._try_image()
             elif kind in ("conversation.item.input_audio_transcription.completed",
                           "conversation.item.input_audio_transcription.failed"):
-                self._transcription(event)
+                # 预处理只在本机工作线程完成，返回后仍由 _transcription 对照原始语音项、期限和绑定状态。
+                from .phone_semantic import bind, propose
+                proposal = None
+                if self.client.phone_usb and kind.endswith(".completed") and isinstance(event.get("transcript"), str):
+                    proposal = await asyncio.to_thread(propose, event["transcript"].strip())
+                with bind(proposal):
+                    self._transcription(event)
             elif kind == "response.created":
                 self._response_created(event["response"])
             elif kind == "response.done":

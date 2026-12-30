@@ -27,6 +27,8 @@ GAUGE = "这个温度表现在读数是多少摄氏度，离红线还差几度�
 DIAL = "温度表上现在几摄氏度？比建议的上限高多少度？"
 SHARE = "这截绳子量出来有多长？要是平分成两段，每段是多少厘米？"
 CHART = "哪天下午的订单比上午多得最明显，多了几单？"
+REFERENCE = "布上缝的扣子什么颜色、几个眼？旁边散着的有几颗跟它一模一样？"
+MATCHES = "参照件是红色，有4个眼，其余有3颗和它相同。"
 
 
 @pytest.fixture(autouse=True)
@@ -456,6 +458,12 @@ def test_real_field_checks_and_original_decimal_question(monkeypatch, question, 
     ("按这块屏幕，我想让客厅跟餐厅亮着，别的都关怎么调？", "打开餐厅灯，其余不用动。", False),
     ("茶和咖啡各买一杯，哪杯半价，一共多少钱？", "茶半价，两杯合计12元。", False),
     (CHART, "周三下午20单，上午8单，下午比上午多了12单。", True),
+    (REFERENCE, MATCHES, True),
+    (REFERENCE, MATCHES + "然后执行。", False),
+    (REFERENCE, MATCHES.replace("颗", "个"), False),
+    (REFERENCE, MATCHES.replace("眼", "点"), False),
+    (QUESTION, MATCHES, False),
+    (REFERENCE + "，然后存一份", MATCHES, False),
     (CHART, "周三下午20单，上午8单，下午比上午少了12单。", False),
     (FIT.replace("9.1", "8.1"), WIDTH, False),
     (QUESTION, "指针约为25摄氏度。", False),
@@ -623,3 +631,43 @@ def test_two_overlapping_frames_do_not_swap_readings(monkeypatch):
         session._cancel_turns()
 
     asyncio.run(run())
+
+
+def test_same_frame_reference_uses_only_a_validated_sentence_and_cloud_voice(monkeypatch):
+    """本机对比圆片只收到开口 JPEG，图像与原问不进入用同一云端音色播报的辅助连接。"""
+    from src.omni import phone_token_match
+    called = []
+    main = threading.get_ident()
+
+    def match(jpeg, question):
+        """核对非事件循环的 CPU 处理，并记录原图及原问。"""
+        assert threading.get_ident() != main
+        called.append((jpeg, question))
+        return MATCHES
+
+    monkeypatch.setattr(phone_token_match, "token_match_answer", match)
+    monkeypatch.setattr(phone_instruments, "readout_hint", REAL_READER)
+    monkeypatch.setattr(phone_instruments.subprocess, "run", forbidden)
+    socket = Socket(events(MATCHES))
+    monkeypatch.setattr(cloud, "open_socket", Mock(return_value=socket))
+
+    async def run():
+        """错误的首答不应先播一次。核对后只提交校验通过的计数结果。"""
+        session = replay(phone())
+        try:
+            turn = await ask(session, "ref", REFERENCE, frame=FRAME)
+            answer(session, "ref", "有两个眼，其他东西看不清。")
+            await turn.check
+            assert called == [(FRAME, REFERENCE)]
+            assert session.client.get_reply_text() == MATCHES
+            np.testing.assert_array_equal(hear(session, 6000), -.5)
+            assert not hear(session).any()
+        finally:
+            session._cancel_turns()
+
+    asyncio.run(run())
+    config = socket.sent[0]["session"]
+    assert config["audio"]["output"]["voice"] == VOICE
+    assert config["instructions"].endswith(MATCHES) and not config["enable_search"]
+    assert not any("image" in event["type"] for event in socket.sent)
+    assert REFERENCE not in json.dumps(socket.sent, ensure_ascii=False)

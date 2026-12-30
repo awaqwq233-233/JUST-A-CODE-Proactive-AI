@@ -59,6 +59,9 @@ def _valid_readout(text, question):
     """答句必须与提问所选的单一字段匹配。对照尺寸单位、指针和红线、测量边界及日期口径。"""
     from .phone_instruments import _DAYS, readout_kind
     kind = readout_kind(question)
+    if kind == "match":
+        from .phone_token_match import valid_token_match
+        return valid_token_match(text, question)
     if kind == "convert":
         # 仅复算同帧首答给出的数值，不把换算结果当成第二次图像识别凭据。
         from .phone_conversion import valid_conversion_line
@@ -291,6 +294,7 @@ class CloudReply:
             if callable(access := getattr(client, "view_validity", None)):
                 self._view_access = access(devices)
         self.image_withheld = self.image_filtered = False
+        self.local_view_only = False
         self.audio = []
         self.samples = 0
         self.last_audio = self.response_limit = 0.
@@ -367,10 +371,24 @@ class CloudReply:
         return ((self.work is not None or self.brand_frame is not None or self.guard.answer_copy is not None)
                 and self.visual and not (self.fields or self.visual_without_frame))
 
+    def limit_view(self, text):
+        """本轮强本地限制只能收紧。已进入实时连接的开口帧不能撤回，不再追加检索、制件或读数补发。"""
+        from .phone_view_only import local_view_required
+        if self.local_view_only:
+            return True
+        if not self.client.phone_usb or not local_view_required(text):
+            return False
+        self.local_view_only = True
+        self.search_validity = self._view_access = None
+        self.brand_search = self.brand_question = False
+        self.brand_frame = self.table_frame = self.readout_frame = None
+        self.client.count(phone_local_view_only=1, phone_local_limit_after_send=int(self.frame is not None))
+        return True
+
     def plan_task(self, text):
         """只给共享服务输入确认的人声文字。同步部分仅分类，不读文件、不联网、不分派。"""
         # 引用上一件物品制件时只允许原句交给共享规划器，是否有可用观察仍由该连接的工作会话核实。
-        if reported_speech(text) and not quoted_product_request(text):
+        if self.limit_view(text) or reported_speech(text) and not quoted_product_request(text):
             return
         try:
             self.plan = self.work.plan(text)
@@ -399,7 +417,7 @@ class CloudReply:
 
     def confirm_brand(self, text):
         """整句分类和发图分开。单问品牌即使缺图也不准猜，更不准借用上一问的开口图。"""
-        if getattr(self.client, "consent_brand_search", False) is not True or "\ufffd" in text:
+        if self.limit_view(text) or getattr(self.client, "consent_brand_search", False) is not True or "\ufffd" in text:
             return
         self.brand_question = brand_question(text)
         if not self.brand_question:
@@ -446,6 +464,7 @@ class CloudReply:
 
     def classify(self, text):
         """播放期间只放行明确的问句、纠正和招呼。插话识别失败时不触碰其他回答。"""
+        self.limit_view(text)
         if self.guard.product_followup:
             if not self.search_validity or not self.guard.bind_validity(self.search_validity):
                 return False
@@ -465,7 +484,7 @@ class CloudReply:
             text = self.plan.view or text
         elif not self.plan_failed:
             self.visual = self.brand_question or bool(text and visual_turn(text))
-            self.fields = label_fields(text) if text else ()
+            self.fields = label_fields(text) if text and not self.local_view_only else ()
             if (not self.fields and self.visual and not self.guard.manual and self.frame is not None
                     and self.search_validity and self.search_validity()):
                 from .phone_product_question import product_question
@@ -484,7 +503,7 @@ class CloudReply:
             self.client.count(phone_images_filter_misses=1)
         self.last_visual = time.monotonic() if self.visual else 0.
         # 印字补答会替换整段语音。和材质、读数等一起提问时，不得用一句品牌覆盖已答出的其他内容。
-        if (self.visual and self.frame and not self.fields and not self.handles_task
+        if (not self.local_view_only and self.visual and self.frame and not self.fields and not self.handles_task
                 and self.client.consent_devices is True and self.client.consent_cloud is True
                 and (self.brand_question or brand_question(text))):
             self.brand_frame = self.frame

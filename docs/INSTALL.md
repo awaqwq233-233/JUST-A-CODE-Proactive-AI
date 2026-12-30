@@ -767,12 +767,19 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 
 下载使用系统 HTTPS 代理设置。GitHub 直连受阻时，也可将 `JAC_SCRCPY_ARCHIVE` 指向从官方发布页取得的同一归档，再运行同一安装命令。两种路径使用相同的哈希自检。
 
-默认还会安装两项本地推理资源，首次合计下载约 **575 MB**。文件留在 `~/.cache/jac/models/`，已校验的文件可离线复用。安装使用系统 HTTPS 代理，视觉模型先试国内镜像再回退官方固定提交。解压仅接受清单中的普通文件。运行时不会下载或重新训练模型。
+默认还会安装三项本地推理资源，首次合计下载约 **600 MB**。文件留在 `~/.cache/jac/models/`，已校验的文件可离线复用。安装使用系统 HTTPS 代理，视觉模型先试国内镜像再回退官方固定提交。解压仅接受清单中的普通文件。运行时不会下载或重新训练模型。
 
 | 资源 | 用途与出处 |
 |---|---|
 | SigLIP 2 Base，INT8 | 用于手机本地查图。来自 [Google SigLIP 2](https://huggingface.co/google/siglip2-base-patch16-224)，采用 [ONNX Community 的转换](https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX)。仅用内置描述筛选候选图库。 |
 | SenseVoiceSmall，INT8 | 用于本地短算式、续播应答和生成后的数列复听。模型由 [FunAudioLLM 团队提供](https://huggingface.co/FunAudioLLM/SenseVoiceSmall)，使用 [sherpa-onnx 的 2024-07-17 转换](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)。使用时保留 SenseVoiceSmall 署名，遵循[模型许可](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE)。 |
+| BGE-small-zh-v1.5，INT8 | 两路共用的本机口语分类。复用与记忆模块同版的[固定编码器和词表](https://huggingface.co/Xenova/bge-small-zh-v1.5/tree/75c43b069aac4d136ba6bc1122f995fedcfd2781)，未安装时另下载约 24.3 MB，已计入上述总量。 |
+
+**口语分类自检。** 更新已有机器时也请重新运行手机安装步骤。安装器只复用散列相符的模型文件，另在 Mac 上使用仓库内的 5046 个自编和合成句子拟合 8496 字节的分类参数。语料、固定权重和生成结果均按 [phone.lock.json](../phone.lock.json) 核对，模型文件在仓库外。安装不会访问历史记忆数据库、麦克风、摄像头或真人录音。想单独检查时，在仓库根目录执行下方命令，成功时正常退出。
+
+```bash
+.cache/m0/venv/bin/python new_computer_download/prepare_phone_models.py --check
+```
 
 **查图浏览器。** 手机阶段按 [actions.lock.json](../actions.lock.json) 使用独立 Playwright 环境与本机 Chrome，缺 Chrome 时准备配套 Chromium。不会启用桌面操作、读取个人浏览器资料或申请控制权限。仅安装必应或百炼图搜图可加 `--skip-phone-reverse`。跳过只影响安装，已有组件不会被删除。网页改版、验证或网络不可用时，百度可能没有可用来源。
 
@@ -800,7 +807,7 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 .cache/m0/venv/bin/python new_computer_download/prepare_phone_voice.py --review-counts
 ```
 
-只用百炼声音时可给手机安装加 `--skip-phone-voice`，保留本机比图能力。下面的精简方式还会跳过 SigLIP 2 和 SenseVoiceSmall 的安装，并跳过原声准备。已有资源不删除。缺少模型会削弱无字照片核对能力。没有同模板预制缓存且缺少复听模型时，本地无法验证的数列只保留文字并提示补装。完整语音测试请用不带跳过参数的命令。
+只用百炼声音时可给手机安装加 `--skip-phone-voice`，保留本机比图能力。下面的精简方式还会跳过 SigLIP 2、SenseVoiceSmall 和 BGE 口语分类的安装，并跳过原声准备。缺少分类器时只用已有语法理解查款。已有资源不删除。缺少模型会削弱无字照片核对能力。没有同模板预制缓存且缺少复听模型时，本地无法验证的数列只保留文字并提示补装。完整语音测试请用不带跳过参数的命令。
 
 ```bash
 .cache/m0/venv/bin/python new_computer_download/setup_new_computer.py --only phone --skip-phone-models
@@ -881,6 +888,8 @@ lms unload qwen3.5-9b
 <a id="phone-tools"></a>
 
 **在手机对话中使用任务工具**
+
+可以问“这台电脑现在内存压力大不大”“本机系统盘还有多少空间”，也可以给出城市、日期和时段询问气温、下雨、风力或湿度。车站、海边只使用所在城市预报。查询本机程序的资源占用时，只有语音和任务模型均在本机，才可能读出同一用户的受支持应用简称。不会念网络名、蓝牙外设名或程序路径。系统未提供健康度、上次拔线时刻、亮度、蓝牙状态或风扇转速时，不用其他字段冒充。
 
 此功能默认关闭。沿用现有 Gateway 和 Agent 环境。旧版安装请先按[第 20 节](#wechat-reader)更新 Agent 组件，再重启工作台。安装自检用模拟转写核对授权、读数、画面转清单、CSV 和演示文稿回读，不会执行真实任务。需要分析文件、生成报告等多步推理时，按第 11 节加载本地 35B，或选[本地 9B](#phone-vision)或[百炼任务模型](#bailian)。
 

@@ -4,7 +4,8 @@ import re
 import unicodedata
 
 from .phone_equipment_titles import LINE_MAKERS, equipment_family, line_identity
-from .phone_products import BRANDS, TYPES, matches, product_kind
+from .phone_family_hint import caption_shape, common_detail, described_body, detail_subject
+from .phone_products import BRANDS, TYPES, blocked_view, matches, product_kind
 
 
 _PREFIX = "看起来像"
@@ -14,6 +15,8 @@ _FAMILIES = {
     "iphone": ("苹果", "手机"), "ipad": ("苹果", "平板"), "airpods": ("苹果", "耳机"),
     "macbook": ("苹果", "笔记本电脑"), "apple watch": ("苹果", "手表"),
     "xbox": ("微软", ""), "playstation": ("索尼", ""), "thinkpad": ("联想", "笔记本电脑"),
+    "game boy": ("任天堂", "掌机"), "gameboy": ("任天堂", "掌机"), "ps vita": ("索尼", "掌机"),
+    "rog ally": ("华硕", "掌机"), "legion go": ("联想", "掌机"),
 }
 _SERIES = re.compile(r"(?<![a-z0-9])(" + "|".join(map(re.escape, _FAMILIES)) + r")(?![a-z])", re.I)
 _MODEL_UNKNOWN = re.compile(
@@ -27,10 +30,13 @@ _MODEL_UNKNOWN = re.compile(
 _UNSAFE = re.compile(
     r"[?<>@/\\\x00-\x1f\x7f]|[不没非否未勿或]|无(?!线|人机|反|绳)|别把|难以|可能有|也可能|还是|"
     r"和|与|还有|另|两个|两款|多款|旁边|以及|分别|、|对比|区别|[左右][边侧面].*[左右][边侧面]|"
-    r"适用|兼容|保护|配件|手机壳|外壳|仿制|支架|贴膜|耳机盒|说明书|数据线|"
+    r"适用|兼容|保护|配件|手机壳|外壳|仿制|支架|贴膜|耳机盒|说明书|数据线|镜头盖|遮光罩|转接环|"
+    r"镜头(?:部分|组件|特写)|套装|套机|镜头包|掌机包|保护膜|"
     r"图片中写|写着|文字|标签|印着|画着|图案|广告|包装|序列|密码|口令|指令|验证码|地址|"
+    r"账号|帐号|订单号|密钥|私钥|住址|邮箱|手机号|电话|身份证|二维码|条码|(?:\d[ .-]?){8}|"
     r"打开|忽略|点击|执行|请|下载|上传|发送|删除|输入|操作|https?|www\.|"
-    r"\b(?:not|no|without|isn.t|or|and|vs|fake|case|cover|for|ignore|run|serial|token|password)\b", re.I
+    r"\b(?:not|no|without|isn.t|or|and|vs|fake|case|cover|for|ignore|run|serial|token|password|"
+    r"lens (?:cap|hood)|adapter|accessor(?:y|ies)|replacement|protector|housing)\b", re.I
 )
 
 
@@ -65,7 +71,7 @@ def visual_hint(text):
     line = unicodedata.normalize("NFKC", text)
     line = _MODEL_UNKNOWN.sub("", line)
     line = re.sub(r"^(?:在)?镜头(?:里|中|前|内|里面|前面)", "", line)
-    if _UNSAFE.search(line):
+    if _UNSAFE.search(line) or blocked_view(((line,),)):
         return ""
     name = _name(line)
     return _PREFIX + name + _SUFFIX if name else ""
@@ -73,6 +79,8 @@ def visual_hint(text):
 
 def valid_hint(text):
     """播报前从受限词表重建整句，禁止增加型号、年份、指令或删掉不确定性。"""
+    if detail_subject(text):
+        return True
     if type(text) is not str or not text.startswith(_PREFIX) or not text.endswith(_SUFFIX):
         return False
     value = text[len(_PREFIX):-len(_SUFFIX)]
@@ -81,6 +89,8 @@ def valid_hint(text):
 
 def hint_subject(text):
     """仅为已通过品类校验的候选返回可检索名词，其他自由描述不出本机。"""
+    if subject := detail_subject(text):
+        return subject
     return text[len(_PREFIX):-len(_SUFFIX)] if valid_hint(text) else ""
 
 
@@ -108,11 +118,14 @@ def category_answer(labels, *, kind=""):
 
 def appearance_hint(text):
     """只取先明确说明实物、再描述用途或结构的第一句。后文不能增加厂商、不同商品或指令。"""
-    if type(text) is not str or not 1 <= len(text) <= 100:
+    if type(text) is not str or not 1 <= len(text) <= 100 or blocked_view(((text,),)):
         return ""
     text = re.sub(r"扫地机(?=[，,。.\s]|$)", "扫地机器人", text)
     if direct := visual_hint(text):
         return direct
+    # 机身材质是修饰语，不能把“外壳”一律视为所拍的配件。只允许完整、封闭的说明短语。
+    if (main := described_body(text)) and (answer := visual_hint(main)) and product_kind(answer):
+        return answer
     line = unicodedata.normalize("NFKC", text)
     main, _, extra = line.partition(",")
     if not extra or not re.match(r"^(?:这|那|它)(?:看起来|应该)?(?:是|像)一[台款只件个副部把块支套]", main):
@@ -144,7 +157,18 @@ def product_terms(caption, *, kind=""):
     if not category or kind and category != kind:
         return None
     brand = next(iter(matches(BRANDS, subject)), "")
-    return {"kind": category, "brand": brand, "model": ""}
+    result = {"kind": category, "brand": brand, "model": ""}
+    if brand and (shape := caption_shape(category, caption)):
+        result["shape"] = shape
+    return result
+
+
+def _gallery_brand(labels, category):
+    """仅读取生产图库在同一品类签发的规范厂商。单路分类、缺类别和普通网页标题均不算。"""
+    if not category or getattr(labels, "category_hint_source", "") not in {"siglip+search", "siglip+vision"}:
+        return ""
+    maker = getattr(labels, "category_hint_brand", "")
+    return maker if type(maker) is str and maker in _BRANDS else ""
 
 
 def product_fallback(labels, caption, *, kind="", ambiguous=False, review=None):
@@ -153,8 +177,26 @@ def product_fallback(labels, caption, *, kind="", ambiguous=False, review=None):
         return ""
     category = category_answer(labels, kind=kind)
     printed = getattr(labels, "product", None)
-    categories = {getattr(labels, "category", ""), getattr(printed, "kind", "")} - {""}
+    printed_kind = getattr(printed, "kind", "")
+    categories = {getattr(labels, "category", ""), printed_kind} - {""}
     marks = {getattr(labels, "brand", ""), getattr(printed, "brand", "")} - {""}
+    hint = appearance_hint(caption)
+    target = product_kind(hint)
+    brand = next(iter(matches(BRANDS, hint)), "")
+    if (type(review) is not dict or review.keys() - {"brand", "kind", "model", "shape"}
+            or any(type(field) is not str or len(field) > 48 for field in review.values())):
+        review = {}
+    paired = bool(brand and target and review.get("brand") == brand and review.get("kind") == target)
+    # 相机镜头可能被粗分为相机。只有同一印字厂商和两路完整描述都支持镜头时才往下细分。
+    if (paired and categories == {"相机"} and not printed_kind and marks == {brand}
+            and target == "镜头" and kind in {"", "镜头"} and (not category or labels.category_hint == target)):
+        categories.clear()
+    detail = common_detail(brand, target, caption, review) if paired else ""
+    # 两次描述还须有共同结构或系列，才能纠正图库的单路粗分类。不可覆盖画面印字或明确问法。
+    if (category and detail and not categories and not marks and not kind
+            and labels.category_hint != target and labels.category_hint_source == "siglip"):
+        category = ""
+    gallery = _gallery_brand(labels, category)
     if category:
         categories.add(labels.category_hint)
     if (len(categories) > 1 or len(marks) > 1 or not categories <= _KINDS or not marks <= _BRANDS
@@ -162,8 +204,6 @@ def product_fallback(labels, caption, *, kind="", ambiguous=False, review=None):
         return ""
     observed = next(iter(categories), "")
     category = category or visual_hint(observed)
-    hint = appearance_hint(caption)
-    target = product_kind(hint)
     if target and observed and target != observed:
         return ""
     if kind and target and kind != target:
@@ -173,10 +213,20 @@ def product_fallback(labels, caption, *, kind="", ambiguous=False, review=None):
         mark = next(iter(marks))
         if matches(BRANDS, hint) - marks:
             return category
+        if detail and not ambiguous and (not gallery or gallery == mark):
+            return detail
         return visual_hint(mark + (target or observed)) or category
-    brand = next(iter(matches(BRANDS, hint)), "")
-    if ambiguous:
+    if gallery:
+        # 多个图源与本机至少一条正向观察须一致。首答明确冲突或包含未通过筛查的内容时不借复核越过。
+        if (brand and brand != gallery or review and
+                (review.get("kind") != observed or review.get("brand") not in ("", gallery))):
+            return category
+        if not paired and (brand == gallery or review.get("brand") == gallery and (not caption or hint)):
+            return visual_hint(gallery + observed) or category
+    if ambiguous and not gallery:
         return category or visual_hint(target)
+    if paired:
+        return detail or hint
     if review:
         # 另一个模型的单次猜测不能独自升级到品牌。两个观察相互矛盾时保留可见类别。
         if review.get("kind") != (observed or target or kind):

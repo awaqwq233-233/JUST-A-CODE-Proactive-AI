@@ -1,12 +1,13 @@
 """单件实物的免费在线查图。只下载有界公开缩略图，照片在本机比较，任何标题都不是指令。"""
 
 import asyncio
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from html.parser import HTMLParser
 from itertools import zip_longest
 import json
 import math
+import re
 import subprocess
 
 from src.tools.web_search import SearchCancelled, SearchError, WebSearchClient, bing_thumbnail_id
@@ -15,12 +16,15 @@ from .phone_equipment_titles import visual_seed
 from .phone_evidence import cloud_crop, product_source
 from .phone_gamepad import gamepad_match
 from .phone_handset import pro_family, refinement, title_tone
-from .phone_match import (Sources, article_signature, confirmed_query, reconcile, spoken_model, verify_sources,
-                          visual_refinement)
+from .phone_match import (Sources, article_signature, confirmed_query, corroborated_maker, reconcile, spoken_model,
+                          verify_sources, visual_refinement)
 from .phone_photo import allowed_query, check_family, independent_indices, independent_scores, prepare
 from .phone_product_shapes import valid_shape_query
+from .phone_visual_reference import visual_reference
 
 MAX_IMAGES = 24
+_COMPATIBLE = re.compile(r"兼容|适用|用于|替换|平替|第三方|配件|转接|接收器|支持|非原装|"
+                         r"\b(?:for|compatible|fits?|replacement|adapter|accessories|replica)\b", re.I)
 
 
 @dataclass(frozen=True, repr=False)
@@ -34,6 +38,10 @@ class Candidate:
     brand: str = ""
     signature: bytes = b""
     targeted: bool = False
+    # 手机和手柄沿用专用布局核对。下面的指纹只供查不到具体版本时的品牌复核。
+    maker_article: bytes = field(default=b"", compare=False)
+    # 按精确型号补查的整页只用于原有核验，不能作为开放图库中的独立参考款。
+    specific: bool = field(default=False, compare=False)
 
 
 class _ImageList(HTMLParser):
@@ -64,7 +72,10 @@ class _ImageList(HTMLParser):
             if item.name:
                 tone = title_tone(source[1]) if pro_family(item.name) else ""
                 signature = article_signature(source[1]) if item.kind else b""
-                self.items.append(Candidate(item.name, source[0], row["turl"], tone, item.brand, signature))
+                maker = (article_signature(source[1]) if self.kind in {"手柄", "手机"}
+                         and not _COMPATIBLE.search(source[1]) else b"")
+                self.items.append(Candidate(item.name, source[0], row["turl"], tone, item.brand, signature,
+                                            maker_article=maker))
             elif item.kind and item.brand and len(self.general) < 8:
                 self.general.append(Candidate("", source[0], row["turl"], brand=item.brand,
                                               signature=article_signature(source[1])))
@@ -191,6 +202,8 @@ async def _download(photo, client, count, cancelled, reverse_task=None, seed_tas
         extra = refined if refined and refined not in initial else backup
         if extra and extra not in initial:
             page = await index(extra, refined=extra == refined, confirmed=confirmed)
+            if page and seed and seed.name and extra == refined and extra in (seed.lookup(), seed.signed_lookup()):
+                page = [replace(row, specific=True) for row in page]
             if page and confirmed and extra == confirmed:
                 # 记录哪些图片来自补查，保留原始查询的对照图。检索词本身不计作一个来源。
                 page = [replace(row, targeted=True) if row.model == seed.name and row.brand == seed.brand else row
@@ -269,6 +282,13 @@ async def _download(photo, client, count, cancelled, reverse_task=None, seed_tas
             return "", "cancelled", ()
         if match is not None:
             value, status = match
+    if not value and photo.kind in {"手机", "手柄"} and pixels and photo.vector is not None:
+        # 先完成既有布局比对，再单独合并镜像、压缩和裁切转载，不更改型号、近邻分数或排序。
+        independent = await asyncio.to_thread(independent_scores, items, pixels, scores)
+        if cancelled():
+            return "", "cancelled", ()
+        items = tuple(row if score is not None else replace(row, maker_article=b"")
+                      for row, score in zip(items, independent))
     return value, status, tuple(zip(items, scores))
 
 
@@ -326,7 +346,11 @@ def _hint(photo, pairs, sources):
             source = "siglip+search"
         elif source == "pending":
             return None
-    return photo.kind, getattr(photo, "hint_detail", ""), source
+    hint = photo.kind, getattr(photo, "hint_detail", ""), source
+    if source in {"siglip+search", "siglip+vision"}:
+        if brand := corroborated_maker(photo, pairs, sources):
+            return (*hint, brand)
+    return hint
 
 
 async def _local_seed(callback, kind, cancelled, *, alternate=""):
@@ -347,7 +371,7 @@ async def _local_seed(callback, kind, cancelled, *, alternate=""):
 
 
 async def lookup_photo(jpeg, kind_hint, category, count, cancelled, *, client=None, reverse=False, on_hint=None,
-                       visual_hint=None):
+                       visual_hint=None, reference_hint=None):
     """同一张隐私筛查过的开口图并行核对。仅必应模式不创建浏览器、也不上传图片。"""
     try:
         image = await asyncio.to_thread(cloud_crop, jpeg)
@@ -379,6 +403,9 @@ async def lookup_photo(jpeg, kind_hint, category, count, cancelled, *, client=No
             if cancelled() or status == "cancelled":
                 return "", "cancelled"
             sources = await task if task else Sources()
+            # 在取消尚未完成的工作前取快照，不能接收结束清理时才返回的意见。
+            seed = (seed_task.result() if seed_task and seed_task.done() and not seed_task.cancelled()
+                    and seed_task.exception() is None else None)
         finally:
             active = [item for item in (task, seed_task) if item is not None]
             for item in active:
@@ -396,6 +423,14 @@ async def lookup_photo(jpeg, kind_hint, category, count, cancelled, *, client=No
             value = spoken_model(photo, value, pairs, sources)
         if photo.vector is not None:
             value, status = check_family(photo.queries, value, status)
+        # 只复用本轮已完成的视觉核对，不等待迟到的结果，不为参考款增加检索或模型请求。
+        if status == "photo_brand" and seed and callable(reference_hint) and not cancelled():
+            try:
+                value, status = visual_reference(photo, (value, status), pairs, sources, seed, reference_hint())
+            except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
+                pass
+            if cancelled():
+                return "", "cancelled"
         if not value and on_hint is not None and not cancelled():
             if hint := _hint(photo, pairs, sources):
                 on_hint(hint)

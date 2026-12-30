@@ -3,10 +3,11 @@
 import re
 
 from .dialogue import ABSTRACT_PHRASE, focused_question, incomplete_transcript, spoken_clauses, visual_key
-from .phone_address import not_addressed
+from .phone_address import corrected_query, not_addressed, other_audience
 from .phone_board import board_key
 from .phone_inventory import VISIBLE_UNITS, count_request, count_scope, inventory_command
-from .phone_scene_scope import delegated_action, layout_question, ordinary_topic, printed_detail, withdraws_observation
+from .phone_scene_scope import (delegated_action, directed_observation, layout_question, object_detail,
+                                ordinary_topic, printed_detail, withdraws_observation)
 from .phone_schedule import schedule_key, schedule_question
 from .phone_view_only import unsafe_view_request, view_only_question
 
@@ -28,6 +29,8 @@ _RESTRICTED = re.compile(
     r"哪一?款|哪一?代|几代|隐私|保密|不要拍|别拍|不要看|别看|不用看|不看画面"
 )
 _QUOTED = re.compile(
+    r"^(?:我(?:现在|在|先|来|正在|只是){0,2}举(?:个|一个)?例(?:子|来说)?|举例来说|这是个例句|"
+    r"(?:请你?|跟我|帮我|给我|你)?(?:跟读|原样复述|朗读句子|照着念一?下))|"
     r"(?:是|这是|那是)(?:他|她|对方|别人|旁边的人|同学|朋友|广播|收音机|视频|电视|广告|手机)"
     r"(?:上|中|里面|里|的|刚才|刚刚|正在|在|原来){0,4}(?:说的|问[你的]|讲的|喊的|原话|台词|声音)|"
     r"是原话|口头练习|这(?:个例子|是个例子)|只是引用|刚才那句话是|是个示例|是在举例|"
@@ -432,8 +435,18 @@ def reported_speech(text):
         return False
     key = "".join(parts).translate(_VARIANTS)
     # 只有完整的物理换面加只读问句才能消解前半句否定。其他操作、引用和片段均按原样拦截。
+    if other_audience(text, key):
+        return True
     if _SIDE_CHANGE.fullmatch(key):
         return False
+    if any(corrected_query(text)):
+        return False
+    if key.startswith(("不用读", "不用念")):
+        from .phone_dialogue import _item_subject
+        from .phone_item_intent import contextual_model
+        # 省略朗读只影响播报范围。仍要求完整的查证动作、实物和型号，不能截取后半句批准搜索。
+        if contextual_model(text, key, _item_subject):
+            return False
     request = count_request(key)
     if withdraws_observation(request) and not view_only_question(text):
         return True
@@ -463,7 +476,9 @@ def reported_speech(text):
                 or origin and _SPEAKING.match(key, origin.end()) or _QUOTING.search(key) or quoted
                 or (_WITHHOLD.match(request) and not re.search(r"只(?:需|想|要|看|说)|但(?:是)?|改成|告诉我|请问|我问的是|而是", key)
                     and not view_only_question(text))
-                or _WITHDRAWN.search(request)
+                or (_WITHDRAWN.search(request) and not (
+                    re.search(r"(?:(?:禁止|不允许)(?:联网|搜图|外发|上传)|只在本地看)[啊呀呢吧了哈]?$", request)
+                    and view_only_question(text)))
                 or _AFTERWORD.search(key.rstrip("啊呀呢吧吗么哈了")) and not _VISIBLE_SENTENCE.fullmatch(key))
 
 
@@ -512,6 +527,10 @@ def question_key(text):
     key = re.sub(r"((?:瓶|罐|盒|袋|包装).{0,14}(?:规格|净含量|容量|重量|毫升|克).{0,5})打开用过(?=以后|之后|后)",
                  r"\1开封用过", key)
     # 只在具体包装和明确开封条件下改写“怎么保存”的物理含义，文件保存、祈使句和额外操作仍不放行。
+    if re.search(r"(?:包装|食品|瓶身|[这那]包|盒子|袋子|标签).{0,16}保存(?:方式|方法|条件|说明)", key):
+        key = re.sub(r"保存(?=方式|方法|条件|说明)", "存放", key)
+    if re.search(r"是(?:收着|合着|合起|折起来|收起来)的?还是打开(了|的|着)[呀吗呢嘛]?$", key):
+        key = re.sub(r"打开(?=(?:了|的|着)[呀吗呢嘛]?$)", "展开", key)
     if storage := _storage_question(key):
         key = key[:storage.start("verb")] + "存放" + key[storage.end("verb"):]
     if _CONDITION.search(key):
@@ -621,6 +640,8 @@ def visible_choice(key):
 
 def view_question(text):
     """提取确实依赖新画面的原问题。普通知识、上文复述、型号和独立的物品短答走原有通道。"""
+    if limited := directed_observation(text):
+        return limited
     if limited := view_only_question(text):
         return "" if reported_speech(text) else limited
     key = question_key(text)
@@ -632,7 +653,7 @@ def view_question(text):
         return key
     if _NAVIGATION.search(key) or _COLOR_TRANSFER.fullmatch(key):
         return ""
-    if layout_question(key):
+    if layout_question(key) or object_detail(key):
         return key
     from .phone_conversion import wants_conversion
     from .phone_ruler import share_question
@@ -642,11 +663,16 @@ def view_question(text):
     from .phone_sharing import package_question
     from .phone_offers import offer_question
     from .phone_quantities import quantity_read
-    if package_question(text) or offer_question(text) or quantity_read(key):
+    from .phone_labeled_quantity import labeled_question
+    if package_question(text) or offer_question(text) or quantity_read(key) or labeled_question(text, require_view=True):
         return key
     if re.search(r"图|表格|订单|产量|销量|人数|金额|客流|销售|几单|几件|几人|几次", key):
         from .phone_chart import wants_chart
         if wants_chart(text):
+            return key
+    if re.search(r"榜|投票|票数", key):
+        from .phone_ranking import ranking_unit
+        if ranking_unit(text):
             return key
     if re.search(r"面板|开关|屏幕|界面|表盘|温度表|指针|这[支个只块]?表", key):
         from .phone_panel import light_pair, panel_question

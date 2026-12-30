@@ -191,7 +191,9 @@ def _answer(initial, fields, product, value, kind):
 
 def _with_category(initial, hint):
     """线索只附在本轮读数副本的属性中，禁止混入已读标签、固定口播、日志或下一次检索。"""
-    kind, detail, source = hint
+    if type(hint) is not tuple or len(hint) not in (3, 4) or any(type(item) is not str for item in hint):
+        return initial
+    kind, detail, source = hint[:3]
     if (not isinstance(initial.labels, phone_labels.LabelReading) or kind not in TYPES[0].values()
             or source not in {"siglip", "siglip+vision", "siglip+search", "vision", "reverse"}):
         return initial
@@ -200,11 +202,13 @@ def _with_category(initial, hint):
     labels.category_hint = kind
     labels.category_hint_detail = detail if detail in valid else ""
     labels.category_hint_source = source
+    labels.category_hint_brand = (hint[3] if len(hint) == 4 and source in {"siglip+search", "siglip+vision"}
+                                  and hint[3] in BRANDS[0].values() else "")
     return Evidence(initial.text, labels, initial.search)
 
 
 async def identify_local(fields, jpeg, enabled, count, cancelled, progress, *, describe=None, reader=None, client=None,
-                         kind_hint="", reverse=False, visual_hint=None):
+                         kind_hint="", reverse=False, visual_hint=None, reference_hint=None):
     """隐私筛查通过后，无字照片直接做视觉检索。已确认的机身代号保留原网页核对能力。"""
     if reader is None:
         reader = phone_labels.read_labels
@@ -232,9 +236,22 @@ async def identify_local(fields, jpeg, enabled, count, cancelled, progress, *, d
             value, kind = await lookup_product(product, count, cancelled, client=client)
         else:
             callback = visual_hint if initial.text == phone_labels.CUE and not printed.code else None
+
+            def checked_reference():
+                """同帧印字和已点名的品类可否决参考款，不能把原始视觉首猜当作单厂商复核。"""
+                if not callback or not callable(reference_hint) or printed.family or cancelled():
+                    return None
+                clue = reference_hint()
+                if (type(clue) is dict and all(not maker or maker == clue.get("brand")
+                                                for maker in (labels.brand, printed.brand))
+                        and all(not kind or kind == clue.get("kind")
+                                for kind in (kind_hint, labels.category, printed.kind))):
+                    return clue
+                return None
+
             value, kind = await lookup_photo(jpeg, kind_hint or printed.kind, labels.category, count, cancelled,
                                              client=client, reverse=reverse is True, on_hint=hints.append,
-                                             visual_hint=callback)
+                                             visual_hint=callback, reference_hint=checked_reference if reference_hint else None)
     finally:
         handle.cancel()
     if cancelled() or kind == "cancelled":

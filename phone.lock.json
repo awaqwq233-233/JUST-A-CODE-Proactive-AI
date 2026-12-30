@@ -60,5 +60,28 @@
         "sha256": "221c6df10b0931a5629adad671ea48fb7747e034c414b6d2bfa275bc3dd4ea17"
       }
     }
+  },
+  "phone_intent": {
+    "directory": "phone-intent-bge-86540c4c891b",
+    "repository": "Xenova/bge-small-zh-v1.5",
+    "revision": "75c43b069aac4d136ba6bc1122f995fedcfd2781",
+    "examples_sha256": "777c00a7292c316c15c6714911e8dc5145f51143167fae495aefd0a1b41f968f",
+    "synthetic_sha256": "2f51962c57ed8b090b1f32c45ad940af1e813926f599030e52ad2f48a8e08b5f",
+    "files": {
+      "model_int8.onnx": {
+        "path": "onnx/model_int8.onnx",
+        "bytes": 23903394,
+        "sha256": "b9837c19ce154ff0726d398ee77abbc03a7faf0476c6f93016c84e531be7ebb5"
+      },
+      "tokenizer.json": {
+        "path": "tokenizer.json",
+        "bytes": 439125,
+        "sha256": "48cea5d44424912a6fd1ea647bf4fe50b55ab8b1e5879c3275f80e339e8fae26"
+      },
+      "intent.i16": {
+        "bytes": 8496,
+        "sha256": "86540c4c891b4908636ad30ef6d4035484613ac207d7b9d74ff09ae165499916"
+      }
+    }
   }
 }

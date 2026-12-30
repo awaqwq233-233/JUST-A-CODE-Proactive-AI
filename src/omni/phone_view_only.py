@@ -40,22 +40,50 @@ _PRINT = r"(?:(?:商品|产品)?标签|铭牌|标牌|吊牌|包装|说明书|包
 _APPEARANCE = r"(?:外观|外形|样子|造型|轮廓)"
 _PICTURE = r"(?:(?:我的|眼前的?)?(?:这张|这幅|这)?(?:照片|图片|图像|相片|图)|(?:当前|眼前|现在)?(?:的)?画面)"
 _LIMITED = re.compile(r"只(?:看|读|念|凭|根据|通过|从|要|需|说)|仅(?:看|凭|根据|通过|从)|光看|单凭|就凭|"
-                      r"上网|联网|网上|查同款|查型号|发图|搜图|图片搜索|以图搜图|上传|外传|传出去|发出去|别发|别搜|不要搜")
+                      r"上网|联网|网上|查同款|搜同款|查型号|发图|搜图|图片搜索|以图搜图|上传|外传|外发|"
+                      r"传出去|发出去|往外|向外|云端|云上|传图|别传|别发|别搜|不要搜|本地|本机|离线|电脑上")
+_SCOPED_CONFLICT = re.compile(
+    r"用户|密钥|账户|帐号|证书|护照|门牌号|号码|流水号|条形码|邮箱|机密|登录|联系人|收件|名单|"
+    r"(?:电脑|本机|系统|桌面|软件|当前)的?(?:屏幕|窗口|界面)|手机里|档案|"
+    r"代购|发布|存一下|插入|免了|忘了|说好的|点开(?![门馆店场放园])")
 _VISIBLE_LABEL = re.compile(_PRINT)
 _NEGATIVE = (
     r"(?:(?:我(?:暂时|现在)?(?:不让|不允许|不想让|不希望)你)|"
-    r"(?:也|请你?|你|先|暂时|这次)?(?:别|不要|不用|不必|不许|不需要|禁止|不))"
+    r"(?:也|请你?|你|我希望你|先|暂时|这次)?(?:别|不要|不用|不必|不许|不准|不允许|不可以|不得|不需要|禁止|请勿|不))"
     r"(?:再|去|给我|替我|帮我|你|走|用){0,2}"
 )
-_TRANSFER = (rf"(?:把|将)?{_PICTURE}(?:传到网上|发到网上|传出去|上传|外传|发出去)|"
-             rf"(?:发|上传|外传){_PICTURE}(?:去搜|到网上|到网上去搜)?")
+_SEND = (r"(?:(?:传|发|发送|送)(?:到|给|去)(?:网上|云端|云上|外面|外部|第三方|搜索引擎|别人)|"
+         r"(?:往|向)(?:外|网上|云端|云上)[传发]|[传发]出去|上传|外传|外发)")
+# “别上传，画面里……”的后半句保留位置，不能让上传的宾语吞掉它。
+_TRANSFER = (rf"(?:发|传|上传|外传){_PICTURE}(?!里|中|上|下)(?:去搜|到网上(?:去搜)?)?|"
+             rf"(?:(?:把|将)?{_PICTURE})?{_SEND}|(?:走|用)云端|让{_PICTURE}(?:离开|出)(?:本机|本地)")
+_ON_DEVICE = (
+    r"(?:(?:请你?|麻烦你?|你|帮我|这次|先|直接){0,2}(?:只(?:许|能|准|要|需)?|仅(?:限)?|就)?"
+    r"(?:在|用)?(?:本地|本机|离线|(?:这台)?电脑上|(?:电脑|设备)本地)(?:帮我|给我)?"
+    r"(?:看(?:一眼|一?看|一?下)?|辨认|分析|处理|识别|判断|核对|读图|识图)(?:一下|就好|就行)?)")
+_LOCAL_LIMIT = re.compile(
+    rf"{_NEGATIVE}(?:{_TRANSFER}|给别人看|传(?!统|说|感器))|"
+    rf"(?:不同意|不想|没(?:有)?(?:同意|允许|授权))(?:你)?(?:把|将)?(?:{_PICTURE})?(?:{_SEND}|[传发]给)|"
+    r"(?:只(?:准|能|许)?|仅限?|留|保留)(?:在|用)(?:本地|本机|(?:电脑|设备)本地)|"
+    r"(?:只|仅|就)(?:在|用)(?:这台)?电脑上(?:看|识|辨|处理)|"
+    r"(?:本地|本机|离线)(?:帮我|给我)?(?:看看|看一眼|看一下|识别|分析|判断|读图|识图|处理|辨认|核对)|"
+    rf"{_PICTURE}(?:只能留在|仅能留在|不能离开|不得离开|不许离开)(?:本地|本机)")
+_DISCUSS_LIMIT = re.compile(
+    r"^(?:假设|如果|假如|要是|比如说?|有人说|[他她]说|我跟.{1,6}说)|"
+    r"(?:这句话|这个说法|这两个词|这两件事).{0,12}(?:意思|说|翻译|区别|冲突)|"
+    r"(?:本地|离线).{0,24}(?:上传|联网|云端).{0,12}(?:代价|区别|好处|差别|优缺点)")
+_LOCAL_SCRIPT = str.maketrans("傳發張圖別許雲網線識離", "传发张图别许云网线识离")
+_DELIBERATION = re.compile(r"(?:要不要|用不用|需不需要|能不能|可不可以|该不该)(?=把|将|上传|发|传|外发|外传)")
 _NETWORK = (
-    rf"(?:{_TRANSFER}|(?:联网|上网|网上)(?:去)?(?:查找|查询|查|搜索|搜|检索)?(?:一下)?"
-    r"(?:同款|型号|图片|照片)?|以图搜图|图片搜索|搜图|查同款|查型号|找同款|搜同款|外传|上传)"
+    rf"(?:{_TRANSFER}|(?:联网|上网|网上)(?:去)?(?:查找|查询|查|搜索|搜|找|检索)?(?:一下)?"
+    r"(?:同款|型号|图片|照片)?|(?:拿去)?(?:以图搜图|图片搜索|搜图|查同款|查型号|找同款|搜同款))"
 )
 _ONLY = r"(?:这次|这回|现在|请你?|你|我|我想|麻烦你)?(?:只要|只需|就|光|只|单|仅仅|仅)"
 _CLAUSES = (
+    ("local", _ON_DEVICE),
+    ("offline", rf"{_PICTURE}{_NEGATIVE}(?:上传|外传|传出去|传|发出去|发)[了啊呀]?"),
     ("offline", rf"{_NEGATIVE}{_NETWORK}[了啊呀]?"),
+    ("offline", rf"{_NEGATIVE}传(?!感器|说|统)[啊呀]?"),
     ("no_search", rf"{_NEGATIVE}(?:搜|搜索|搜一下)[啊呀]?"),
     ("skip_model", rf"{_NEGATIVE}(?:识别|确认|辨认|判断)(?:具体)?(?:型号|机型)了?"),
     ("cancel_lookup", r"(?:刚才|刚刚|之前)(?:说的|要你|让你)?(?:查|识别|搜)(?:型号|同款|品牌)(?:的事)?先?(?:算了|不用了|不查了)"),
@@ -67,7 +95,7 @@ _BEGIN = tuple((name, re.compile(r"^(?:" + rule + ")")) for name, rule in _CLAUS
 _END = tuple((name, re.compile(r"(?:" + rule + r")$")) for name, rule in _CLAUSES)
 _COURTESY = re.compile(r"(?:(?:认不出|看不出|看不清|认不清)(?:来|楚)?(?:也)?(?:没事|没关系|就算了)|就好|就行|就成)[啊呀吧]?$")
 _LEAD = re.compile(
-    r"^(?:这次|这回|现在|那就)?(?:请问|麻烦你?|请你?|帮我|给我|你|能否|能不能)?(?:直接)?"
+    r"^(?:这次|这回|现在|那就)?(?:请问|麻烦你?|请你?|你|能否|能不能)?(?:帮我|给我)?(?:直接)?"
     r"(?P<only>只需|只要|就|只|仅)?(?P<read>读|念|朗读|说说|说|告诉我|看看|看一下|看下|看|判断|认一认|确认)?"
     r"(?:出来|出|一下|一遍|觉得|认为)?"
 )
@@ -81,7 +109,7 @@ _FIELD = (r"(?:(?:额定|输入|输出|最大)?(?:功率|电压|电流)|容量|�
           r"生产日期|保质期|品名|厂名|品牌(?:名(?:称)?)?|牌子|商标|型号|机型|产品代号)")
 _LABEL = re.compile(
     rf"(?P<object>[a-z0-9一-鿿]{{0,24}}?)(?:有没(?:有)?|有|是|标有|印有|写有|写了|印了|标了|标明了|写的是|"
-    rf"印的是|印的|写的|标的|能看清的|能读到的|[印写标]着|的)?(?:什么|哪个|具体)?"
+    rf"印的是|印的|写的|标的|能看清的|能读到的|[印写标]着的?|的)?(?:什么|哪个|具体)?"
     rf"(?P<fields>{_FIELD}(?:和{_FIELD})?)(?:的?数字|数值)?"
     r"(?P<ask>叫什么|是多少|是什么|是哪家|是哪款|是什么牌子|是什么型号|有吗|吗|呢)?"
 )
@@ -109,6 +137,33 @@ _SCENE = re.compile(
     r"(?P<ask>(?:能看见|能看到|看见|看到|有)(?:什么(?:物品|东西)?|哪些(?:物品|东西)?)|"
     r"(?:有没有|有(?:几|多少)[个支只本盒张把朵件台双杯对袋根瓶块包辆条种]?)(?P<item>[一-鿿]{1,9}))[呀呢啊]?"
 )
+_PRESENTED = re.compile(
+    rf"^我(?:已经|现在)?(?:把|将)(?P<subject>(?:这[个张块]?)?(?:{_PRINT}|商标))(?:对[准着]|朝[着向]|放到|举到)(?:了)?"
+    r"(?:镜头|摄像头)(?:前面?|前头)?了?[啊呀]?")
+_FRONT = re.compile(rf"^(?P<subject>(?:{_PLACE}的?)?[这那][一-鿿]{{1,10}}?)(?={_NEGATIVE}{_NETWORK})")
+_HOLDING = re.compile(r"^我(?:正|正在|现在)?(?:举|端|提|握|拿|戴|穿|撑|抱|背|拎|捧|指)着?的?(?=[这那])")
+_UNIT = r"[个只条支枚颗根排组把扇层片块张盒捆束对件台架棵朵本辆瓶袋双杯包卷串格页款幅种]"
+_PART_COUNT = re.compile(
+    rf"(?P<where>[一-鿿]{{1,20}}?)(?:一共|总共|还)?有(?:几|多少){_UNIT}?(?P<noun>[一-鿿]{{1,7}})[呀啊呢]?")
+_COMPARISON = re.compile(
+    rf"(?P<where>[一-鿿]{{1,11}}?)(?:一共)?(?:[两二三四五六七八九几]{_UNIT}|[和跟与]{_SIDE}的?)[一-鿿]{{1,7}}"
+    rf"(?:里面?|之中|当中)?哪一?{_UNIT}(?:比较|最|更)?[长短宽窄厚薄深浅粗细高矮大小远近亮暗弯直满空]"
+    r"(?:些|一点|点|一些)?[呢呀啊]?")
+_MARKED = re.compile(
+    rf"(?P<where>(?:{_PRINT})?(?P<field>{_FIELD})(?:[这那]一?[行列栏项格]|一?[行列栏项格])?|"
+    r"[一-鿿]{0,11}(?:上面?|正面|背面|底部|旁边|底下|那儿|这里|那里|这儿|处))"
+    r"(?:里|中|上面?)?(?:印|写|刻|标|绣|贴)(?:着|的|了)?(?:的)?"
+    r"(?:那|这)?(?:几[个行]|一[个行排串])?(?P<kind>字母|数字|文字|汉字|小字|字|英文|单词)"
+    r"(?P<ask>是什么|是啥|有哪些|怎么读)?")
+
+
+def local_view_required(text):
+    """只作禁止进一步外发的标记。单独限制检索不等于限制主语音连接，此标记本身也不授权观察。"""
+    if not isinstance(text, str) or not text:
+        return False
+    # “要不要上传”没有作出决定。只规整反问本身，不能吞掉之后的“还是别传了”。
+    key = _DELIBERATION.sub("", visual_key(text).translate(_LOCAL_SCRIPT))
+    return bool(_LOCAL_LIMIT.search(key) and not _DISCUSS_LIMIT.search(key))
 
 
 def _qualified(key):
@@ -143,9 +198,48 @@ def _subject(raw):
     subject = re.sub(r"(?<=[款这它个台只件])像$", "", raw.removesuffix("的"))
     if not subject or subject in ("这", "那", "它"):
         return "眼前这件物品"
-    if _SUBJECT.fullmatch(subject) and not _VERB.search(subject):
+    noun = _HOLDING.sub("", subject)
+    if _SUBJECT.fullmatch(noun) and not _VERB.search(noun):
         return subject
     return ""
+
+
+def _local_detail(body, scopes, read, subject):
+    """有明确的取景来源和读取限制才处理点数、同框比较或局部印字。把题目重新收束为本帧可见属性。"""
+    if not scopes.intersection({"offline", "no_search", "local", "picture"}) or "shape" in scopes:
+        return ""
+    from .phone_scene_scope import _SENSITIVE
+    source = subject + body
+    if (_SENSITIVE.search(source) or _DANGEROUS_REMAINDER.search(source)
+            or re.search(r"屏幕|窗口|网页|本机|电脑上|手机里|文件|机密|编号|名单|证号|口令|邮编|住处|[他她]问|今天|明天|曾经", source)):
+        return ""
+    if read and subject and re.fullmatch(rf"(?:产品)?{_FIELD}", body):
+        if "skip_model" in scopes and re.search("型号|代号|机型", body):
+            return ""
+        field = body.replace("产品型号", "产品代号").replace("型号", "产品代号").replace("机型", "产品代号")
+        return f"只读当前画面中{subject}上的{field}"
+    if marking := _MARKED.fullmatch(body):
+        if not (read or marking["ask"]) or not (subject or re.match(rf"{_POINT}|{_PRINT}", body) or "picture" in scopes):
+            return ""
+        place = marking["where"]
+        if field := marking["field"]:
+            if field in ("型号", "机型", "产品代号") and "skip_model" in scopes:
+                return ""
+            place = place.replace("型号", "产品代号").replace("机型", "产品代号")
+        if _VERB.search(re.sub(_FIELD, "", place)):
+            return ""
+        return f"只读当前画面中{subject}{place}印刻的{marking['kind']}保留原顺序"
+    if subject or "print" in scopes:
+        return ""
+    body = re.sub(r"^(?:数一?数|数一?下|点一?下)", "", body)
+    check = _HOLDING.sub("", body)
+    matched = _PART_COUNT.fullmatch(check) or _COMPARISON.fullmatch(check)
+    if not matched or not re.match(_POINT, matched["where"]) or _VERB.search(matched["where"]):
+        return ""
+    terms = re.sub(rf"哪一?{_UNIT}", "", check)
+    if _VERB.search(terms) or re.search(r"分钟|小时|[年月天次]|价格|费用|记录|信息|资料|软件|牌子|型号|一般|通常", terms):
+        return ""
+    return f"只根据当前画面回答{body}"
 
 
 def _attribute(subject, kind, scopes, text=""):
@@ -207,9 +301,17 @@ def _printed_pair(body, scopes):
 
 def _limited(key):
     """识别上网限制和证据来源，不产生图片搜索、品牌补查、历史、任务或控制指令。"""
-    if not (_LIMITED.search(key) or _VISIBLE_LABEL.search(key)):
+    if not (_LIMITED.search(key) or _VISIBLE_LABEL.search(key)) or _SCOPED_CONFLICT.search(key):
         return ""
     body, scopes = _qualified(_COURTESY.sub("", key))
+    subject = ""
+    # 只允许一个短实体或明示对准镜头的标签前置。原限定必须紧挨着它且其余内容只能是一次观察。
+    if placed := _PRESENTED.match(body) or _FRONT.match(body):
+        subject = placed["subject"]
+        if _VERB.search(subject) and subject != "商标":
+            return ""
+        body, extra = _qualified(body[placed.end():])
+        scopes.update(extra)
     body = _COURTESY.sub("", body)
     start = _LEAD.match(body)
     tail = _READ_END.search(body)
@@ -217,7 +319,13 @@ def _limited(key):
     if start["only"] and start["read"]:
         scopes.add("only")
     body = body[start.end():tail.start() if tail else None]
-    if not body or {"shape", "print"} <= scopes:
+    if read and tail and re.match(rf"把(?:{_POINT}|{_PRINT})", body):
+        body = body[1:]
+    if not body or {"shape", "print"} <= scopes or _EXTRA_ACTION.search(subject + body):
+        return ""
+    if detail := _local_detail(body, scopes, read, subject):
+        return detail
+    if subject:
         return ""
     if paired := _printed_pair(body, scopes):
         return paired
@@ -242,6 +350,9 @@ def _limited(key):
         return f"只读画面中{subject}的{fields}看不清就说明"
     if not scopes:
         return ""
+    if color := re.fullmatch(r"(.{1,21}?)的?(主色调|主色|底色|颜色|形状|图案)(?:看起来)?(?:是|有)(?:什么|啥|哪种)(?:颜色)?[呢啊呀]?", body):
+        if target := _subject(color[1]):
+            return f"只根据当前画面回答{target}的{color[2]}是什么"
     for kind, phrase in _ATTRIBUTES:
         match = re.fullmatch(rf"(.{{1,23}}?)(?:{phrase})[呢呀啊吗]?", body)
         if not match or not (subject := _subject(match[1])):
@@ -273,7 +384,7 @@ def unsafe_view_request(text):
     key = visual_key(text)
     if not _LIMITED.search(key):
         return False
-    if _WRONG_SOURCE.search(text) or _WRONG_SOURCE.search(key) or incomplete_transcript(text):
+    if _WRONG_SOURCE.search(text) or _WRONG_SOURCE.search(key) or _SCOPED_CONFLICT.search(key) or incomplete_transcript(text):
         return True
     body, _ = _qualified(key)
     return bool(_EXTRA_ACTION.search(body))

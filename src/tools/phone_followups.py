@@ -38,6 +38,16 @@ _SHIFT = re.compile(r"^(?:那么?|还有|再(?:给我)?(?:查查|看看|看一�
 _STATUS = {
     "cpu": "查看本机CPU占用率", "memory": "查看本机可用内存", "battery": "本机电量还剩多少",
     "disk": "查看本机硬盘空间", "boot": "本机开机多久了", "all": "查看本机系统状态", "time": "现在几点",
+    "os_version": "本机系统版本是多少", "battery_cycles": "本机电池循环多少次",
+    "swap": "本机交换空间用了多少", "low_power": "本机现在开没开低电量模式",
+    "thermal": "本机热状态如何", "pressure": "本机内存压力怎么样",
+    "chip": "本机用的是什么芯片", "cpu_cores": "本机有几个CPU核心",
+    "muted": "本机现在是不是静音", "external_display": "本机现在有没有接着外置显示器",
+    "battery_health": "本机电池健康度怎么样", "process_count": "本机现在有几个进程",
+    "active_displays": "本机有几个活动显示器", "volume": "本机输出音量是多少",
+    "core_types": "本机性能核和能效核各有几个", "model_id": "本机机型标识符是什么",
+    "wifi": "本机连着无线网吗", "bluetooth": "本机蓝牙开没开",
+    "battery_elapsed": "电脑拔掉电源后用了多久",
 }
 _SUBJECT = {
     "cpu": "cpu", "处理器": "cpu", "内存": "memory", "运行内存": "memory", "ram": "memory",
@@ -91,6 +101,12 @@ def status_context(fields, text, sample, now):
         question = "这台电脑为什么这么慢"
     if field == "cpu" and re.search("空闲|余量|还剩|富余", text):
         question = "查看本机CPU空闲"
+    if field == "cpu_cores" and "逻辑" in text:
+        question = "本机有几个CPU逻辑核心"
+    if field == "swap" and sample and sample.label == "已分配交换空间可用":
+        question = "本机交换空间还剩多少"
+    if field == "thermal" and re.search("警告|提示|告警|警报|降频|限频|性能限制", text):
+        question = "本机有没有过热警告"
     if field == "time" and "秒" in text:
         question = "现在几点几分几秒"
     if field == "battery" and re.search("多久|多长时间|几个?小时|多少(?:个?小时|分钟)", text):
@@ -101,8 +117,15 @@ def status_context(fields, text, sample, now):
         question, sample = "这台电脑接上电源了吗", None
     elif field == "battery" and re.search("在充|充上|充电", text):
         question, sample = "这台电脑还在充电吗", None
-    if field == "disk" and sample and sample.label == "数据盘已用":
-        question = "本机硬盘用了多少"
+    if field == "disk" and sample:
+        if sample.percent:
+            question = "本机硬盘可用比例是多少" if "可用" in sample.label else "本机硬盘占用率是多少"
+        elif sample.label.endswith("已用"):
+            question = "本机硬盘用了多少"
+        elif sample.label.endswith("总容量"):
+            question = "本机硬盘总容量有多大"
+        if sample.label.startswith("系统数据卷"):
+            question = question.replace("硬盘", "系统盘")
     if field == "memory":
         if (sample and sample.percent) or re.search("占用率|使用率|百分之|占比|用了几成", text):
             question = "查看本机内存占用率"
@@ -118,17 +141,19 @@ def _system(recent, key, marked):
     field = recent.field
     topic = re.sub(r"(?:来着|呢|啊|呀){1,2}$", "", key)
     if marked and topic in _SUBJECT:
+        if topic == "系统盘":
+            return Continuation("查看本机系统盘空间", recent)
         return Continuation(_STATUS[_SUBJECT[topic]], recent)
     if field == "time" and topic.removesuffix("了") in {"星期几", "礼拜几", "周几", "几号", "几月几日", "日期", "哪一年"}:
         return Continuation("今天" + topic.removesuffix("了"), recent)
-    if recent.sample and recent.sample.percent:
+    if field in {"battery", "memory", "cpu", "disk"} and recent.sample and recent.sample.percent:
         base, limit = percentage_limit(key)
         if not base and limit is not None:
             # 用户省去主语追问阈值时，必须有同口径的百分比历史，不把可用 G 数解释成占用率。
             return Continuation(recent.question + key, recent)
     if re.fullmatch(r"为什么这么(?:卡|慢)|怎么这么(?:卡|慢)|怎么突然(?:卡|慢)了", topic):
         return Continuation("这台电脑为什么这么慢", recent)
-    if field in {"battery", "memory", "cpu", "disk"}:
+    if field in {"battery", "memory", "cpu", "disk", "volume", "battery_health", "swap"}:
         if re.fullmatch(r"(?:刚才|刚刚|上次)(?:的读数)?(?:是|有|还剩|还剩下)?多少(?:来着)?", topic):
             return Continuation(recent.question, recent, "previous")
         if _CHANGE.fullmatch(topic) and topic != "怎么样":
@@ -150,11 +175,17 @@ def _system(recent, key, marked):
     if field == "battery" and re.fullmatch(r"(?:还|大概)?(?:能|可以|要|需要)?(?:用|撑|坚持|续航|充电?)?"
                                            r"(?:多久|多长时间|几个?小时|多少(?:个?小时|分钟))(?:能|才能)?(?:充满)?", topic):
         return Continuation("这台电脑还要多久充满" if "充" in topic else "这台电脑还能用多久", recent)
+    # 追问不同口径也要保留前一轮的磁盘。只有明确指定另一块盘才切换。
+    drive = "系统盘" if "系统盘" in recent.question else "硬盘"
+    if field == "disk" and re.fullmatch(r"总容量|一共多大|总共多少个?g|容量有多大", topic):
+        return Continuation("本机" + drive + "总容量有多大", recent)
     if field in {"battery", "memory", "cpu", "disk"} and re.fullmatch(
             r"(?:还剩|剩下|剩|还有|还可用|空闲)(?:了)?多少(?:个?g|百分比)?|剩余(?:的)?|可用的?", topic):
+        if field == "disk":
+            return Continuation("本机" + drive + ("可用比例是多少" if "百分比" in topic else "还剩多少"), recent)
         return Continuation("查看本机CPU空闲" if field == "cpu" else _STATUS[field], recent)
     if field in {"cpu", "memory", "disk"} and re.fullmatch(r"(?:占用|用了?|用掉|占)(?:了)?多少|已用的?|占用率", topic):
-        value = {"cpu": "CPU占用率", "disk": "硬盘用了多少",
+        value = {"cpu": "CPU占用率", "disk": drive + ("占用率是多少" if "率" in topic else "用了多少"),
                  "memory": "内存占用率" if "率" in topic else "内存用了多少"}[field]
         return Continuation("查看本机" + value, recent)
     return None

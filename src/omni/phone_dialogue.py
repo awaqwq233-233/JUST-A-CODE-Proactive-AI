@@ -297,14 +297,20 @@ def _item_subject(key):
 
 def label_fields(text):
     """只认独立的型号、代际及命名配色追问，目测颜色和一般知识问句另走普通对话。"""
-    if incomplete_item(text):
+    from .phone_view_only import local_view_required
+    if incomplete_item(text) or local_view_required(text):
         return ()
     parts = spoken_clauses(text)
     key = "".join(parts)
-    if (len(key) > 64 or not re.search(r"型号|机型|配色|官方颜色|图|照片|相片|代|哪|款|什么|啥", key)
+    from .phone_item_intent import separate_model_question
+    if separate_model_question(text):
+        return ("model",)
+    if (len(key) > 64 or not re.search(r"型号|机型|车型|货号|编号|配色|官方颜色|图|照片|相片|代|哪|款|什么|啥", key)
             or reported_speech(text) or assistant_identity(key)):
         return ()
-    if item_request(key, _item_subject) == "model":
+    from .phone_item_intent import contextual_model, inferred_model
+    if (item_request(key, _item_subject) == "model" or contextual_model(text, key, _item_subject)
+            or inferred_model(text, key, _item_subject)):
         return ("model",)
     # 只对完整、无额外目的的换物分句做省略。“这是私人照片、不要上传”等限制不能被后半句覆盖。
     if len(parts) > 1 and (_NEW_SUBJECT.fullmatch(parts[0]) or _MODEL_TOPIC.fullmatch(parts[0])):
@@ -828,14 +834,22 @@ def _ordinary_question(text):
 
 def directed_turn(text):
     """仅在保护上一句时判定插话意图。明确寻址、问题、纠正与控制优先，闲谈片段不抢答。"""
-    if not isinstance(text, str) or not text:
+    from .phone_address import not_addressed
+    if not isinstance(text, str) or not text or not_addressed(text):
         return False
     if playback_stop(text, mobile=True) or followup_text(text):
         return True
     key = "".join(spoken_clauses(text))
+    from .phone_scene_scope import conversation_question, directed_observation
+    from .phone_address import corrected_query
+    from .phone_refocus import discussing_words
+    from .phone_item_intent import separate_model_question
+    if (directed_observation(text) or any(corrected_query(text))
+            or discussing_words(text) or separate_model_question(text)):
+        return True
     if _keep_reply(key) or reported_speech(text):
         return False
-    return bool(visual_turn(text) or greeting_answer(text)
+    return bool(visual_turn(text) or greeting_answer(text) or conversation_question(key)
                 or conversational_turn(text)
                 or re.match(r"^(?:jac|贾维斯|助手|请你|请问|帮我看看|麻烦你|换个问题)", key)
                 or re.fullmatch(r"(?:请|你)?(?:等一下|等等|不要说了|换一个|说错了|不对|先别说|"
@@ -866,6 +880,7 @@ class PhoneGuard(threading.Event):
         self.paused = self.prebuffered = False
         self.suspended = self.interruptible = False
         self.topic = "reply"
+        self.intent = None
         self.work_plan = None
         self.receipt_only = self.manual = False
         self.report_claim = self.report_authorized = None

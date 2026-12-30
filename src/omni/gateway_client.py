@@ -535,6 +535,7 @@ class GatewayClient(VoiceClient):
         caption = None
         signal = asyncio.Event()
         opinion = None
+        checked_brand = None
 
         def cancelled():
             """每个外发和播报边界检查是否已经停播或断线。"""
@@ -543,8 +544,8 @@ class GatewayClient(VoiceClient):
         async def check_shape():
             """仅在查图已核准、同一张图确实需要更多品类词时咨询本机视觉，绝不交付模型猜测的代号。"""
             from .phone_review import product_hint
-            nonlocal opinion
-            if cancelled() or guard.suspended or guard.manual:
+            nonlocal opinion, checked_brand
+            if cancelled() or guard.suspended or guard.manual or guard.paused:
                 return None
             reviewer = self._local_review(guard)
             if not reviewer:
@@ -555,12 +556,17 @@ class GatewayClient(VoiceClient):
                     return clue
                 return None
             if opinion is None:
-                raw = await reviewer.inspect(jpeg, "", lambda: self._local_review(guard) is None, product=True)
+                # 一帧最多咨询一次。检索分支超时取消也不能在口述分支再启动相同的请求。
+                opinion = {}
+                raw = await reviewer.inspect(jpeg, "", lambda: guard.paused or self._local_review(guard) is None,
+                                             product=True)
                 opinion = product_hint(raw, guard.product_kind) or {}
                 if opinion:
-                    if self._local_review(guard) is None or not self._bind_review(guard):
+                    if guard.paused or self._local_review(guard) is not reviewer or not self._bind_review(guard):
                         opinion = {}
                         return None
+                    # 允许按模型首选词查网页，多个互相竞争的品牌不能被当作独立的一致观察。
+                    checked_brand = product_hint(raw, guard.product_kind, require_single_brand=True)
                     self.count(phone_local_product_terms=1)
             return opinion or None
 
@@ -624,15 +630,24 @@ class GatewayClient(VoiceClient):
                     await extra_detail()
                     self._pipeline.finish_label(request, Evidence(TARGET_CUE, {}))
                     return
-            extra = {"visual_hint": check_shape} if enabled and not guard.manual else {}
+            # 图库复核只读已经完成的单品牌观察，不能再发起视觉请求。
+            extra = ({"visual_hint": check_shape, "reference_hint": lambda: checked_brand}
+                     if enabled and not guard.manual else {})
             answer = await identify_local(fields, jpeg, enabled,
                                           self.count, cancelled, signal.set, describe=describe,
                                           kind_hint=guard.product_kind, reverse=enabled and self.consent_reverse_search, **extra)
             if ("model" in fields and answer.text in {CUE, SEARCH_MISS, SEARCH_FAILED, WEB_FAILED}
                     and getattr(answer.labels, "status", None) in {"unclear", "matched", "printed"}
                     and not cancelled() and answer.search != "conflict"):
+                # 手机、手柄不需要模型生成查词。遇到未分清的外形或有多站厂商线索时核对同帧，拦住首答猜错平台。
+                compare = bool(getattr(answer.labels, "category_hint_brand", "") or (
+                    getattr(answer.labels, "category_hint", "") in {"手机", "手柄"}
+                    and getattr(answer.labels, "category_hint_source", "") in {"siglip", "siglip+vision", "siglip+search"}))
+                if (enabled and not guard.manual and opinion is None and not guard.suspended and not guard.paused
+                        and compare and self._local_review(guard)):
+                    await asyncio.gather(check_shape(), describe())
                 rough = product_fallback(answer.labels, await describe(), kind=guard.product_kind,
-                                         ambiguous=answer.search == "ambiguous", review=opinion)
+                                         ambiguous=answer.search == "ambiguous", review=checked_brand)
                 if rough:
                     self.count(phone_model_visual_hints=1)
                     answer = Evidence(rough, answer.labels, answer.search)

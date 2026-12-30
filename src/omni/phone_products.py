@@ -24,7 +24,12 @@ _BRANDS = {**BRAND_READINGS, "apple": "苹果", "panasonic": "松下", "dell": "
            "dahua": "大华", "nest": "Nest", "benq": "明基", "aoc": "AOC", "viewsonic": "优派",
            "xgimi": "极米", "nec": "NEC", "tcl": "TCL", "hisense": "海信", "lg": "LG",
            "msi": "微星", "gigabyte": "技嘉", "nvidia": "英伟达", "amd": "AMD", "seagate": "希捷",
-           "western digital": "西部数据", "sigma": "适马", "tamron": "腾龙", "fitbit": "Fitbit"}
+           "western digital": "西部数据", "sigma": "适马", "tamron": "腾龙", "fitbit": "Fitbit",
+           "polaroid": "宝丽来", "寶麗來": "宝丽来", "kodak": "柯达", "pentax": "宾得",
+           "minolta": "美能达", "konica minolta": "柯尼卡美能达", "hasselblad": "哈苏",
+           "zeiss": "蔡司", "tokina": "图丽", "voigtlander": "福伦达", "viltrox": "唯卓仕",
+           "sharp": "夏普", "texas instruments": "德州仪器", "citizen": "西铁城",
+           "anbernic": "Anbernic", "ayaneo": "AYANEO", "gpd": "GPD", "onexplayer": "OneXPlayer"}
 _FAMILIES = ("Extreme", "Extreme Pro", "Ultra", "EVO Plus", "EVO Select", "DataTraveler", "Galaxy",
              "ThinkPad", "Surface", "iPhone", "iPad", "AirPods", "MacBook", "Apple Watch", "Mate",
              "FreeBuds", "MX Master", "MX Anywhere", "Mavic", "Osmo", "GoPro", "PlayStation", "Switch")
@@ -40,7 +45,15 @@ _TYPES = {"headphones": "耳机", "headset": "耳机", "earbuds": "耳机", "耳
           "話筒": "麦克风", "话筒": "麦克风", "麥克風": "麦克风", "microphone": "麦克风",
           "drone": "无人机", "quadcopter": "无人机", "無人機": "无人机", "航拍机": "无人机",
           "单反": "相机", "微单": "相机", "单电": "相机", "相機": "相机", "DSLR": "相机",
-          "lens": "镜头", "攝像頭": "摄像头", "webcam": "摄像头", "security camera": "摄像头",
+          # 组合商品名先于部件词匹配。“相机镜头”是一件，“相机和镜头”仍是两件。
+          "lens": "镜头", "camera lens": "镜头", "相机镜头": "镜头", "单反相机镜头": "镜头",
+          "单反镜头": "镜头", "微单镜头": "镜头", "微单相机镜头": "镜头", "相機鏡頭": "镜头",
+          "一次成像相机": "相机", "拍立得相机": "相机", "instant camera": "相机",
+          "攝像頭": "摄像头", "webcam": "摄像头", "security camera": "摄像头",
+          "掌上游戏机": "掌机", "掌上游戏主机": "掌机", "掌上型游戏机": "掌机", "掌機": "掌机",
+          "手持游戏机": "掌机", "便携式游戏机": "掌机", "游戏掌机": "掌机", "掌上遊戲機": "掌机",
+          "handheld console": "掌机", "handheld game console": "掌机", "handheld gaming console": "掌机",
+          "掌机手柄": "手柄", "游戏机控制器": "手柄", "游戏手柄": "手柄", "game controller": "手柄",
           "滑鼠": "鼠标", "鼠標": "鼠标", "鍵盤": "键盘", "平板电脑": "平板", "tablet": "平板",
           "laptop": "笔记本电脑", "笔记本": "笔记本电脑", "smartwatch": "手表", "watch": "手表",
           "手环": "手环", "monitor": "显示器", "router": "路由器", "硬碟": "硬盘", "hard drive": "硬盘",
@@ -89,12 +102,21 @@ FEATURES = _terms({item: item for item in _FEATURES})
 def matches(vocabulary, text):
     """只返回词表中的规范值，外部文本不会拼到返回内容里。"""
     mapping, pattern = vocabulary
-    return {mapping[match[0].casefold()] for match in pattern.finditer(text)
-            if match[0].casefold() in mapping}
+    result = set()
+    for match in pattern.finditer(text):
+        spelling = match[0]
+        # 英文描述里的 sharp 常常只是形容词。在完整厂商字段或商标、品牌语境才接受小写词。
+        if (vocabulary is BRANDS and spelling == "sharp" and text.strip() != spelling
+                and not re.search(r"(?:品牌|商标|牌子|厂牌|brand|logo)\s*(?:是|为|[:：])?\s*$",
+                                  text[:match.start()], re.I)):
+            continue
+        if brand := mapping.get(spelling.casefold()):
+            result.add(brand)
+    return result
 
 
 _FRAMING = re.compile(
-    r"(?<![这那只个支颗枚])(?:镜头|摄像头|相机)"
+    r"(?<![这那只个支颗枚])(?:(?:相机|手机)?(?:镜头|摄像头)|相机)"
     r"(?:里[面头]?|中(?!心)|正?对着|正?前(?:方|面|边|头|(?=的|[这那是有谁我左右]|什么|哪个|$)))的?"
 )
 

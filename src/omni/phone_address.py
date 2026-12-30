@@ -2,7 +2,7 @@
 
 import re
 
-from .dialogue import incomplete_transcript, visual_key
+from .dialogue import defer_playback, incomplete_transcript, spoken_clauses, visual_key
 
 # 未来可能再请助手做事、转述、朝别人说话均不等于现在发令。不能按“明天”判定，
 # “明天的天气”“做好我明天看”仍是当前请求。明确的定时请求由 scheduling 解释能力。
@@ -17,6 +17,8 @@ _NOT_NOW = re.compile(
     r"^我(?:会|想|打算|准备|要|到时|到时候)?(?:回头|改天|有空|晚上|明天|下次|之后|以后|[待等过]一?会儿?)"
     r"(?:再|才|自己){1,2}(?:请你|让你|叫你|找你|问你|麻烦你|拜托你|交给你)")
 _OTHER = re.compile(
+    r"^(?:(?:附近|旁边|隔壁|对面)(?:的|那[位个])?(?:先生|女士|客人|小孩|顾客)|导游|老师|讲解员)"
+    r"(?:一路上|刚刚|方才|刚才|一直|都在|又){0,3}(?:说|跟.{1,6}说|在?问(?:大家|别人|他们)|叫他们)|"
     r"^(?:刚才|刚刚|方才|隔壁的?|旁边的?|楼上|楼下|好像|对面的?|后面|听见|听到|那边的?){0,4}"
     r"(?:有人|有个人|人家|那个人|隔壁的人|身边的人|边上那人|小孩子|小朋友|我?[爸妈]|我?朋友|同事|同学|他|她)"
     r"(?:刚才|还|又|一直|在那边|临走时?|走时|走的时候|的?时候|经常|在|正|正在|跟人|对我){0,4}"
@@ -52,6 +54,78 @@ _CONTROL = re.compile(
     r"继续|接着|数到|暂?停[下止播一]|暂停|取消|打住|放弃|不[用要]|算了|[没别否]再|"
     r"终止|撤回|先不|中止|不许|不准|放一放|不必|稍后|不要|换个话题|下次再|晚点再|"
     r"任务|工作|资料|生成|整理|删除|清理|发送|写入|授权|记住|忘掉|存为|执行|运行命令|启动|打开")
+_NOT_YOU = re.compile(
+    r"^(?:嗯|诶|哎|这句|这个|这个问题|我|我这句|我刚才|我刚才这句){0,3}"
+    r"(?:(?:没(?:有)?|不是(?:在)?)问你(?:的)?|(?:请你?|你)?(?:先|暂时)?(?:别|不用|不要|不必|无需)(?:你)?回答)|"
+    r"(?:我没(?:有)?问你|(?:这句|这是|我)?不是问你的?|(?:请你?)?(?:不用|不要|不必|别)(?:你)?回答)"
+    r"[啊呀呢了哈吧]*$")
+_REFOCUS = re.compile(r"而是|我是(?:想|要)?问|我(?:是)?问的是|我想知道|我想问|(?:但|就|只|改成|换个问题)"
+                      r"(?:请你?|想|要|问|看|告诉|回答|说|讲)|(?:现在|这次|这句|再|那)?我问你")
+_ADDRESSED_ELSEWHERE = re.compile(
+    r"^(?:老[一-鿿]|儿子|闺女|女儿|小朋友|爸爸?|妈妈?|哥哥?|姐姐?)"
+    r"(?:呀|啊|哎)?(?:你|您|过来|来[帮看瞧]|去帮|麻烦你|给我|咱们|快[看帮来])")
+_VOCATIVE = re.compile(
+    r"^(?:[那这]位|坐(?:在)?我?(?:旁边|边上|隔壁|[前后]面)的|站(?:在)?那[边里]的)?"
+    r"(?:同学们?|同事们?|小朋友们|孩子们|小伙伴们|老师们?|各位朋友|[客观听]众朋友们?)"
+    r"(?:呀|啊)?(?:你们?|您|过来|帮我|麻烦|请|咱们|谁|快?[看听瞧]看?)")
+_NAMED = re.compile(
+    r"^(?:喂|哎|诶|欸|那个|麻烦)?(?:阿[一-鿿]|[老小][一-鿿](?:哥|姐|弟|妹)?|[一-鿿](?:老师|师傅|师兄|师姐|同学|先生|女士|总)|"
+    r"(?!等等|看看|想想|查查|找找|说说|对对|嗯嗯|啊啊|哎哎|好好|快快|来来|喂喂)([一-鿿])\1)"
+    r"(?:呀|啊|哎)?(?=麻烦|帮我|替我|来帮|快给|给我|你[看听帮来能]|您|请[看帮您你]|过来)")
+_OTHER_DEVICE = re.compile(
+    r"(?:拿|用|借|借用|在|打开)你(?:的|手[里上]的?|自己[的那]?)?(?:那[个部台只])?(?:手机|电脑|相机|平板)"
+    r"(?:上|里|去|来|先|给我|帮我|替我|直接|上网|联网){0,5}(?:拍|查|搜|找|打开|识别|照相|比对)")
+_OVERHEARD = re.compile(
+    r"^(?:我|刚才?|刚刚|刚才我|刚才听|我刚才?|刚才我还|我好像){0,3}听(?:见|到)?"
+    r"(?:(?:隔壁|邻|旁边[的那]?|后面[那的]?)(?:桌|座|人|顾客|同事|朋友)|[那这]?(?:个|位)?"
+    r"(?:小孩[子儿]?|孩子|同学|老师|客人|同事|服务员|小朋友|女生|男生|大[叔妈爷]))"
+    r"(?:正在|在|跟|向|对|刚刚?|[他她]|们|爸|妈|同学|老师|朋友){0,5}(?:问|喊|说|讲|叫)")
+_QUOTED_EXERCISE = re.compile(
+    r"^(?:老师|同学|学校|试卷|考卷|作业|考题|题目|材料|课本|练习册).{0,12}(?:题目|问题|例子|例句|内容|题)"
+    r"(?:是|写着|要求)[：:]?[“「‘][^”」’]{1,72}[”」’]")
+_RETRACTED = re.compile(
+    r"(?:不用[读报答]|别[读报答])了?(?:也不用.{0,8})?我(?:看|来|自己看).{1,6}就[行好]|"
+    r"(?:当我没[问说]|哦?不用了|算了)(?:我|刚|还是|已经|就|自己|马上|就能){1,5}"
+    r"(?:看[见到懂清]|找到|知道|明白|想起来)了?|"
+    r"(?:刚才?|前面|方才|上面)?(?:说的|问的)?(?:那|这|上一)(?:个问题|一?句(?:话)?|一?条)(?:我)?"
+    r"(?:先|就)?(?:收回|撤[销回]|作废|不算|当我没说)|"
+    r"(?:不用了|算了|别管了?|取消了?|先不用[看问找查]了?)"
+    r"(?:我(?:已[经]?|自己|已经自己)?(?:弄明白|看清楚?|搞清楚?|找[到着]|看[错懂]|认错|知道|解决)"
+    r"|(?:已经|早就)?(?:有人|别人|同事|朋友|[他她])(?:已经|都|自己|替我|帮我|刚){0,3}(?:做|弄|登[记录]|看|办|找到|查|认))"
+    r"[一-鿿]{0,6}|(?:我还?以为|我听错了以为)(?:是|在|[他她]在)?叫我(?:呢|啊)?|"
+    r"(?:不方便|不想|还没准备好)(?:让|给)你(?:看|听|拍).{0,16}等我(?:主动|再)?(?:叫|通知|找)你")
+_RETOLD = re.compile(
+    r"^(?:刚才?|以前|昨[晚天]|那天|上次|刚刚|有一次)?"
+    r"(?:我?[哥姐弟妹爸妈]|我?朋友|同事|家人|同学|老师|有人|[他她])"
+    r".{0,13}(?:说|问|叫|喊|让我).{1,32}(?:后来|最后|结果|现在|不过)"
+    r"(?:[他她]|人家|那人|我朋友|对方)?(?:已经|自己|都|也|就|又){0,4}"
+    r"(?:知道|看[清懂]|找[到着]|查[到着]|解决|认出来|明白|办[妥好])了?[呢吧啊]?$")
+_QUOTED_AS_TEXT = re.compile(
+    r"^(?:我|[他她]|老师|同事)(?:刚才?|方才|刚刚|只是|已经|正?在)?把[“「‘][^”」’]{1,65}[”」’]"
+    r"(?:这|那)?(?:一?[行句段][话字]?|几个字|段文字)?(?:抄|写|记|印|贴|打|复制)(?:好|[在到进]了?|了).{0,10}[。.!！]?$")
+
+
+def corrected_query(text):
+    """只复用工具各自的整句语法。前半句的“不”不能授权第二个动作、猜测地点或消去隐私限制。"""
+    if (not isinstance(text, str) or not 6 <= len(text) <= 108
+            or incomplete_transcript(text) or re.search(r"[“”‘’「」『』\x22\x60<>]", text)):
+        return (), ""
+    from src.tools.phone_readings import corrected_read_fields
+    from src.tools.phone_weather import spoken_weather_override
+    fields = corrected_read_fields(text)
+    forecast = spoken_weather_override(text)
+    if bool(fields) == bool(forecast):
+        return (), ""
+    return fields, forecast
+
+
+def other_audience(text, key):
+    """区分点名、借用另一人的设备和独立的助手唤醒。没有点名也要识别明确的间接引用。"""
+    if not isinstance(text, str) or not key:
+        return False
+    return bool((_NAMED.match(key) and not re.match(r"^(?:喂|哎|诶|欸|那个)?小贾", key))
+                or _OTHER_DEVICE.search(key) or _QUOTED_EXERCISE.match(text.strip())
+                or _OVERHEARD.match(key) and not re.search(r"(?:贾维斯|小贾|助手|jac)你", key))
 
 
 def not_addressed(text):
@@ -59,7 +133,26 @@ def not_addressed(text):
     if not isinstance(text, str) or not 2 <= len(text) <= 360:
         return False
     key = visual_key(text)
-    return bool(_NOT_NOW.search(key) or _OTHER.match(key))
+    declined = _NOT_YOU.search(key)
+    # 判断整句的收尾。若明确改问另一个问题，不能因为前一个问题已解决而丢掉后半句。
+    if (other_audience(text, key) or _VOCATIVE.match(key) or _RETOLD.match(key) or _QUOTED_AS_TEXT.fullmatch(text.strip())
+            or re.search(f"(?:{_RETRACTED.pattern})[啊哦呢啦了吧哈]*$", key)
+            and not re.search(r"再(?:帮|问)|你[看说]|查一?下|什么|怎么|哪[一里个]|吗", key[-6:])):
+        return True
+    if _NOT_NOW.search(key) and not defer_playback(spoken_clauses(text)):
+        return True
+    if (_ADDRESSED_ELSEWHERE.match(key)
+            or declined and not _REFOCUS.search(key, declined.end())):
+        return True
+    aside = re.search(r"(?:是在叫(?:别人|他|她|.{1,4}员)|我说(?:的?是)?(?:孩子们|你们|他们)|当我没问|咱俩别插话|"
+                      r"先跳过|先别[查搜看问](?:也|还)?别拍|后排那位[他她]?在打电话)[啊呢了吧哈]*$", key)
+    if _OTHER.match(key) or aside:
+        from .phone_refocus import discussing_words
+        from .phone_item_intent import separate_model_question
+        from .phone_scene_scope import directed_observation
+        return not (directed_observation(text) or any(corrected_query(text))
+                    or discussing_words(text) or separate_model_question(text))
+    return False
 
 
 def request_text(text):
@@ -75,6 +168,12 @@ def request_text(text):
         tail = tail[phrase.end():].strip()
     if not tail or tail == text.strip() or len(visual_key(tail)) < 3 or not _QUESTION.search(tail):
         return text
+    # 查款建议只认逐字一致的整句。“嗯，这只……”已是完整请求，不把前缀摘掉再借用分数。
+    from .phone_semantic import suggestion
+    if (intent := suggestion(text)) and intent.topic == "model":
+        from .phone_dialogue import label_fields
+        if label_fields(text):
+            return text
     from .phone_context import reported_speech
     from .phone_request import withheld
     key = visual_key(tail)

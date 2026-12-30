@@ -845,7 +845,12 @@ class PhoneWork:
                 if follow.recent.sample:
                     return receipt("completed", follow.recent.sample.previous(), public=True)
                 return receipt("needs_input", "上一次没有可比较的同项读数。", public=True)
-            reading = read_requested(plan.scope, plan.text)
+            # 应用名只用于本机语音和本机工作台。云语音、云任务或已切换的会话都不能读取进程列表。
+            private_process = plan.scope in {("process_memory",), ("process_cpu",)} and self.local_vision_permitted()
+            if private_process:
+                reading = read_requested(plan.scope, plan.text, local_process=True)
+            else:
+                reading = read_requested(plan.scope, plan.text)
             if stopped():
                 return failure()
             answer = reading.answer
@@ -857,7 +862,7 @@ class PhoneWork:
                     answer = change or "缺少可比较的同项读数。" + answer
                 self._remember(turn, recent=status_context(plan.scope, plan.text, value, when))
             self._event(reading.status, {"id": uuid4().hex, "answer": answer})
-            return receipt(reading.status, answer, public=True)
+            return receipt(reading.status, answer, public=not private_process)
         return failure()
 
     def _queue(self, plan, evidence, stopped, when, turn, follow, *, verified_table=False):

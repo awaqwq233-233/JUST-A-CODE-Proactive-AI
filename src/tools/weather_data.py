@@ -8,7 +8,7 @@ MET Norway 的请求标识和缓存遵循 https://api.met.no/doc/TermsOfService 
 
 import asyncio
 from collections import Counter, OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import json
@@ -20,7 +20,8 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from .phone_weather import City, _OUTDOOR, _for_trip, slot_bounds
+from .phone_weather import City, SOLAR_SLOTS, _OUTDOOR, _for_trip, slot_bounds
+from .phone_weather_detail import FIELDS, MET_FIELDS, RAIN_END, RAIN_RANK, extra_field, extra_value
 from .web_search import SearchCancelled, SearchError, WebSearchClient, check_search_cancelled
 
 
@@ -76,6 +77,7 @@ class _Hour(NamedTuple):
     water: float | None
     chance: float | None
     wind: float | None
+    extra: float | None = None
 
     def wet(self):
         """将有降水和概率较高的时段一并列入带伞提示，不能当作一定会下雨。"""
@@ -102,19 +104,28 @@ class _Report:
     window: _Window | None = None
     night: str = ""
     issued: datetime | None = None
+    samples: tuple[tuple[datetime, _Hour], ...] = ()
 
 
-def _url(city, model, extended):
+def _url(city, model, extended, field="", *, solar=False):
     """限定两家公开服务和预报字段，使用 UTC 秒避免境外夏令时改变日期边界。"""
     if model == "met":
         return _MET + "?" + urlencode({"lat": city.lat, "lon": city.lon})
     fields = "temperature_2m,weather_code,precipitation,wind_speed_10m"
+    current = "temperature_2m,weather_code,wind_speed_10m"
+    daily = {}
     if model == "forecast":
+        if solar:
+            # https://open-meteo.com/en/docs 日表按指定时区分日，时间戳仍是 UTC 秒。
+            daily = {"daily": "sunrise,sunset", "timezone": city.zone}
         fields += ",precipitation_probability"
+        if field in FIELDS:
+            fields += "," + field
+            current += "," + field
     return _OPEN + model + "?" + urlencode({
         "latitude": city.lat, "longitude": city.lon, "timeformat": "unixtime",
         "past_days": 2, "forecast_days": 16 if extended else 9,
-        "current": "temperature_2m,weather_code,wind_speed_10m", "hourly": fields,
+        "current": current, "hourly": fields, **daily,
     })
 
 
@@ -220,7 +231,7 @@ def _met_symbol(value):
     return prefix + ("雨" if match[2] == "rain" else "雪")
 
 
-def _open_hours(body, city, now, current):
+def _open_hours(body, city, now, current, field=""):
     """核对 Open-Meteo 时效、单位、数组对齐，降水量是截至该整点的前一小时累计。"""
     _check(city, body["latitude"], body["longitude"], .22)
     units = body["current_units"]
@@ -230,7 +241,8 @@ def _open_hours(body, city, now, current):
     stamp = _number(row["time"], now.timestamp() - 4500, now.timestamp() + 120)
     if current:
         wind = _wind(row.get("wind_speed_10m"), units.get("wind_speed_10m"))
-        return {stamp: _Hour(row["temperature_2m"], _code(row["weather_code"]), None, None, wind)}
+        return {stamp: _Hour(row["temperature_2m"], _code(row["weather_code"]), None, None, wind,
+                             extra_value(field, row, units))}
     units = body["hourly_units"]
     if (units["time"], units["temperature_2m"], units["weather_code"], units["precipitation"]) != (
             "unixtime", "°C", "wmo code", "mm"):
@@ -261,11 +273,11 @@ def _open_hours(body, city, now, current):
         if code >= 51 or following >= 51:
             sky = _code(following)
         result[stamp] = _Hour(rows["temperature_2m"][i], sky, rows["precipitation"][i + 1], chance[i + 1],
-                              _wind(wind[i], units.get("wind_speed_10m")))
+                              _wind(wind[i], units.get("wind_speed_10m")), extra_value(field, rows, units, i))
     return result
 
 
-def _met_hours(body, city, now):
+def _met_hours(body, city, now, field=""):
     """核对 MET 坐标、更新时间与单位，仅汇总明确标注为未来一小时的预报。"""
     lon, lat, *_ = body["geometry"]["coordinates"]
     _check(city, lat, lon, .01)
@@ -289,7 +301,7 @@ def _met_hours(body, city, now):
         wind = _wind(instant.get("wind_speed"), meta["units"].get("wind_speed"))
         sky = _met_symbol(future["summary"]["symbol_code"])
         result[hour.timestamp()] = _Hour(instant["air_temperature"], sky, future["details"]["precipitation_amount"],
-                                        None, wind)
+                                        None, wind, extra_value(field, instant, meta["units"], met=True))
     return result
 
 
@@ -330,9 +342,10 @@ def _report(city, day, slot, now, hours, url, fetched, upcoming, outdoor):
         stamp = max(t for t in hours if -120 <= now.timestamp() - t <= 4500)
         if datetime.fromtimestamp(stamp, zone).date() != day:
             raise ValueError("当前温度不在当地查询日期内")
-        temp, sky, _, _, wind = hours[stamp]
-        temp = _number(temp, -95, 65)
-        return _Report(city, day, slot, sky, temp, temp, None, None, url, provider, fetched, wind)
+        row = hours[stamp]
+        temp = _number(row.temp, -95, 65)
+        return _Report(city, day, slot, row.sky, temp, temp, None, None, url, provider, fetched, row.wind,
+                       samples=((datetime.fromtimestamp(stamp, zone), row),))
     start, end = slot_bounds(slot)
     midnight = datetime.combine(day, time.min, zone)
     first = (midnight + timedelta(hours=start)).timestamp()
@@ -358,7 +371,52 @@ def _report(city, day, slot, now, hours, url, fetched, upcoming, outdoor):
     wet_at = next((datetime.fromtimestamp(t, zone) for t in ticks if hours[t].wet()), None)
     window = _window(ticks, hours, zone, now, slot) if outdoor and not re.search("雷|冰雹|冻雨", sky) else None
     return _Report(city, day, period, sky, min(temps), max(temps), water,
-                   round(chance) if chance is not None else None, url, provider, fetched, wind, wet_at, window)
+                   round(chance) if chance is not None else None, url, provider, fetched, wind, wet_at, window,
+                   samples=tuple((datetime.fromtimestamp(t, zone), hours[t]) for t in ticks))
+
+
+def _solar_period(body, city, day, slot):
+    """只从同日、有单位且日出早于日落的时间戳取样。日落以后从下一个整点开始。"""
+    zone = ZoneInfo(city.zone)
+    boundary = int(datetime.combine(day, time.min, zone).timestamp())
+    rows, units = body["daily"], body["daily_units"]
+    times = rows["time"]
+    if (body.get("timezone") != city.zone or not isinstance(times, list) or not 1 <= len(times) <= 18
+            or any(type(t) is not int for t in times)
+            or any(b - a != 86400 for a, b in zip(times, times[1:]))
+            or any(units[key] != "unixtime" or not isinstance(rows[key], list) or len(rows[key]) != len(times)
+                   for key in ("time", "sunrise", "sunset"))):
+        raise ValueError("日出日落表错位")
+    index = times.index(boundary)
+    rise, setting = rows["sunrise"][index], rows["sunset"][index]
+    if not (type(rise) is int and type(setting) is int and boundary < rise < setting < boundary + 86400):
+        raise ValueError("日出日落不在同一当地日期")
+    event = datetime.fromtimestamp(rise if "日出" in slot else setting, zone)
+    if event.date() != day:
+        raise ValueError("当地日历与日表不一致")
+    if slot.endswith("以后"):
+        start, end = event.hour + 1, 24
+    else:
+        # 前后一小时内的整点。例如日出 7:23 取 7、8 时，恰好 7:00 则取 6、7、8 时。
+        start = event.hour if event.minute or event.second else max(0, event.hour - 1)
+        end = min(24, event.hour + 2)
+    if start >= end:
+        raise ValueError("日落后没有当日整点")
+    label = f"{slot[:2]}约{event.hour}点{event.minute:02d}分，"
+    return f"{start}点到{end}点", label
+
+
+def _timed_report(city, day, slot, now, rows, url, response, upcoming, outdoor):
+    """将太阳事件换成可复核的逐时区间。无法确定时刻时，显式报告替代时段。"""
+    prefix = ""
+    if slot in SOLAR_SLOTS:
+        try:
+            slot, prefix = _solar_period(response.body, city, day, slot)
+        except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+            prefix = slot[:2] + "时间缺测，改报"
+            slot = SOLAR_SLOTS[slot]
+    report = _report(city, day, slot, now, rows, url, response.fetched, upcoming, outdoor)
+    return replace(report, period=prefix + report.period) if prefix else report
 
 
 async def _hourly(city, days, now, slot, topic, should_stop):
@@ -366,23 +424,29 @@ async def _hourly(city, days, now, slot, topic, should_stop):
     crosses = slot != "当前预估" and slot_bounds(slot)[1] > 24
     extended = (days[-1] - now.astimezone(ZoneInfo(city.zone)).date()).days + crosses > 6
     outdoor = bool(_OUTDOOR.search(topic))
-    upcoming = _for_trip(topic) or bool(re.search("雨|雪|降水|风", topic))
-    prefer_cma = city.zone == "Asia/Shanghai" and not extended and not upcoming
+    upcoming = _for_trip(topic) or bool(re.search("雨|雪|降水|风|雾", topic) and not RAIN_RANK.search(topic))
+    field = extra_field(topic)
+    solar = slot in SOLAR_SLOTS
+    prefer_cma = (city.zone == "Asia/Shanghai" and not extended and not upcoming and not solar
+                  and not field and not re.search(r"概率|几率", topic))
     models = ["cma", "forecast"] if prefer_cma else ["forecast"] + ([] if extended else ["cma"])
     unavailable = False
     partial = ()
     for model in [*models, "met"]:
+        if partial and field and (model == "cma" or model == "met" and field not in MET_FIELDS):
+            continue
         if unavailable and model != "met":
             continue
         check_search_cancelled(should_stop)
-        url = _url(city, model, extended)
+        url = _url(city, model, extended, field, solar=solar)
         try:
             response = await _read(url, now, should_stop)
-            rows = (_met_hours(response.body, city, now) if model == "met"
-                    else _open_hours(response.body, city, now, slot == "当前预估"))
-            reports = tuple(_report(city, day, slot, now, rows, url, response.fetched, upcoming, outdoor)
+            rows = (_met_hours(response.body, city, now, field) if model == "met"
+                    else _open_hours(response.body, city, now, slot == "当前预估", field if model == "forecast" else ""))
+            reports = tuple(_timed_report(city, day, slot, now, rows, url, response, upcoming, outdoor)
                             for day in days)
-            if "风" in topic and any(r.wind is None for r in reports):
+            if (field and any(row.extra is None for r in reports for _, row in r.samples)
+                    or not field and "风" in topic and any(r.wind is None for r in reports)):
                 partial = partial or reports
                 continue
             return reports
@@ -429,7 +493,9 @@ async def _city(city, days, now, slot, topic, should_stop, pages):
     from .weather_china import endpoint
     # 明天带伞、穿衣可依据完整昼夜作答。今天剩余时段及寻找活动窗口必须有逐时数据。
     today = now.astimezone(ZoneInfo(city.zone)).date()
-    hourly_only = _OUTDOOR.search(topic) or _for_trip(topic) and days[0] <= today
+    hourly_only = (slot in SOLAR_SLOTS or "早晚" in topic or _OUTDOOR.search(topic) or extra_field(topic)
+                   or RAIN_END.search(topic) or RAIN_RANK.search(topic)
+                   or _for_trip(topic) and days[0] <= today)
     target = None if hourly_only else endpoint(city, days, now, slot, topic)
     if not target:
         return await _hourly(city, days, now, slot, topic, should_stop)

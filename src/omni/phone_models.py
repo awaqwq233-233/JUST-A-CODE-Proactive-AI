@@ -32,11 +32,11 @@ def model_files(name, *, root=MODEL_ROOT):
     return folder
 
 
-def cpu_session(path):
+def cpu_session(path, *, threads=4):
     """普通后台 CPU 推理不争用 MiniCPM 的 Metal 队列，空闲时不让线程自旋。"""
     import onnxruntime as ort
     options = ort.SessionOptions()
-    options.intra_op_num_threads = 4
+    options.intra_op_num_threads = threads
     options.inter_op_num_threads = 1
     options.add_session_config_entry("session.intra_op.allow_spinning", "0")
     return ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])

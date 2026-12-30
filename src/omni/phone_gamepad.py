@@ -7,15 +7,24 @@ import math
 import cv2
 import numpy as np
 
+from .phone_catalog import model_family
+
 # 同时检索浅、深两种配色，使亮桌面或黑背景不会把竞争款完全挤出图库。
 _GALLERIES = ("Xbox Wireless Controller black", "Xbox Elite Series 2", "Xbox Series X Wireless Controller white")
 GAMEPAD_TERMS = frozenset((_GALLERIES[0], _GALLERIES[2]))
+# 整颗彩色键帽只用来挑选竞争图库，不能复用标准款的型号证明或手机纠偏通道。
+_CLASSIC = ("Xbox 360 controller", "Xbox 无线手柄", "第三方游戏手柄")
+_PARALLEL = ("Logitech gamepad", "八位堂手柄", "第三方游戏手柄")
+# 对称双摇杆、中央两对小横键的近似款一起查，保留另一家同类图库，共用原有三页。
+_LIGHT_PANEL = ("Logitech Wireless Gamepad F710", "Logitech Gamepad F310", "八位堂手柄")
+_BLUE_PANEL = (_LIGHT_PANEL[1], _LIGHT_PANEL[0], _LIGHT_PANEL[2])
+GAMEPAD_LAYOUT_TERMS = frozenset((_CLASSIC[0], _PARALLEL[0], *_LIGHT_PANEL[:2]))
 _STANDARD = "Xbox Wireless Controller"
 _REFERENCE_SIZE = 224
 _PIXEL_BYTES = _REFERENCE_SIZE * _REFERENCE_SIZE * 4
 
 
-def _ellipses(frame):
+def _ellipses(frame, extra=()):
     """在局部增强、弱边和强边三种条件下找圆形部件，允许俯拍透视造成的椭圆。"""
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     enhanced = cv2.createCLAHE(clipLimit=2, tileGridSize=(8, 8)).apply(gray)
@@ -28,7 +37,7 @@ def _ellipses(frame):
     if width == _REFERENCE_SIZE:
         planes += tuple(cv2.threshold(base, level, 255, cv2.THRESH_BINARY_INV)[1] for level in (28, 48))
     parts = {}
-    for plane in planes:
+    for plane in planes + extra:
         contours, _ = cv2.findContours(plane, cv2.RETR_LIST, cv2.CHAIN_APPROX_NONE)
         if len(contours) > 3000:
             continue
@@ -51,9 +60,9 @@ def _ellipses(frame):
     return np.array(centers), np.array(sizes)
 
 
-def _layout(frame):
-    """以方向键圆盘到右摇杆为横轴，归一化旋转和大小。还须吻合左摇杆、右侧四键菱形。"""
-    points, sizes = _ellipses(frame)
+def _layout(frame, extra=()):
+    """以下排两个大圆件为横轴归一化，核对左上圆件和右侧四键菱形。此处尚不能区分摇杆与方向键。"""
+    points, sizes = _ellipses(frame, extra)
     if len(points) < 7:
         return None
     # 以下长度以左摇杆到四键中心间距为 1。方向键圆盘到右摇杆约占一半。
@@ -139,22 +148,170 @@ def _standard_layout(frame):
     return bool(np.ptp(np.median(shell, axis=(0, 1, 2))) > 35 and np.quantile(dish.mean(axis=3), .70) < 85)
 
 
-def _local_layout(image):
+def _local_frame(image):
     """只接收 cloud_crop 在本机重编码的中央图，外部图片不走 OpenCV 解码。"""
     if not isinstance(image, bytes) or not image.startswith(b"\xff\xd8") or len(image) > 256 * 1024:
-        return False
+        return None
     frame = cv2.imdecode(np.frombuffer(image, np.uint8), cv2.IMREAD_COLOR | cv2.IMREAD_IGNORE_ORIENTATION)
-    if frame is None or frame.shape != (416, 512, 3):
-        return False
-    # 缩图能消除高频纹理。弱光小按键可能被重采样抹掉，再用本机原分辨率复核。
+    return frame if frame is not None and frame.shape == (416, 512, 3) else None
+
+
+def _standard_view(frame):
+    """缩图排除纹理，原图保留弱光小按键。两次都只使用原来的标准款检查。"""
     return _standard_layout(cv2.resize(frame, (384, 312))) or _standard_layout(frame)
 
 
+def _local_layout(image):
+    """只有标准款布局可以在既有外部独立图源条件下用作型号证据。"""
+    frame = _local_frame(image)
+    return frame is not None and _standard_view(frame)
+
+
+def _screen_or_touchpad(frame, center, span):
+    """两组按键间有明显的矩形区域时，不把带屏掌机或触控板手柄分入彩键图库。"""
+    gray = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (3, 3), 1)
+    contours, _ = cv2.findContours(cv2.Canny(gray, 28, 80), cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+    for contour in contours:
+        if cv2.contourArea(contour) < .075 * span ** 2:
+            continue
+        quad = cv2.approxPolyDP(contour, .035 * cv2.arcLength(contour, True), True)
+        if len(quad) != 4 or not cv2.isContourConvex(quad):
+            continue
+        (x, y), size, _ = cv2.minAreaRect(quad)
+        if abs(complex(x, y) - center) < .29 * span and min(size) > .16 * span and max(size) > .30 * span:
+            return True
+    return False
+
+
+_RADIUS = np.hypot(*np.mgrid[-6:7, -6:7])
+
+
+def _colored_caps(frame, keys):
+    """从键帽外侧估计色偏。检查键帽靠边一圈的色序，避开字母和小面积彩色印刷。"""
+    dx, dy = keys[2] - keys[0], keys[3] - keys[1]
+    if not (.55 < abs(dy / dx) < 1.4 and abs((dy / dx).real) < .52):
+        return False
+    tiles = _patches(frame, keys, .36 * dx, .36 * dy)
+    shell = np.median(tiles[:, _RADIUS > 5], axis=(0, 1))
+    gain = np.clip(shell.mean() / np.maximum(shell, 25), .55, 2.6)
+    ring = tiles[:, (_RADIUS >= 2.3) & (_RADIUS <= 3.3)] * gain
+    blue, green, red = ring.transpose(2, 0, 1)
+    colors = (blue[0] - np.maximum(red[0], green[0]), np.minimum(red[1], green[1]) - blue[1],
+              red[2] - np.maximum(blue[2], green[2]), green[3] - np.maximum(red[3], blue[3]))
+    levels = np.median(colors, axis=1)
+    return levels.min() > 3 and levels.mean() > 24 and np.count_nonzero(levels > 13) >= 3
+
+
+def _center_controls(frame, left, keys, vertical):
+    """在方向键与四键之间核对两列小横键。面板色只调换近似款顺序或否决冲突，不补报品牌。"""
+    span = keys.mean() - left
+    # 依方向键至四键的距离和菱形的纵向透视拉正。一个采样格约占标准间距的百分之一。
+    y, x = np.mgrid[-.18:.14:33j, -.27:.27:55j]
+    grid = left + (.5 + x) * span + y * vertical
+    panel = cv2.remap(frame, grid.real.astype(np.float32), grid.imag.astype(np.float32), cv2.INTER_LINEAR)
+    gray = cv2.cvtColor(panel, cv2.COLOR_BGR2GRAY)
+    level = np.median(gray)
+    if level < 82:
+        return _PARALLEL
+    mask = gray < .67 * level
+    count, _, boxes, centers = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+    columns = [[], []]
+    for i in range(1, count):
+        x, y = centers[i] - (27, 18)
+        _, _, w, h, area = boxes[i]
+        if 8 < abs(x) < 23 and 5 <= w <= 14 and 3 <= h <= 9 and w > h and area >= 14:
+            columns[int(x > 0)].append((y, abs(x)))
+    if not all(len(column) == 2 for column in columns):
+        return _PARALLEL
+    # 左右两列要近乎对称，下排略向内收。单个商标、横排一列或矩形四角都不满足。
+    a, b = np.array([sorted(column) for column in columns])
+    if np.max(np.abs(a - b)) > 4:
+        return _PARALLEL
+    (top, outer), (bottom, inner) = (a + b) / 2
+    if not (-13 <= top <= -1 and 0 <= bottom <= 10 and 8 <= bottom - top <= 17 and 1 < outer - inner < 8):
+        return _PARALLEL
+    blue, green, red = np.median(panel[~mask], axis=0)
+    if level >= 95 and max(blue, green, red) - min(blue, green, red) < 26:
+        return _LIGHT_PANEL
+    # 亮的中性色在冷光下也会偏蓝，保留原图库。
+    if level < 123 and blue > max(green, red) + 24 and blue > red * 1.36:
+        return _BLUE_PANEL
+    return _PARALLEL
+
+
+def _colored_gallery(frame):
+    """比较左上或左下圆件与右摇杆的环形亮度分布，用中央大圆键独立核对偏置布局。"""
+    # 部分彩键在灰度图里与机身等亮，补入饱和度轮廓。仍须找齐三个大圆件和四颗键。
+    saturation = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)[:, :, 1]
+    extra = tuple(cv2.threshold(saturation, t, 255, cv2.THRESH_BINARY)[1] for t in (65, 115))
+    layout = _layout(frame, extra)
+    if layout is None:
+        return ()
+    pad, axis, keys, points, widths = layout
+    if not _colored_caps(frame, keys):
+        return ()
+    upper = np.argmin(abs(points + .23 + .31j))
+    indices = [upper, np.argmin(abs(points)), np.argmin(abs(points - .51))]
+    diameters = widths[indices]
+    if diameters.min() <= .15 or diameters.max() >= .42:
+        return ()
+    center = (points[upper] + (keys.mean() - pad) / axis) / 2
+    if _screen_or_touchpad(frame, pad + center * axis, abs(axis)):
+        return ()
+    # 摇杆顶面、外缘和基座各自采样。两个位置都很像或都不像时，保留原图库。
+    vertical = (keys[3] - keys[1]) / .26
+    discs = _patches(frame, pad + axis * points[indices], axis * .146, vertical * .146)
+    gray = discs.mean(axis=3)
+    profiles = np.stack([np.median(gray[:, np.rint(_RADIUS) == r], axis=1) for r in range(1, 7)], axis=1)
+    errors = np.abs(profiles[:2] - profiles[2]).mean(axis=1)
+    stick = int(errors.argmin())
+    best, other = errors[stick], errors[1 - stick]
+    if not (profiles[:, 0].max() < 135 and .68 < diameters[stick] / diameters[2] < 1.47
+            and best < 30 and best + 7 < other and best < .75 * other):
+        return ()
+    guide = np.any((abs(points - center) < .08) & (widths > .16) & (widths < .27))
+    if stick == 0 and guide:
+        return _CLASSIC
+    if stick == 1 and not guide:
+        return _center_controls(frame, pad + axis * points[upper], keys, vertical)
+    return ()
+
+
 def gamepad_queries(image, queries):
-    """仅在手柄家族与按键布局一致时换图库，保留精英版竞争，其他机型和背面沿用原路。"""
-    if queries and queries[0] == "Xbox 无线手柄" and _local_layout(image):
+    """仅在通用词或同类手柄外观一致时换图库，保留其他明确厂牌、机型和原有标准款分流。"""
+    if not queries or queries[0] not in ("游戏手柄", "Xbox 无线手柄", "第三方游戏手柄"):
+        return queries
+    frame = _local_frame(image)
+    if frame is None:
+        return queries
+    if queries[0] == "Xbox 无线手柄" and _standard_view(frame):
         return _GALLERIES
+    views = {_colored_gallery(frame), _colored_gallery(cv2.resize(frame, (384, 312)))}
+    views.discard(())
+    if views == {_CLASSIC} and queries[0] != "第三方游戏手柄":
+        return _CLASSIC
+    if views and _CLASSIC not in views and queries[0] != "Xbox 无线手柄":
+        # 缩小后看不清中键时允许原图细分。两种尺寸对镜头色调判断相反则只用通用图库。
+        views.discard(_PARALLEL)
+        return views.pop() if len(views) == 1 else _PARALLEL
     return queries
+
+
+def gamepad_family_guard(queries, value, status):
+    """仅限新版式图库，拦住排布冲突的候选。旧式外观至多支持已由其他来源证实的系列。"""
+    if not value or status not in {"photo", "photo_series"}:
+        return value, status
+    if queries == _CLASSIC:
+        if value in {"Xbox 360", _STANDARD, "Xbox Elite Series 2"}:
+            return "Xbox 手柄", "photo_series"
+        if value.startswith(("Sony ", "Nintendo ", "罗技 F")):
+            return "", "ambiguous"
+    if queries in (_PARALLEL, _LIGHT_PANEL, _BLUE_PANEL) and value.startswith(("Xbox ", "Sony ", "Nintendo ")):
+        return "", "ambiguous"
+    if ((queries == _LIGHT_PANEL and value == "罗技 F310 手柄")
+            or (queries == _BLUE_PANEL and value == "罗技 F710 手柄")):
+        return "罗技 F 手柄", "photo_series"
+    return value, status
 
 
 def _reference(raw):
@@ -196,11 +353,55 @@ def _supported(layouts, strong, rival, conflict):
     return False
 
 
+def _panel_guard(items, scores, pixels, cancelled):
+    """定向双款图库仅可否决。缺竞争款、同文转载、同图翻转均不能据此确认具体型号。"""
+    rows = [(item, score, raw) for item, score, raw in zip(items, scores, pixels)
+            if item.model and type(score) in (int, float) and -1.001 <= score <= 1.001]
+    high = max((score for _, score, _ in rows), default=-1.)
+    close = {item.model for item, score, _ in rows if score + .035 >= high}
+    if high < .84:
+        return None
+    paired = all(model_family(name) == "罗技 F 手柄" for name in close)
+    sources, rivals = [], set()
+    for item, score, raw in rows:
+        if cancelled():
+            return None
+        frame = _reference(raw)
+        if frame is None:
+            continue
+        if paired and model_family(item.model) == "罗技 F 手柄":
+            rivals.add(item.model)
+        if item.model not in close or score < .75:
+            continue
+        # 即使另一厂商也使用彩键，最接近的图若清楚显示偏置摇杆，仍不能覆盖目标的对称布局。
+        if score >= .84 and _colored_gallery(frame) == _CLASSIC:
+            return "", "ambiguous"
+        article = getattr(item, "maker_article", b"")
+        if not paired or not item.site or type(article) is not bytes or len(article) != 32:
+            continue
+        preview = cv2.resize(frame, (32, 32), interpolation=cv2.INTER_AREA)
+        sources.append(((item.site, score, preview), article))
+    if not paired:
+        return None
+    # 页面失败不能拿仅存的一种型号当胜出。这里只收紧既有的近邻选择。
+    if len(rivals) >= 2:
+        for (first, a), (second, b) in combinations(sources, 2):
+            site, score, image = second
+            if (a != b and max(first[1], score) >= .84
+                    and _independent(first, second) and _independent(first, (site, score, image[:, ::-1]))):
+                return None
+    return "", "ambiguous"
+
+
 def gamepad_match(image, queries, items, images, scores, *, pixels=None, cancelled=lambda: False):
     """目标与两个独立站点须都满足几何和配色，分值沿用通用双站门槛。"""
-    if queries != _GALLERIES or not pixels or cancelled():
+    if not pixels or cancelled():
         return None
-    if not (len(items) == len(images) == len(scores) == len(pixels)) or not _local_layout(image):
+    if not (len(items) == len(images) == len(scores) == len(pixels)):
+        return None
+    if queries in (_LIGHT_PANEL, _BLUE_PANEL):
+        return _panel_guard(items, scores, pixels, cancelled)
+    if queries != _GALLERIES or not _local_layout(image):
         return None
     layouts, strong, rival, conflict = [], [], -1., -1.
     for item, raw, score in zip(items, pixels, scores):

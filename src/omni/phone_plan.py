@@ -7,7 +7,7 @@ import unicodedata
 from src.brain.agent.phone_delivery import CAMERA_VIEW, delivery_query, public_topic, required_files, spoken_query, spoken_research
 from src.tools.phone_readings import device_context, read_fields, reading_clauses
 from .dialogue import greeting_answer, incomplete_transcript, playback_stop, visual_key
-from .phone_address import not_addressed, request_text
+from .phone_address import corrected_query, not_addressed, request_text
 from .phone_context import is_printed_question, quoted_product_request, reported_speech, view_question
 from .phone_dialogue import label_fields, number_answer, visual_turn
 from .phone_request import (
@@ -423,7 +423,8 @@ def plan_turn(text, prior=""):
         return None
     if not_addressed(text):
         return None
-    text = unicodedata.normalize("NFKC", request_text(text).strip())
+    original = request_text(text)
+    text = unicodedata.normalize("NFKC", original.strip())
     key = visual_key(text)
     if not key or _PRIVATE.search(key) or re.search(r"[“”‘’「」『』\x22\x60<>]", text):
         return None
@@ -435,7 +436,16 @@ def plan_turn(text, prior=""):
         if not prior or competing_objects(prior) or not public_observation(prior):
             return clarification(text, "我没有可用的上一件物品信息，请重新指给我看。")
         return Plan("assistant", text, ("assistant", text), prior=prior)
-    if reported_speech(text) or withheld(key):
+    from .phone_scene_scope import directed_observation
+    if withheld(key) or directed_observation(text):
+        return None
+    # 只接受整句核准的改口。取消的前半句、旧地点和先前画面都不进入本次天气查询。
+    fields, forecast = corrected_query(text)
+    if fields:
+        return Plan("system", text, fields)
+    if forecast and forecast != text:
+        return plan_turn(forecast)
+    if reported_speech(text):
         return None
     # 普通“复述”不能调用工具，只允许指向已播报后台结果的完整问句。
     from .phone_task_language import report_request
@@ -481,7 +491,20 @@ def plan_turn(text, prior=""):
                      r"(?:写的|标的|显示的|印的)(?:付款|支付|转账)(?:条件|要求|说明|日期|期限|金额|方式)"
                      r"(?:是|有)?(?:哪些|什么|多少|几号|哪天)[呢吗呀]?", key) and view_question(text)):
         return None
-    if _COMMAND.search(_PRIOR_UPLOAD.sub("选中的资料", key)) or re.search(r"运行(?!测试|状态|情况|内存|了?(?:多久|多长时间))|脚本|shell|终端|发邮件|发消息|发微信|转给|发布到|"
+    # “在运行的版本或进程”必须由整句状态语法确认，不能放宽启动程序的动作边界。
+    if "运行" in key and (scope := read_fields(text)) in {
+            ("os_version",), ("process_count",), ("process_memory",), ("process_cpu",)}:
+        return Plan("system", text, scope)
+    # 只有整句读数校验和完成态问法都成立才放行，用过去的启动时间与当前开关状态回答。
+    if ((re.search(r"(?:上一次|上次|最近一次|最后一次).{0,7}重启.{0,7}(?:几点|什么时候|多久|时间|哪天)", key)
+         and read_fields(text) == ("boot",))
+            or (re.search(r"蓝牙.{0,5}打开了(?:没(?:有)?|吗)[啊呢]?$", key)
+                and read_fields(text) == ("bluetooth",))):
+        return Plan("system", text, read_fields(text))
+    guard_key = _PRIOR_UPLOAD.sub("选中的资料", key)
+    if re.search("转到", guard_key) and label_fields(original):
+        guard_key = re.sub(r"转到(?=(?:背|正|侧|另一)面给你看)", "转向", guard_key)
+    if _COMMAND.search(guard_key) or re.search(r"运行(?!测试|状态|情况|内存|了?(?:多久|多长时间))|脚本|shell|终端|发邮件|发消息|发微信|转给|发布到|"
                                         r"(?:然后|之后|后|再|并且|顺便|同时|和)(?:帮我|给我)?(?:打开|启动|操作|点击|发送|输入|执行它|执行指令|照着做)", key):
         return clarification(text, "这条指令超出了语音工具的范围，没有执行。")
     memory_text = memory_directive(text) or re.sub(
@@ -536,7 +559,8 @@ def plan_turn(text, prior=""):
                                   r"(?:屏幕|显示器)(?:上|里|中|的内容|显示)", key))):
             return clarification(text, "我现在没法直接读取电脑画面。可以在任务资料里选文件或粘贴文字。")
     from .phone_product_question import product_question
-    if not produces and (label_fields(text) or product_question(text)):
+    # NFKC 会把中文逗号改成英文。校验语义建议只能用原句，不得让标点决定查款还是后台搜索。
+    if not produces and (label_fields(original) or text != original and label_fields(text) or product_question(text)):
         return None
     # 先问属性，再单独指定上网去查。只有完整、独立的查询后缀可移到前面。
     if lookup and not produces:
@@ -557,6 +581,10 @@ def plan_turn(text, prior=""):
     scope = forecast or route_instruction(text)
     if not forecast and scope and scope[0] in {"web", "weather_city"}:
         from src.tools.search_query import weather_query
+        # 屏幕或标识上的文字不是用户要发给搜索引擎的关键词。通过城市、时段校验的天气另走专用请求。
+        if re.search(r"(?:[手座]机|屏幕|显示[器屏]|画面|照片|[图标贴]片|图标|卡片|牌子|页面|桌面|纸上)"
+                     r".{0,14}(?:显示|标着|写[了的着]|印[的着]|画[的着]|提示|跳出|弹出)", key):
+            return None
         if (scope[0] == "weather_city" or weather_query(scope[1])) and not re.search(
                 "查|搜|预报|联网|上网|网上|天气如何|天气怎么样|天气怎样|温度多少|气温多少|会下雨吗", key):
             return None

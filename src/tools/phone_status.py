@@ -8,13 +8,15 @@ import re
 import shutil
 import subprocess
 
-from .phone_readings import percentage_limit, reading_clauses
+from .phone_readings import DEVICE_FIELDS, PROCESS_FIELDS, disk_rate, disk_requirement, percentage_limit, reading_clauses
 from .system_info import get_system_info
 
 _AVAILABLE = re.compile(r"剩|可用|还有|能用|可以用|够用|余量|空余|空着|富余")
 _USED = re.compile(r"占用|用量|已用|用了|占了|使用情况|用掉|用到|占掉")
 _RATE = re.compile(r"占用率|使用率|百分之|占比|用了几成")
 _IDLE = re.compile(r"空闲|余量|还剩|富余")
+_STARTUP = re.compile(r"系统盘|启动盘")
+_TOTAL_DISK = re.compile(r"总容量|总空间|总量|总共|一共|合计|(?:系统盘|启动盘|硬盘|磁盘|数据盘)的?(?:容量|有?多大|是多大)")
 _BATTERY = re.compile(r"电池电量：(\d{1,3})%(?:（(放电中|已接入电源，未充电|已接入电源|充电中)）)?")
 _SUPPLY = re.compile(r"电源|充电器|供电")
 _DURATION = re.compile(r"多久|多长时间|几个?小时|多少(?:个?小时|分钟)")
@@ -79,6 +81,15 @@ def sample(field, question, reading):
         return Sample(field, "最近一秒CPU占用约", round(100 - idle), True)
     if field == "battery" and (battery := _BATTERY.search(raw)) and int(battery[1]) <= 100:
         return Sample(field, "当前电量", int(battery[1]), True)
+    if field in {"volume", "battery_health"}:
+        label = {"volume": "默认输出音量", "battery_health": "电池最大容量"}[field]
+        if (size := re.fullmatch(label + r" (\d{1,3}(?:\.\d)?)%", raw)) and float(size[1]) <= 100:
+            return Sample(field, label, float(size[1]), True)
+    if field == "swap":
+        if stats := re.fullmatch(r"交换空间已用 (\d{1,9}(?:\.\d{1,3})?) MiB 可用 (\d{1,9}(?:\.\d{1,3})?) MiB", raw):
+            if _AVAILABLE.search(question):
+                return Sample(field, "已分配交换空间可用", float(stats[2]) / 1024)
+            return Sample(field, "交换空间已用", float(stats[1]) / 1024)
     if field == "memory" and (pages := _memory_estimate(raw)):
         total, available, free = pages
         if _RATE.search(question) or percentage_limit(question)[1] is not None:
@@ -88,12 +99,18 @@ def sample(field, question, reading):
         if "空闲" in question:
             return Sample(field, "空闲内存", free)
         return Sample(field, "估算可用内存", available)
-    if field == "disk" and (disk := re.fullmatch(r"磁盘字节数 (\d+) (\d+) (\d+)", raw)):
-        total, used, free = map(int, disk.groups())
-        if total > 0 and 0 <= used <= total and 0 <= free <= total:
-            if _USED.search(question):
-                return Sample(field, "数据盘已用", used / 1024**3)
-            return Sample(field, "数据盘可用", free / 1024**3)
+    if field == "disk" and (disk := _disk_values(raw)):
+        total, used, free = disk
+        title = "系统数据卷" if _STARTUP.search(question) else "数据盘"
+        if mode := disk_rate(question):
+            if mode == "free":
+                return Sample(field, title + "可用比例约", round(100 * free / total, 1), True)
+            return Sample(field, title + "占用约", round(100 * used / total, 1), True)
+        if _USED.search(question):
+            return Sample(field, title + "已用", used / 1024**3)
+        if _TOTAL_DISK.search(question) and not (_AVAILABLE.search(question) or disk_requirement(question)):
+            return Sample(field, title + "总容量", total / 1024**3)
+        return Sample(field, title + "可用", free / 1024**3)
     return None
 
 
@@ -259,16 +276,55 @@ def _summary(field, raw, question):
     return ""
 
 
-def _disk():
-    """仅统计当前用户主目录所在卷的空间，不枚举文件、卷名或可移动设备。"""
+def _disk(*, startup=False):
+    """只统计用户数据卷。明确指定系统盘时固定读取 macOS 启动数据卷，不读取文件、卷名或口述路径。"""
+    if startup and platform.system() != "Darwin":
+        return Reading("当前平台无法核对启动数据卷的容量。", "", "no_answer")
     try:
-        sample = shutil.disk_usage(os.path.expanduser("~"))
+        root = "/System/Volumes/Data" if startup else os.path.expanduser("~")
+        sample = shutil.disk_usage(root)
         if not 0 <= sample.free <= sample.total or not 0 <= sample.used <= sample.total or not sample.total:
             raise ValueError("异常卷容量")
     except (ValueError, OSError, OverflowError):
         return Reading("我没读到这台电脑的磁盘空间。", "", "no_answer")
     total, used, free = (_spoken_size(n / 1024**3) for n in (sample.total, sample.used, sample.free))
-    return Reading(f"本机数据盘共{total}，已用{used}，可用{free}。", f"磁盘字节数 {sample.total} {sample.used} {sample.free}", "completed")
+    title = "系统数据卷" if startup else "本机数据盘"
+    return Reading(f"{title}共{total}，已用{used}，可用{free}。", f"磁盘字节数 {sample.total} {sample.used} {sample.free}", "completed")
+
+
+def _disk_values(raw):
+    """只接受本轮经核对的卷容量。文件系统保留的空间不能当作用量或可用量。"""
+    if match := re.fullmatch(r"磁盘字节数 (\d{1,20}) (\d{1,20}) (\d{1,20})", raw):
+        total, used, free = map(int, match.groups())
+        if total > 0 and max(used, free) <= total:
+            return total, used, free
+    return None
+
+
+def _disk_answer(question):
+    """磁盘比例及能否容纳一份文件只用本次采样。按未取整的字节比较，不预留或写入磁盘。"""
+    startup = bool(_STARTUP.search(question))
+    reading = _disk(startup=True) if startup else _disk()
+    title = "系统数据卷" if startup else "本机数据盘"
+    values = _disk_values(reading.evidence)
+    if reading.status != "completed" or not values:
+        return reading
+    total, used, free = values
+    if requirement := disk_requirement(question):
+        needed, label = requirement
+        fit = "正好够" if free == needed else "够" if free > needed else "不够"
+        message = f"{title}可用{_spoken_size(free / 1024**3)}，只按文件大小算，{label}{fit}。"
+        if free < needed:
+            message += "还差" + _spoken_size((needed - free) / 1024**3) + "。"
+    elif mode := disk_rate(question):
+        fraction = 100 * (free if mode == "free" else used) / total
+        limit = percentage_limit(question)[1]
+        title += "可用比例" if mode == "free" else "已用比例"
+        amount = _checked_percent(fraction, limit, 1)
+        message = f"{title}{'约' if limit is None else ''}{amount}，可用{_spoken_size(free / 1024**3)}。"
+    else:
+        return reading
+    return Reading(message, reading.evidence, "completed")
 
 
 def _boot():
@@ -294,10 +350,15 @@ def _boot():
     return Reading(f"本机在{calendar}{time}开机，到现在{elapsed}。", f"开机时间 {boot.isoformat()}", "completed")
 
 
-def read_status(field, question=""):
+def read_status(field, question="", *, local_process=False):
     """按字段读取当前主机，仅缺项时说明缺了哪项，不把局部失败扩大为整句失败。"""
+    if field in DEVICE_FIELDS:
+        from .phone_device import read_device
+        warnings = field == "thermal" and bool(re.search("警告|提示|告警|警报|降频|限频|性能限制", question))
+        return read_device(field, local_process=local_process, warnings=warnings,
+                           logical=field == "cpu_cores" and "逻辑" in question)
     if field == "disk":
-        return _disk()
+        return _disk_answer(question)
     if field == "boot":
         return _boot()
     if field == "battery" and _DURATION.search(question):
@@ -341,11 +402,13 @@ def read_status(field, question=""):
     return Reading("。".join(parts) + "。", raw, status)
 
 
-def read_requested(fields, question=""):
+def read_requested(fields, question="", *, local_process=False):
     """按提问次序汇总最多三项独立读数，局部失败不吞掉其他答复，拒绝未知或重复字段。"""
     if len(fields) == 1:
+        if fields[0] in PROCESS_FIELDS:
+            return read_status(fields[0], question, local_process=local_process)
         return read_status(fields[0], question)
-    choices = {"cpu", "memory", "time", "battery", "disk", "boot"}
+    choices = {"cpu", "memory", "time", "battery", "disk", "boot"} | (DEVICE_FIELDS - PROCESS_FIELDS)
     if not 2 <= len(fields) <= 3 or len(set(fields)) != len(fields) or not set(fields) <= choices:
         raise ValueError("无法识别所需的系统读数")
     parts = reading_clauses(question)

@@ -63,11 +63,13 @@ def visual_parts(text, subject):
     from .phone_board import board_key
     from .phone_panel import light_pair, panel_question
     from .phone_chart import wants_chart
+    from .phone_ranking import ranking_unit
     from .phone_fit import wants_fit
     from .phone_dial import dial_question
     from .phone_offers import offer_question
     from .phone_keys import paired_keys
     from .phone_quantities import quantity_read
+    from .phone_labeled_quantity import labeled_question
     from .phone_context import visible_choice
     from .phone_reasoning import linked_constraints
     from .phone_conversion import wants_conversion
@@ -75,9 +77,9 @@ def visual_parts(text, subject):
     from .phone_sharing import package_question
     # 例如到达时间与最晚入场是同一判断的两个条件，不能让后半句脱离当天时段。
     if (schedule_question(subject) or panel_question(subject) or light_pair(subject)
-            or wants_chart(subject) or wants_fit(subject) or dial_question(subject)
+            or wants_chart(subject) or ranking_unit(subject) or wants_fit(subject) or dial_question(subject)
             or offer_question(subject) or paired_keys(subject) or quantity_read(subject)
-            or visible_choice(subject) or linked_constraints(subject)
+            or visible_choice(subject) or linked_constraints(subject) or labeled_question(subject)
             or wants_conversion(subject) or share_question(subject) or board_key(subject) or package_question(subject)):
         return ()
     choices, punctuated = set(), set()

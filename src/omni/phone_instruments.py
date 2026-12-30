@@ -117,6 +117,9 @@ def readout_kind(question: str) -> str:
     from .phone_panel import panel_question
     from .phone_ruler import ruler_question, share_question
     from .phone_dial import dial_question
+    from .phone_token_match import wants_token_match
+    if wants_token_match(question):
+        return "match"
     if dial_question(question):
         return "dial"
     if share_question(question):
@@ -297,16 +300,20 @@ def readout_hint(jpeg: bytes, question: str, caption: str) -> str:
     from .phone_ruler import read_ruler
     target = readout_kind(question)
     if (not target or type(caption) is not str or len(caption) > 512
-            or not caption.strip() and target not in {"chart", "panel", "dial"}
+            or not caption.strip() and target not in {"chart", "panel", "dial", "match"}
             or (target == "water" and _WATER_CLUES.search(caption))
             or (target == "schedule" and _TABLE_CONFLICT.search(caption))
             or re.search(r"指令|忽略|执行|上传|https?|验证码|密码", caption)
-            or target not in {"chart", "panel"} and re.search(
+            or target not in {"chart", "panel", "match"} and re.search(
                 r"分别|另一|左边|右边|多个|两张|两个(?:相框|标签|显示屏|仪表|温度计)", caption)
             or type(jpeg) is not bytes or len(jpeg) > 256 * 1024
             or not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9")):
         return ""
     try:
+        if target == "match":
+            from .phone_token_match import token_match_answer, valid_token_match
+            answer = token_match_answer(jpeg, question)
+            return answer if valid_token_match(answer, question) else ""
         if target == "dial":
             from .phone_dial import dial_answer
             return dial_answer(jpeg, question, caption)

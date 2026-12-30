@@ -194,6 +194,69 @@ def _similar(pairs, minimum=.75):
             if type(score) in (float, int) and math.isfinite(score) and minimum <= score <= 1.001]
 
 
+_KNOWN_MAKERS = frozenset(BRANDS[0].values())
+_PAD_MAKERS = {
+    "Xbox 360": "微软", "Xbox Wireless Controller": "微软", "Xbox Elite Series 2": "微软",
+    "Sony DualSense": "索尼", "Sony DualSense Edge": "索尼", "Sony DualShock 4": "索尼",
+    "Nintendo Switch Pro": "任天堂", "Nintendo Switch 2 Pro": "任天堂",
+    **{f"罗技 F{n} 手柄": "罗技" for n in (310, 510, 710)},
+}
+
+
+def _publisher(name, kind, brand=""):
+    """只从登记的整机规范名和设备厂商字段取值，不能通过匹配标题子串推断品牌。"""
+    if type(name) is not str or type(brand) is not str:
+        return ""
+    if kind == "手柄":
+        owner = _PAD_MAKERS.get(name, "")
+    elif kind == "手机":
+        first = name.partition(" ")[0]
+        owner = {"iPhone": "苹果", "Galaxy": "三星", "Redmi": "小米"}.get(first, first)
+        if not name or not first or catalog_item(name, kind).name != name:
+            return ""
+    else:
+        owner = brand
+    return owner if owner in _KNOWN_MAKERS and brand in ("", owner) else ""
+
+
+def corroborated_maker(photo, pairs, sources):
+    """仅为同帧二次核对保留一个厂商。至少两站、两篇、两幅独立近图，检索词和补查不能投票。"""
+    kind = photo.kind
+    if not kind or getattr(photo, "vector", None) is None:
+        return ""
+    articles, choices, peaks = dict(sources.articles), [], {}
+    for row, score in _similar(pairs):
+        maker = _publisher(row.model, kind, row.brand)
+        peaks[maker] = max(peaks.get(maker, 0), score)
+        signature = getattr(row, "maker_article", b"") if kind in {"手机", "手柄"} else row.signature
+        image = bing_thumbnail_id(row.url)
+        if (not maker or not row.site or row.targeted or not image
+                or type(signature) is not bytes or len(signature) != 32):
+            continue
+        choices.append((maker, score, row.site, articles.get(signature, row.site), signature, image))
+    if not choices:
+        return ""
+    winner = max(peaks, key=peaks.get)
+    best = peaks[winner]
+    if not winner or best < .80 or any(value + .025 >= best for key, value in peaks.items() if key != winner):
+        return ""
+    # 不能让同图或同文转载借反搜域名重复计票，不能以定向第三页抬高独立证据的上限。
+    votes = [item for item in choices if item[0] == winner and item[1] >= max(.75, best - .075)]
+    if not any(max(a[1], b[1]) >= .80 and all(x != y for x, y in zip(a[2:], b[2:]))
+               for a, b in combinations(votes, 2)):
+        return ""
+    if any(brand != winner or category != kind for brand, category, _ in sources.categories):
+        return ""
+    for item in (sources.suggestion, *sources.products):
+        if item.kind and item.kind != kind or item.brand and item.brand != winner:
+            return ""
+    if kind in {"手机", "手柄"}:
+        names = [sources.hint, *(name for name, _ in sources.rows)]
+        if any(name and _publisher(name, kind) != winner for name in names):
+            return ""
+    return winner
+
+
 def _bar_choices(bar, leaders, best, editions):
     """尺寸和两个代际各有多站支持时只列相近两款。不能区分时保留有依据的系列范围。"""
     ranked = sorted(leaders, key=lambda name: (-best[name], name))

@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 from .phone_equipment import EQUIPMENT, PHOTO_TERMS, equipment_queries
-from .phone_gamepad import GAMEPAD_TERMS, gamepad_queries
+from .phone_gamepad import GAMEPAD_LAYOUT_TERMS, GAMEPAD_TERMS, gamepad_family_guard, gamepad_queries
 from .phone_handset import HANDSET_TERMS, CameraBar, camera_bar, safe_refinement
 from .phone_labels import asset_dir
 from .phone_models import cpu_session, model_files
@@ -19,6 +19,11 @@ from .phone_product_views import PRODUCT_TERMS, PRODUCT_VIEWS, select_views
 from .phone_products import TYPES
 
 # 每个条目是品类、固定检索词和本机分类描述。条目只能选择在哪一批图中比对，不能作为型号证据。
+_HANDHELDS = (
+    ("掌机", "掌上游戏机", "handheld game console"),
+    ("掌机", "翻盖游戏掌机", "clamshell handheld game console"),
+    ("掌机", "便携式游戏机", "portable gaming console with a screen and controls"),
+)
 _FAMILIES = (
     ("手柄", "索尼游戏手柄", "PS5 Sony DualSense controller"),
     ("手柄", "DualSense Edge", "PS5 Sony DualSense Edge controller"),
@@ -63,7 +68,7 @@ _FAMILIES = (
     ("平板", "平板电脑", "tablet computer"),
     ("", "", "person or face"), ("", "", "document or screenshot"), ("", "", "room"),
     ("", "", "remote control"), ("", "", "anything else"),
-) + EQUIPMENT
+) + EQUIPMENT + _HANDHELDS
 # 通用品类易混入壁纸和零件。先按系列筛选，再按镜头岛和相机排布找两组不同代际的实物图。
 _ALBUMS = {
     "苹果 iPhone 手机 图赏": (
@@ -114,7 +119,7 @@ _REAR = {
     "Switch 2 Pro 手柄": "Nintendo Switch 2 Pro controller back",
     "Xbox 无线手柄": "Xbox Wireless Controller back", "Xbox Elite Series 2": "Xbox Elite Series 2 back",
 }
-_TERMS = (GAMEPAD_TERMS | HANDSET_TERMS | PHOTO_TERMS | PRODUCT_TERMS | frozenset(TYPES[0].values())
+_TERMS = (GAMEPAD_TERMS | GAMEPAD_LAYOUT_TERMS | HANDSET_TERMS | PHOTO_TERMS | PRODUCT_TERMS | frozenset(TYPES[0].values())
           | {term for _, term, _ in _FAMILIES if term} | {term for term, _ in _DETAILS} | set(_REAR.values()))
 _PAIRS = (("Xbox 无线手柄", "Xbox Elite Series 2"), ("Switch Pro 手柄", "Switch 2 Pro 手柄"),
           ("索尼游戏手柄", "DualSense Edge"))
@@ -137,7 +142,7 @@ def check_family(queries, value, status):
     if (((top == "Xbox 无线手柄" or top in GAMEPAD_TERMS) and value == "Xbox Elite Series 2")
             or (top == "Xbox Elite Series 2" and value == "Xbox Wireless Controller")):
         return "Xbox 手柄", "photo_series"
-    return value, status
+    return gamepad_family_guard(queries, value, status)
 
 
 def rear_queries(queries):
@@ -192,12 +197,16 @@ def _encoder():
     tokens = _text_input(directory, texts)
     text_model = cpu_session(directory / "text_model_int8.onnx")
     # 保持原有手机、手柄和细节词的量化批次。新增词分块处理，限制首次编码峰值。
-    start, end = len(_FAMILIES) - len(EQUIPMENT), len(_FAMILIES)
+    end = len(_FAMILIES)
+    equipment_end = end - len(_HANDHELDS)
+    start = equipment_end - len(EQUIPMENT)
     original = np.concatenate((tokens[:start], tokens[end:]))
     known = _unit(text_model.run(["pooler_output"], {"input_ids": original})[0])
-    added = [_unit(text_model.run(["pooler_output"], {"input_ids": tokens[i:min(i + 64, end)]})[0])
-             for i in range(start, end, 64)]
-    features = np.concatenate((known[:start], *added, known[start:]))
+    added = [_unit(text_model.run(["pooler_output"], {"input_ids": tokens[i:min(i + 64, equipment_end)]})[0])
+             for i in range(start, equipment_end, 64)]
+    # 掌机独立编码，避免动态量化改变此前各设备和配件的分数。
+    handhelds = _unit(text_model.run(["pooler_output"], {"input_ids": tokens[equipment_end:end]})[0])
+    features = np.concatenate((known[:start], *added, handhelds, known[start:]))
     del text_model
     return cpu_session(directory / "vision_model_int8.onnx"), features
 
