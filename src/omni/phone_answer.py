@@ -5,10 +5,11 @@ import re
 from .dialogue import visual_key
 from .phone_inventory import count_hint
 from .phone_measurement import ITEM_UNITS, asks_for_total, compound, evidence_for
+from .phone_reasoning import visible_selection
 
 
 _USE = re.compile(r"用途|用处|有什么用|用来|干什么用|做什么用|用在|拿来|如何使用|怎么使用|怎么用|有什么作用|用法|用来干嘛|"
-                  r"拿[它这那].{0,10}(?:干|做)(?:什么|啥|嘛)")
+                  r"拿[它这那].{0,10}(?:干|做)(?:什么|啥|嘛)|干[啥嘛吗](?:用|使)?的[呀啊呢吧嘛吗]?$")
 _MATERIAL = re.compile(r"材质|材料|用什么做|什么制成|什么做的|什么面料|真皮|塑料还是")
 _USE_ANSWER = re.compile(r"用来|用于|作用是|用途是|可以|能够|功能是|用作|通过|主要用|用它|拿来|先|按下|把|将|佩戴|戴[在到上]|放[入在进]|供[水电暖]|防止|帮助|来[听看读写]|用[于来做以]|插入|拧开|夹住")
 _MATERIAL_ANSWER = re.compile(r"材质|材料|制成|做的|木|金属|钢|铁|铝|铜|合金|漆|塑|玻璃|陶|瓷|树脂|皮|革|硅|胶|泡沫|石|竹|藤|布|纸|棉|麻|纤维|尼龙|丝|织|羊毛|碳|亚克力|不锈|pvc|abs|聚", re.I)
@@ -57,6 +58,8 @@ def visual_prompt(question, *, retry=False):
         instruction = "逐项定位对应的物品和细节按原问顺序简答" if not retry else "分清不同物件只说每一问的结论"
     elif _SKIP.search(question):
         return question
+    elif visible_selection(question):
+        instruction = "请从画面方位和颜色形状里给出能区分它的特征" if retry else "请核对标记再说在画面哪边和外观特征"
     elif _USE.search(question):
         instruction = "请直接说使用它能完成什么动作" if retry else "请说具体用途和用法"
     elif _MATERIAL.search(question):

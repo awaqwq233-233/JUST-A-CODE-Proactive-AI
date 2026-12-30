@@ -7,6 +7,8 @@ import re
 
 from .phone_landmarks import landmark
 from .phone_research import _fold, _sentences, _spoken, can_relay, safe_query
+from .phone_public_science import principle_excerpt, science_question
+from .phone_sports import team_evidence, team_subject
 
 
 @dataclass(frozen=True)
@@ -482,9 +484,16 @@ def _admission(query, rows):
     return _proof(evidence, "参观=" + "/".join(k + matches[k][1] for k in sorted(matches)))
 
 
+def science_proof(query, item):
+    """受限栏目只允许原样引用已独立核过的机制句。截断页本身继续保持截断状态。"""
+    line = principle_excerpt(query, item)
+    return _proof((line,), "") if line else EMPTY
+
+
 def resolve(query, body, title="", *, clipped=False):
     """显式区分未支持的普通问题与已支持却缺有效证据的问题。仅接纳同页完整公开正文。"""
-    if not isinstance(query, str) or not re.search(r"年|日|天|月|时|预约|免费|票|周|星期|礼拜|谁|哪|何|週|時|預約|高|长|海拔", query):
+    if not isinstance(query, str) or not re.search(
+            r"年|日|天|月|时|预约|免费|票|周|星期|礼拜|谁|哪|何|週|時|預約|高|长|海拔|队|方|工作原理|平均距离|标准", query):
         return None
     if not safe_query(query) or not isinstance(body, str) or title and not can_relay(title):
         return EMPTY
@@ -495,7 +504,13 @@ def resolve(query, body, title="", *, clipped=False):
     height = re.search(r"多高$|总高度?(?:是|有)?多少米$", q)
     if (event or height) and re.search(r"辟谣|误传|错误|有误|并非|不实|谣言|传闻|假设|假如|预计|计划|拟建", heading):
         return EMPTY
-    if event:
+    if game := team_subject(query):
+        fact = team_evidence(game, heading, rows)
+        outcome = _proof((fact[0],), fact[1]) if fact else EMPTY
+    elif science := science_question(query):
+        fact = science.fact(heading, rows)
+        outcome = _proof((fact[0],), fact[1], narration=science.narration(query, *fact)) if fact else EMPTY
+    elif event:
         outcome = _history(event, rows)
     elif height:
         outcome = _total_height(q, rows)

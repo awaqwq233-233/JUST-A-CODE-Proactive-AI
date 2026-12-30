@@ -1,6 +1,6 @@
 {
   "bundle": "scrcpy-macos-aarch64-v5.0.1",
-  "label_reader_sha256": "52a7b4a56ad0ebd89e6c1c5a7cb61089378995a71b1357be0e15f3bd89a60108",
+  "label_reader_sha256": "6328f41d6686d729ffa7950a70edeff9a73f5435081d7e2d12ad86bf3072e880",
   "url": "https://github.com/Genymobile/scrcpy/releases/download/v5.0.1/scrcpy-macos-aarch64-v5.0.1.tar.gz",
   "sha256": "33611e51977a8289e2e124b220f727895181ef2eb9060e0987a4dc2db9cf0d6b",
   "playback_vad": {
@@ -67,6 +67,11 @@
     "revision": "75c43b069aac4d136ba6bc1122f995fedcfd2781",
     "examples_sha256": "777c00a7292c316c15c6714911e8dc5145f51143167fae495aefd0a1b41f968f",
     "synthetic_sha256": "2f51962c57ed8b090b1f32c45ad940af1e813926f599030e52ad2f48a8e08b5f",
+    "roles": {
+      "synthetic_sha256": "861703234ab680956629f5bedce3b3f05202d975d513ecb93e6efda513536db0",
+      "bytes": 9234,
+      "sha256": "7fb675b3e5f623a5b7e6868b036e5027fd31e5074468b4d7b553caed45faa74b"
+    },
     "files": {
       "model_int8.onnx": {
         "path": "onnx/model_int8.onnx",

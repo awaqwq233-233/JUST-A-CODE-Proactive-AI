@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 from src.omni.phone_receipt import receipt, spoken_units
 from src.tools import phone_camera_specs
 from src.tools.phone_excerpts import resolve
+from src.tools.phone_length_evidence import verify_lengths
 from src.tools.phone_public_fields import indexed_parent, read_field, verified_field
 from src.tools.phone_research import can_relay, claims_disagree, focus_quote, quote_claim, subject_question
 from src.tools.phone_venues import Hours, compare, matches_scope, read_hours, visit
@@ -276,7 +277,8 @@ def _excerpt_read(raw, ranges, item):
     """按检索材料的完整行核对，不能从标题或另一行的型号、否定词中间截取相同子串。"""
     text = item["excerpt"]
     heading = f"{item.get('id', '')} {item['quality']} {item.get('title', '')[:44]}  "
-    allowed = (heading + text,) if item.get("page_field") else (text, heading + text)
+    indexed = item.get("page_field") or item.get("length_role") or item.get("science_article")
+    allowed = (heading + text,) if indexed else (text, heading + text)
     for line in re.finditer(r"[^\r\n]+", raw):
         if line[0] in allowed and _covered(line.start(), line.end(), ranges):
             return True
@@ -309,6 +311,13 @@ def _candidate(key, text, title, query, meta, *, preview=False, preferred=False)
             return None
         return Quote(key, text, False, preferred, True, query, meta["claim"], _origin(meta))
     narration = ""
+    if meta.get("science_article"):
+        from src.tools.phone_public_science import science_article
+        if (preview or meta.get("verified_group") is not True or meta.get("source_title") != title
+                or meta.get("url") != meta.get("source_url")
+                or not science_article(query, title, meta.get("index_url"), meta.get("url"))
+                or meta.get("host") != urlsplit(meta["url"]).hostname):
+            return None
     proof = resolve(query, text, title) if query else None
     plan = visit(query)
     if not matches_scope(plan, text, title):
@@ -350,9 +359,17 @@ def _lines(key, row, ranges, query, *, sources):
     """先在原文分句再检查读取范围。网页有截断标记时，末尾不完整的字段不能当作已读规格。"""
     meta, raw = row["provenance"], row["text"]
     if meta["kind"] == "web":
-        for item in meta.get("results", ()):
+        items = meta.get("results", ())
+        lengths = [item for item in items if item.get("length_role")]
+        # 两侧的标题与原文都必须在本次已读范围内。不允许未读的旁证或另一任务的页面补齐。
+        if (lengths and (checked := verify_lengths(query, lengths))
+                and all(_excerpt_read(raw, ranges, field) for field in lengths)):
+            main = next(field for field in lengths if field["length_role"] == "总长")
+            yield Quote(key, main["excerpt"], preview=False, focused=True, query=query, claim=checked[0],
+                        host=_origin(main), narration=checked[1])
+        for item in items:
             text, quality = item.get("excerpt"), item.get("quality")
-            if (not isinstance(text, str) or not text or quality not in ("正文", "摘要")
+            if (item.get("length_role") or not isinstance(text, str) or not text or quality not in ("正文", "摘要")
                     or item.get("focused", True) is not True
                     or not _excerpt_read(raw, ranges, item)):
                 continue

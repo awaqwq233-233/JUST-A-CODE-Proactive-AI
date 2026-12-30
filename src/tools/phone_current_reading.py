@@ -6,6 +6,7 @@ import unicodedata
 from . import phone_reading_terms as terms
 from .phone_measures import _DIGITS, _VALUE, _WORDS, _amount, measure_tokens, spoken_integer
 from .phone_readings import read_fields
+from .phone_status_phrase import phrase
 
 # 输入必须是同一个已确认的完整语音项。否定别的事只采用有明确宾语、边界和作用范围的形式。
 _HOST_NAME = re.compile(r"本机|电脑|笔记本|计算机|主机|mac(?!os)|机器|机子")
@@ -21,6 +22,7 @@ _NEGATED_STATES = re.compile(
     r"不超过|不高于|不低于|不到|是不是|能不能|够不够|高不高|低不低|多不多|小不小|大不大|忙不忙|"
     r"在不在|可不可以|不太|不一定|看不清|听不清|不方便|不确定|不翻|(?<=下)不$")
 _UNDIRECTED = re.compile(
+    r"我(?:刚刚?|刚才|上次|之前)?告诉你|^(?:我(?:刚刚?|刚才|上次|之前)想?)?听你说|^(?:为什么|为啥|为何)|"
     r"我没(?:有)?(?:想|打算|说|问|请|叫|让)|(?:跟|对)我?自己说|我在(?:读|学|模仿)|看到|抄录|随口|标题|台词|原话|写下来|抄下|记录下来|"
     r"我(?:(?:想|要)?自己(?:正在?|在)?|(?:才|正|刚刚?|已经?|刚才)在?(?:自己)?|在)(?:读|查|确认|核实|看|念|问)|"
     r"我(?:查|看)的是|以后再|听说|"
@@ -523,4 +525,15 @@ def current_reading(text, proposal=None) -> tuple[str, tuple[str, ...]] | None:
         return None
     if proposal is not None and getattr(proposal, "source", None) != text:
         return None
-    return _signed(_scope(_request(_clean(text)))) or _signed(_spoken(text))
+    direct = _signed(_scope(_request(_clean(text)))) or _signed(_spoken(text))
+    request = phrase(text)
+    # 同一字段的限定不能丢失。内置硬盘与逻辑卷、系统健康状态与最大容量分别取证。
+    if direct and not (request and direct[1] == (request[0],) and
+                       request[1] in {"查一下本机内置硬盘总容量", "查一下本机电池健康状态正常吗"}):
+        return direct
+    # 口语的现场背景只负责限定同类问题。原有整句验证器须独立认出完全相同的只读字段。
+    if request:
+        field, question = request
+        if read_fields(question) == (field,):
+            return question, (field,)
+    return None

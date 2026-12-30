@@ -14,9 +14,10 @@ from .phone_recall import NO_RECALL
 
 
 # 仅这几条固定句允许在一次启动内复用。检索结果、画面文字和算式均不留存。
+REPLY_MISSING = "这句没播好。"
 FIXED = frozenset((*RESUME_CUES.values(), phone_labels.CUE, phone_labels.TARGET_CUE, phone_labels.NO_FRAME_CUE,
                    phone_labels.SEARCH_CUE, phone_labels.SEARCH_MISS, phone_labels.SEARCH_FAILED,
-                   phone_labels.WEB_FAILED, NO_RECALL))
+                   phone_labels.WEB_FAILED, NO_RECALL, REPLY_MISSING))
 _CALCULATION = re.compile(r"([0-9]{1,2}(?:加上?|减去?|乘以?|除以?)[0-9]{1,2})等于负?[0-9]{1,4}。")
 
 
@@ -50,6 +51,8 @@ def permitted(text):
 
 def prompt_timeout(text):
     """允许通过签发校验的天气等短摘要按字数收齐尾音，保留普通短句原有的费用和等待边界。"""
+    if text == REPLY_MISSING:
+        return 3
     if valid_cloud_line(text):
         return min(42, max(9, 5 + len(text) // 3))
     return 6 if text in FIXED else 9
@@ -216,6 +219,7 @@ async def _receive(ws, voice, text, count, cancelled):
                 transcript = final_transcript(response, part, transcript)
                 if (invalid or cancelled() or response.get("status") != "completed" or not audio_done
                         or not transcript or not pcm or samples < 4800
+                        or text == REPLY_MISSING and samples > 3 * 24000
                         or (fragments and _key(fragments) != _key(transcript))):
                     return None
                 result = np.concatenate(pcm)

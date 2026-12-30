@@ -137,7 +137,7 @@ _CARRY = r"(?:带(?:上)?(?:一?把|个)?(?:雨)?伞|打伞|(?:穿|带)(?:上)?(
 _GEAR = re.compile("伞|雨衣")
 _CLOTHES = re.compile("外套|穿什么|穿啥|怎么穿|穿厚|穿薄")
 _ACTIVITY = (r"(?:(?:户外|室外|露天)?(?:跑步|跑个步|慢跑|晨跑|夜跑|运动|锻炼|散步|遛狗|骑行|骑(?:自行)?车|洗个?车|"
-             r"(?:晾晒?|晒)(?:衣服|衣物|被子|被褥|床单)|晾晒)|户外活动)")
+             r"(?:晾晒?|晒)(?:衣服|衣物|被子|被褥|床单|被单|被套)|晾晒|野餐)|户外活动)")
 _ADVICE = re.compile(
     r"(?:(?:会不会|会|有)?(?:下|降)?雨吗?[,?。]?)?(?:天气(?:情况)?)?(?:我(?:要)?)?"
     r"(?:出门|出去|外出|通勤|上班|下班|上学|放学|赶车|去机场|去车站|回家)?(?:"
@@ -214,6 +214,19 @@ _ENGLISH = {
     "hongkong": "香港", "tokyo": "东京", "osaka": "大阪", "singapore": "新加坡", "sydney": "悉尼",
     "paris": "巴黎", "london": "伦敦", "berlin": "柏林", "newyork": "纽约", "losangeles": "洛杉矶",
     "sanfrancisco": "旧金山", "seattle": "西雅图", "boston": "波士顿", "toronto": "多伦多",
+    "sapporo": "札幌", "kyoto": "京都", "seoul": "首尔", "busan": "釜山", "bangkok": "曼谷",
+    "chiangmai": "清迈", "hanoi": "河内", "hochiminhcity": "胡志明", "kualalumpur": "吉隆坡",
+    "jakarta": "雅加达", "newdelhi": "新德里", "mumbai": "孟买", "dubai": "迪拜",
+    "edinburgh": "爱丁堡", "manchester": "曼彻斯特", "dublin": "都柏林", "lyon": "里昂",
+    "munich": "慕尼黑", "frankfurt": "法兰克福", "amsterdam": "阿姆斯特丹", "brussels": "布鲁塞尔",
+    "zurich": "苏黎世", "geneva": "日内瓦", "rome": "罗马", "milan": "米兰", "madrid": "马德里",
+    "barcelona": "巴塞罗那", "lisbon": "里斯本", "vienna": "维也纳", "stockholm": "斯德哥尔摩",
+    "oslo": "奥斯陆", "helsinki": "赫尔辛基", "copenhagen": "哥本哈根", "moscow": "莫斯科",
+    "saintpetersburg": "圣彼得堡", "vancouver": "温哥华", "montreal": "蒙特利尔", "ottawa": "渥太华",
+    "chicago": "芝加哥", "washingtondc": "华盛顿", "lasvegas": "拉斯维加斯", "houston": "休斯敦",
+    "sandiego": "圣迭戈", "mexicocity": "墨西哥城", "saopaulo": "圣保罗", "riodejaneiro": "里约热内卢",
+    "buenosaires": "布宜诺斯艾利斯", "melbourne": "墨尔本", "brisbane": "布里斯班", "perth": "珀斯",
+    "canberra": "堪培拉", "auckland": "奥克兰", "wellington": "惠灵顿", "cairo": "开罗", "capetown": "开普敦",
 }
 
 
@@ -624,6 +637,12 @@ def weather_request(text: str) -> tuple[str, ...] | None:
     if request is None:
         return None
     return ("weather_city",) if request.place in _NEAR else ("web", request.query)
+
+
+def clarify_weather_conditions(text: str) -> str:
+    """未签发天气请求时，在普通搜索和看图前检查能否本地澄清。不会推测地点或启动查询。"""
+    prompt = phone_weather_current.local_prompt(text)
+    return prompt if prompt and not weather_request(text) else ""
 
 
 def clarify_weather_region(text: str) -> str:
@@ -1185,7 +1204,7 @@ def forecast(query: str, should_stop=lambda: False) -> WeatherReply | None:
         return forecast_failure(new_day=True)
     if not reports:
         return forecast_failure()
-    if request.calculation and request.calculation.calculation in {"samples", "aggregate"}:
+    if request.calculation and request.calculation.calculation in {"samples", "aggregate", "window"}:
         # 只读同一城市和当地日期的这一份回执。不能从不同来源拼出两次采样。
         if len(reports) != 1 or jobs != [(reports[0].city, (reports[0].day,))]:
             return forecast_failure()
@@ -1218,7 +1237,10 @@ def forecast(query: str, should_stop=lambda: False) -> WeatherReply | None:
         issued = dict.fromkeys(r.city.name + " " + r.issued.isoformat(timespec="minutes") for r in reports if r.issued)
         attribution += "中国天气网文字预报，发布时间 " + "、".join(issued) + "。"
     if "按风速换算" in answer:
-        attribution += "风级仅按香港天文台蒲福氏风级表折算作参考，不代表阵风或正式风力预报。"
+        if "阵风" in request.topic:
+            attribution += "阵风仅按香港天文台蒲福氏风级表对照其速度，不代表平均风力等级。"
+        else:
+            attribution += "风级仅按香港天文台蒲福氏风级表折算作参考，不代表阵风或正式风力预报。"
     stamp = min(r.fetched for r in reports).isoformat(timespec="seconds")
     # 两点之间只是取样范围，不能在任务详情或文档里冒充用户要比较的整段时间。
     if (request.calculation and request.calculation.window and request.calculation.window != request.slot

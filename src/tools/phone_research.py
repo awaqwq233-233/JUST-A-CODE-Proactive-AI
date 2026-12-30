@@ -162,6 +162,7 @@ class Digest:
         if not self.conflict:
             for item in self.entries:
                 if (item.get("focused", True) and not item.get("venue_side") and not item.get("page_field")
+                        and not item.get("length_role")
                         and (line := _spoken(item["excerpt"], item["quality"]))):
                     return line
         return ""
@@ -559,6 +560,13 @@ def _queries(query, focus, attempts):
     """已有明确实体的关键词请求直接使用高辨识度写法，把剩余的两次查询保留给任务模型。"""
     from .phone_venues import visit
     from .phone_landmarks import landmark
+    from .phone_public_science import science_question
+    from .phone_sports import team_queries, team_subject
+    if game := team_subject(query):
+        # 只使用原问中的公开运动和通用规则词，不附带任何队名、名单或原始语音。
+        return team_queries(game)[:attempts]
+    if science := science_question(query):
+        return science.queries()[:attempts]
     if attempts > 1 and (request := visit(query)) and (words := request.queries()):
         return words
     if attempts > 1 and not focus.period and (named := landmark(query)) and (words := named.queries()):
@@ -1503,6 +1511,11 @@ def _rank(focus, item):
     # 受这些条件限制的回答只接受同一页正文，不以单句、标题或摘要补足条件。
     clipped = bool(page.get("truncated")) or len(body) >= 3500
     proof = resolve(focus.question, article, title, clipped=clipped)
+    principle = ""
+    if clipped and proof is not None and not proof.text and "工作原理" in focus.question and item.get("index_url"):
+        from .phone_excerpts import science_proof
+        proof = science_proof(focus.question, item)
+        principle = proof.text
     plan = visit(focus.question)
     if plan and not matches_scope(plan, article, str(page.get("title") or title)):
         return None
@@ -1513,6 +1526,9 @@ def _rank(focus, item):
             return None
         options.append((215, hours.text, "正文", True, hours.claim, hours.text))
     elif proof is not None:
+        if not proof.text and re.search("全长|总长", focus.question):
+            from .phone_length_evidence import length_entry
+            return length_entry(focus.question, item)
         if not proof.text or comparison or not matches_scope(plan, proof.text, title):
             return None
         if (page.get("title") and page["title"] != title
@@ -1578,6 +1594,7 @@ def _rank(focus, item):
         return None
     return dict(score=score, host=host, title=title, excerpt=excerpt, quality=quality, url=url, focused=focused,
                 **({"verified_group": True} if proof is not None or hours else {}),
+                **({"science_article": True, "source_url": url, "source_title": raw_title} if principle else {}),
                 **({"venue_hours": True} if hours else {}),
                 **({"venue_side": plan.names[hours.index]} if hours and plan.direction else {}),
                 **({"index_url": item["index_url"]} if item.get("index_url") else {}),
@@ -1590,8 +1607,10 @@ def _rank(focus, item):
 
 def _select(candidates, *, cases=False):
     """整句去重并保留互相抵触的两项，避免同一数值的多个转载挤掉另一种来源。"""
+    from .phone_length_evidence import paired_rows
+
     hosts, texts, ranked = set(), set(), []
-    for item in sorted(candidates, key=lambda row: -row["score"]):
+    for item in sorted(paired_rows(candidates), key=lambda row: -row["score"]):
         years = tuple(item.get("compare_years", ()))
         fingerprint = re.sub(r"\s+", "", _fold(item["excerpt"])), years
         # 受限案例索引可以包含多篇独立文章。每篇只列一次，不改变互证时使用的实际域名。

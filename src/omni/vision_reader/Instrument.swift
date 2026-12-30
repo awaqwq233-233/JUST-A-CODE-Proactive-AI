@@ -104,7 +104,8 @@ func portionField(_ line: String) -> (String, [Int])? {
 }
 
 /// 只读取固定尺寸的本机画面。原图和全幅灰度放大图必须分别通过隐私和密度检查。
-func instrumentViews(_ data: Data, schedule: Bool = false, fit: Bool = false, portions: Bool = false) throws -> [[InstrumentMark]] {
+func instrumentViews(_ data: Data, schedule: Bool = false, fit: Bool = false, portions: Bool = false,
+                     pickup: String? = nil) throws -> [[InstrumentMark]] {
     guard let image = checkedImage(data), image.width == 640, image.height == 480,
           let buffer = CGContext(data: nil, width: 1280, height: 960, bitsPerComponent: 8,
                                  bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: 0)
@@ -149,8 +150,13 @@ func instrumentViews(_ data: Data, schedule: Bool = false, fit: Bool = false, po
         var lines = [String]()
         for item in results {
             guard let hit = item.topCandidates(1).first, hit.string.utf8.count <= 100 else { return [] }
-            let field = portions ? portionField(hit.string) : fit ? fitField(hit.string) :
-                (schedule ? scheduleField(hit.string) : instrumentField(hit.string))
+            let field: (String, [Int])?
+            if let item = pickup {
+                field = pickupField(hit.string, item: item)
+            } else {
+                field = portions ? portionField(hit.string) : fit ? fitField(hit.string) :
+                    (schedule ? scheduleField(hit.string) : instrumentField(hit.string))
+            }
             // 只在整行已经解析为年月日时屏蔽日期分隔符，防止 20xx-xx-xx 被当作一段号码。
             // 纯数字、编号、未知字段及其他视图区沿用原有隐私检查，日期还须由客户端复核。
             let dateField = field?.1.count == 3 && (!schedule || field?.0 == "date")
@@ -178,7 +184,7 @@ func instrumentViews(_ data: Data, schedule: Bool = false, fit: Bool = false, po
               compact.range(of: unsafe, options: [.regularExpression, .caseInsensitive]) == nil else { return [] }
         views.append(marks)
     }
-    if schedule, let checks = try scheduleConfirmation(views, image: image) {
+    if schedule, pickup == nil, let checks = try scheduleConfirmation(views, image: image) {
         views.append(checks)
     }
     return views

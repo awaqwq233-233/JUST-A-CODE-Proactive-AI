@@ -7,7 +7,7 @@ import json
 import re
 import time
 
-from src.brain.lm_studio import BrainError, LMStudioClient
+from src.brain.lm_studio import BrainCancelled, BrainError, LMStudioClient
 from src.brain.model_config import MODEL, SMALL_MODEL
 from .phone_answer import refine_answer
 from .phone_board import board_answer, board_prompt
@@ -15,7 +15,7 @@ from .phone_count_review import group_read
 from .phone_timed_fee import FEE_PROMPT, timed_fee_answer, timed_fee_question
 from .phone_tables import table_answer, table_frame_agrees, table_request
 from .phone_ranking import RANK_PROMPT, marker_grid, marker_request, marker_table, ranking_answer, ranking_unit
-from .phone_reasoning import needs_reasoning, reasoning_prompt, related_observations, whole_prompt
+from .phone_reasoning import detail_prompt, needs_reasoning, reasoning_prompt, related_observations, whole_prompt
 from .phone_quantities import quantity_read
 from .phone_labeled_quantity import LABEL_CONFLICT, labeled_answer, labeled_question
 from .phone_observation_check import (ENDPOINT_PROMPT, array_payload, check_observation, connection_prompt, endpoint_answer,
@@ -592,6 +592,8 @@ def _review_request(question, layout, packaged):
         return prompt, question
     if hint := observation_hint(question):
         return _RELATIONS + hint, source
+    if prompt := detail_prompt(question):
+        return prompt, source
     if not compound(question):
         if prompt := whole_prompt(question):
             # 只还原用户本人说过的标点，词序或任何字符变化都不能进入复核。
@@ -610,9 +612,10 @@ class LocalReview:
     def __init__(self, url, *, client=None, dedicated=False):
         """实例只跟随本地语音会话。强制使用回环地址，无模型发现后的自动装载或云端替代。"""
         self.model = VISION_MODEL if dedicated else MODEL
-        self.client = client or LMStudioClient(url, model=self.model, timeout=2.8, exact_key=True)
+        self.client = client or LMStudioClient(url, model=self.model, timeout=3.4 if dedicated else 2.8, exact_key=True)
         self.client.reasoning_effort = "off"
         self.next_attempt = 0.
+        self._failures = 0
         self.busy = False
 
     async def inspect(self, jpeg, question, cancelled, *, product=False, trademark=False, packaged=False, layout=""):
@@ -621,10 +624,14 @@ class LocalReview:
                 or not isinstance(jpeg, bytes) or not 32 <= len(jpeg) <= 524288 or not jpeg.startswith(b"\xff\xd8")):
             return ""
         self.busy = True
+        ready = False
         try:
-            async with asyncio.timeout(3):
+            # 独立读图常需要输出多行结构化数据。仅给已加载的 9B 读图多留 600 ms，不延长商品搜索。
+            budget = 3.6 if self.model == VISION_MODEL and not product and not trademark else 3.
+            async with asyncio.timeout(budget):
                 if await asyncio.to_thread(self.client.require_loaded_model) != self.model or cancelled():
                     return ""
+                ready = True
                 url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode("ascii")
                 content = [{"type": "image_url", "image_url": {"url": url}}]
                 from .phone_trademark import TRADEMARK_PROMPT
@@ -643,16 +650,24 @@ class LocalReview:
                     [{"role": "system", "content": prompt},
                      {"role": "user", "content": content}], temperature=0, max_tokens=72 if trademark or compact else 120,
                     should_stop=cancelled)
-                if reply.tool_calls or cancelled():
+                if cancelled():
+                    return ""
+                self._failures = 0
+                if reply.tool_calls:
                     return ""
                 if not product and not trademark and table_request(question):
                     agrees = await asyncio.to_thread(table_frame_agrees, jpeg, question, reply.content)
                     if cancelled() or not agrees:
                         return ""
                 return marker_table(reply.content, grid) if grid else reply.content
+        except BrainCancelled:
+            return ""
         except (BrainError, TimeoutError, OSError, ValueError, TypeError, AttributeError):
             if not cancelled():
-                self.next_attempt = time.monotonic() + 12
+                # 偶发慢帧、异常输出不影响下一道独立题。连续失败或未能确认服务才临时退避。
+                self._failures = min(3, self._failures + 1) if ready else 3
+                if self._failures > 1:
+                    self.next_attempt = time.monotonic() + (3 if self._failures == 2 else 12)
             return ""
         finally:
             self.busy = False

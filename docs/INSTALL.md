@@ -775,7 +775,7 @@ python3.11 new_computer_download/setup_new_computer.py --only phone
 | SenseVoiceSmall，INT8 | 用于本地短算式、续播应答和生成后的数列复听。模型由 [FunAudioLLM 团队提供](https://huggingface.co/FunAudioLLM/SenseVoiceSmall)，使用 [sherpa-onnx 的 2024-07-17 转换](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models)。使用时保留 SenseVoiceSmall 署名，遵循[模型许可](https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE)。 |
 | BGE-small-zh-v1.5，INT8 | 两路共用的本机口语分类。复用与记忆模块同版的[固定编码器和词表](https://huggingface.co/Xenova/bge-small-zh-v1.5/tree/75c43b069aac4d136ba6bc1122f995fedcfd2781)，未安装时另下载约 24.3 MB，已计入上述总量。 |
 
-**口语分类自检。** 更新已有机器时也请重新运行手机安装步骤。安装器只复用散列相符的模型文件，另在 Mac 上使用仓库内的 5046 个自编和合成句子拟合 8496 字节的分类参数。语料、固定权重和生成结果均按 [phone.lock.json](../phone.lock.json) 核对，模型文件在仓库外。安装不会访问历史记忆数据库、麦克风、摄像头或真人录音。想单独检查时，在仓库根目录执行下方命令，成功时正常退出。
+**口语分类自检。** 更新已有机器时也请重新运行手机安装步骤。安装器只复用散列相符的模型文件。在 Mac 上用 5,046 句自编和合成语料拟合 8,496 字节的整句分类参数，再用 22,000 句带位置标记的合成语料拟合 9,234 字节的 `roles.i16`。两者共用一个固定的 BGE 编码器，运行时只编码一次。旧安装缺少第二份参数时保留原有识别，不会在通话中下载或训练。语料、固定权重和生成结果均按 [phone.lock.json](../phone.lock.json) 核对，模型文件在仓库外。分类器的安装不会访问历史记忆数据库、麦克风、摄像头或真人录音。手机安装步骤也会重建和检查本机 Vision 助手，包含票面与营业时间、排队号码和图例状态。想单独检查时，在仓库根目录执行下方命令，成功时正常退出。
 
 ```bash
 .cache/m0/venv/bin/python new_computer_download/prepare_phone_models.py --check

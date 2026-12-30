@@ -302,15 +302,17 @@ def label_fields(text):
         return ()
     parts = spoken_clauses(text)
     key = "".join(parts)
-    from .phone_item_intent import separate_model_question
+    from .phone_item_intent import separate_model_question, shown_object
+    if "转给" in key and not shown_object(key):
+        return ()
     if separate_model_question(text):
         return ("model",)
     if (len(key) > 64 or not re.search(r"型号|机型|车型|货号|编号|配色|官方颜色|图|照片|相片|代|哪|款|什么|啥|完全一样|一模一样|完全相同", key)
             or reported_speech(text) or assistant_identity(key)):
         return ()
-    from .phone_item_intent import contextual_model, inferred_model
+    from .phone_item_intent import contextual_identity, contextual_model, inferred_model
     if (item_request(key, _item_subject) == "model" or contextual_model(text, key, _item_subject)
-            or inferred_model(text, key, _item_subject)):
+            or inferred_model(text, key, _item_subject) or contextual_identity(text)):
         return ("model",)
     # 只对完整、无额外目的的换物分句做省略。“这是私人照片、不要上传”等限制不能被后半句覆盖。
     if len(parts) > 1 and (_NEW_SUBJECT.fullmatch(parts[0]) or _MODEL_TOPIC.fullmatch(parts[0])):
@@ -846,6 +848,11 @@ def directed_turn(text):
     from .phone_item_intent import separate_model_question
     if (directed_observation(text) or any(corrected_query(text))
             or discussing_words(text) or separate_model_question(text)):
+        return True
+    from .phone_request import discussing_request
+    if (discussing_request(key) and re.search(r"请|帮我|麻烦|能不能|什么|应该|怎么|如何|几[个种]|吗$", key)
+            and not re.search(r"只是在回忆|刚才在|在练习|我在念|原话是|有人留言|算了|撤销|不许|放着|只是想起", key)):
+        # 外层问法可打断当前答复，引用的内部动作仍不派发。
         return True
     if _keep_reply(key) or reported_speech(text):
         return False

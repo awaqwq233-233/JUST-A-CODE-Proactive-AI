@@ -14,7 +14,7 @@ _POINT = re.compile(rf"(?:(?:就?在)?{_PLACE}的?)?(?:[这那](?:一?[个台把
 _PART = (r"(?:前面|后面|正面|背面|底部|底下|侧面|顶部|外壳|外形|外观|轮廓|造型|样子|"
          r"鞋面|鞋舌|鞋底|表盘|表圈|镜头|机身|按键|标志|商标|标签|铭牌|瓶身|笔夹|车头|琴头|手柄)")
 _EXTRA = re.compile(r"(?:门锁|车锁|锁|锁具|电缆|充电线|数据线|网线|电源线|转接线|耳机线|手表|钢笔|"
-                    r"电动螺丝刀|螺丝刀|剃须刀|吹风机|折叠自行车|缝纫机|电动工具|"
+                    r"手电钻|电动螺丝刀|螺丝刀|剃须刀|吹风机|折叠自行车|缝纫机|电动工具|"
                     r"洗碗机|净水器|除湿机|电动牙刷|榨汁杯|冲牙器|蒸汽熨斗|电动滑板车|电动自行车|"
                     r"手冲壶|手摇磨豆机|平衡车|电纸书|洗衣液|跑步机|筋膜枪|网球拍|羽毛球拍|滑雪镜|"
                     r"(?:平底|炒|煎|炖|电|汤|奶|蒸|不粘|高压|砂)?锅|烤盘|饭盒|滤杯|修枝剪|工具钳|录音机)")
@@ -33,8 +33,8 @@ _METHOD = re.compile(
     rf"这(?:个|张|幅)?)?(?:{_PART}|画面|图片?|照片|相片)(?!里|上(?!网)|中|前)")
 _REQUEST = re.compile(r"(?:麻烦你?|请问|请你?|你能不能|能不能|可不可以|能否|你能|你|能|先|可以|直接|"
                       r"帮我|替我|给我|帮忙|顺便|到底|究竟|现在|再|去|上网|网上|联网)")
-_CHECK = re.compile(r"(?:([找查搜认看比瞧辨])一?\1|"
-                    r"(?:比对|对照|辨认|查找|确认|识别|搜索|查询|辨别|核对|认|看|查|搜|找|比)"
+_CHECK = re.compile(r"(?:([找查搜认看比瞧瞅辨])一?\1|"
+                    r"(?:比对|对照|辨认|查找|确认|识别|搜索|查询|辨别|核对|认|看|瞧|瞅|查|搜|找|比)"
                     r"(?:个|一?下|得?出来?|得到|到|清楚)?)")
 _WANT = re.compile(r"(?:(?:我)?(?:只|就|还)?想(?:要|知道|问一?下|弄清楚?|了解|确认)|"
                    r"(?:都|再)?(?:告诉我|说一?下|报一?下)|给我|就说)")
@@ -348,6 +348,72 @@ def _description(key):
     key = re.sub(r"^((?:你)?(?:看见|瞧见|看到|看得见).{2,14})没(?=我想知道)", r"\1吗", key)
     key = re.sub(r"这些(?=(?:外观|结构|轮廓)?细节(?:能|认|查|看|辨))", "外形", key)
     return _CONDITION.sub("描述", key)
+
+
+_SHOWN = re.compile(r"^我(?:正(?:在)?|现在|已经|刚刚?)?把(?:这[台把支个只件部]?)?([一-鿿]{1,10})转给你看")
+_PRESENTATION = re.compile(
+    r"^((?:我)?(?:看见|看清|看到)(?:我)?(?:手[里上中]|眼前|面前|镜头[里前])的?[这那][一-鿿]{1,8})没(?=你|能|按|凭|帮我|查|搜)|"
+    r"^(?:镜头|画面)(?:里|中)(?:现在)?只有(?=这|那|一[台件部只把支个])|"
+    r"(?:用着|使着|拿着|挺|很|特别)顺手|叫不上名|长得差不多|^(?:我)?好久没用(?=这|那)"
+)
+
+
+def shown_object(key):
+    """只认用户朝镜头转动的已知实物，转发图片、附件和账户另行处理。"""
+    from .phone_dialogue import _item_subject
+
+    motion = _SHOWN.match(key)
+    return bool(motion and key.count("转给") == 1
+                and not re.search("片|图|视频|文档|资料|文件|账户|账号|单据|票据|信息|消息|链接|报告", motion[1])
+                and _item(motion[1], _item_subject))
+
+
+_ROLE_PRODUCT = re.compile(
+    rf"{_PRODUCT_ID.pattern}|款型|哪一?个款|同一?个款|一模一样(?=的)|完全相同的?款"
+)
+_ROLE_HERE = re.compile(rf"{_HERE.pattern}|手中|跟前|[这那][串扇盏箱袋盒颗座枚壶]|(?:我|就|你看|看|瞅|瞧)这(?=[一-鿿])")
+_ROLE_REQUEST = re.compile(
+    r"查得?到同款|哪一?个?(?:款|型号|机型|货号)|(?:什么|啥|准|具体|准确|确切|完整|哪个)(?:具体|准确)?(?:型号|机型|款型|车型)|"
+    r"(?:请你?|替我|帮忙|帮我|给我|让我|我想|我要|你能|能否|能|你|拿|用|按|凭|根据|从).{0,16}"
+    r"(?:查|认|辨|读|看|搜|核|找|寻|对出|对上)|(?:[查找搜](?:一?下|个|一?个)?(?:同款|货号|原款))"
+)
+# 补充通道不支持第二项动作、复合属性、来源转移和并列任务。
+_UNRELATED = re.compile(
+    r"事后|以后|[明后]天|明[早晚儿]|再说|过会|一会儿|待会|再处理|换个|回头|改天|等到|等等|稍[等晚]|下[周次]|上周|前阵子|"
+    r"答应|请求|承诺|确认后|准许|说过|(?:我|她|他|你)(?:问我|提到|讲|说)|让你|别人|模仿|剧本|台本|提词器|故事|扮演|"
+    r"谈话|商量|弹出|提过|句|对白|念一|例子|引号|文字|广告|字卡|旁白|语音|对讲|朗读|练习|读一?段|题目|提示|"
+    r"还有|一并|并且|紧接|顺手|一起|同时|对应两|保留|删|发[给去]|外发|传出|原图|留[下着]|返回给|"
+    r"原件|资料|问问|麻烦[他她]|给[他她]|群里|朋友|去掉|购买|看(?:看|一?下)?(?:照片|图片|相片|实拍图|大图)|代码|保管|配件.*型号|电脑型号|机型名称|本机|"
+    r"页面|屏幕|相册|网站|账户|文件|收藏|聊天|密码|秘密|名单|收件|通知|官网|登录|到账|参数|名字是|"
+    r"尺寸|形状|作用|什么做|什么制成|几[个把颗件枚只支颗粒片块组套盒袋箱包双条对杯瓶台]|(?:有什么|有啥|干啥|能干|做什么)用|干[啥嘛吗]|怎么|什么颜色|是.{1,7}还是|"
+    r"能看清楚[了啊呢]?$|看得见了[啦啊]?$|有[一两二三四五六七八九十百\d]+个"
+)
+
+
+def contextual_identity(text):
+    """对带背景的自然问法复核整句。指代和身份分别与词元对齐，不能把片段当独立新请求。"""
+    from .dialogue import visual_key
+    from .phone_address import not_addressed
+    from .phone_request import withheld
+    from .phone_semantic import suggestion
+    from .phone_target import _object_reference
+    from .phone_view_only import _WRONG_SOURCE, view_only_question
+
+    intent = suggestion(text)
+    if (not intent or intent.topic != "model" or not getattr(intent, "references", None)
+            or intent.margin < .06 or intent.abstain >= .72 or _ILLEGAL.search(text)):
+        return False
+    key = visual_key(text)
+    subject = _SHOWN if shown_object(key) else _ROLE_HERE
+    # 先用完整原话检查角色对齐及撤回。仅在排查附加意图时排除实物描写里的同形词。
+    scope = _PRESENTATION.sub(r"\1物品", key, count=1)
+    if (not 7 <= len(key) <= 64 or not _ROLE_REQUEST.search(key)
+            or not intent.references.agrees(key, subject, _ROLE_PRODUCT)
+            or _UNRELATED.search(scope) or _WRONG_SOURCE.search(key)
+            or withheld(key) or not_addressed(text) or view_only_question(text)):
+        return False
+    check = _description(_object_reference(scope))
+    return not _BLOCK.search(_NEUTRAL.sub("", _SKIP_SHOPPING.sub("", check, count=1)))
 
 
 def inferred_model(text, key, valid_subject, *, distinct=False):

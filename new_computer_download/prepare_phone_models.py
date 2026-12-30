@@ -159,7 +159,7 @@ def self_check():
             or continuation("不用继续了") != "decline" or label_fields("查同款") != ("model",)):
         raise RuntimeError("手机短句自检失败")
     result = propose("镜头前的相机有些年头了，你能帮我看看具体是什么型号吗")
-    if result is None or result.topic != "model":
+    if result is None or result.topic != "model" or not result.references:
         raise RuntimeError("手机口语意图自检失败")
 
 
@@ -169,7 +169,7 @@ def install(dry_run=False):
         size = sum(row["bytes"] for row in model_spec("visual_match")["files"].values())
         size += model_spec("short_speech")["bytes"]
         size += sum(row["bytes"] for row in model_spec("phone_intent")["files"].values())
-        print(f"SigLIP 2、SenseVoiceSmall 和 BGE 口语分类 → {MODEL_ROOT}，首次下载约 {size / 1e6:.0f} MB，核对锁文件并离线自检。")
+        print(f"SigLIP 2、SenseVoiceSmall 和 BGE 话题与片段分类 → {MODEL_ROOT}，首次下载约 {size / 1e6:.0f} MB，核对锁文件并离线自检。")
         return
     python = ROOT / ".cache/m0/venv/bin/python"
     if not python.is_file():

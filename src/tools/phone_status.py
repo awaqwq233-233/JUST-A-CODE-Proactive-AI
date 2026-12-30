@@ -10,7 +10,7 @@ import subprocess
 
 from .phone_measures import CPU_PAIR_CLAUSE, ZONE_CLAUSE, clock_rule, scoped_reading, uptime_wording
 from .phone_readings import (
-    DEVICE_FIELDS, PROCESS_FIELDS, disk_amount, disk_rate, disk_requirement, percentage_limit, reading_clauses,
+    DEVICE_FIELDS, PROCESS_FIELDS, disk_amount, disk_rate, disk_requirement, percentage_limit, read_fields, reading_clauses,
 )
 from .system_info import get_system_info
 
@@ -375,14 +375,26 @@ def _disk_values(raw):
 
 
 def _disk_answer(question, bound=None):
-    """磁盘比例及能否容纳一份文件只用本次采样。按未取整的字节比较，不预留或写入磁盘。"""
-    startup = bool(_STARTUP.search(question))
+    """内置物理容量需单独核实整盘，其余问题只用当前数据卷。按未取整的字节比较，不写入磁盘。"""
+    internal = "内置硬盘总容量" in question
+    if internal:
+        if read_fields(question) != ("disk",):
+            return Reading("请单独说明要查的本机容量。", "", "no_answer")
+        from .phone_storage import internal_capacity
+        amount = internal_capacity()
+        if type(amount) is int and 0 < amount < 2**63 and amount % 512 == 0:
+            units = f"{amount / 10**9:.1f}GB" if amount >= 10**9 else f"{amount / 10**6:.1f}MB"
+            return Reading(f"本机内置硬盘的物理容量按十进制约为{units}。", f"内置物理整盘字节数 {amount}", "completed")
+    startup = internal or bool(_STARTUP.search(question))
     reading = _disk(startup=True) if startup else _disk()
     title = "系统数据卷" if startup else "本机数据盘"
     values = _disk_values(reading.evidence)
     if reading.status != "completed" or not values:
         return reading
     total, used, free = values
+    if internal:
+        return Reading(f"系统数据卷总容量{_spoken_size(total / 1024**3)}，无法据此核实全部内置硬盘的物理容量。",
+                       f"磁盘总字节数 {total}", "partial")
     requirement = disk_requirement(question)
     if bound and bound.unit != "%" and not requirement:
         # 先比较完整字节数，再按原单位播报近似量。“超过”不含“刚好等于”。
@@ -470,6 +482,12 @@ def read_status(field, question="", *, local_process=False):
         question = request.clause(field)
     if field in DEVICE_FIELDS:
         from .phone_device import read_device
+        # 整句签出的原始问法也可能直接到这里。明确问健康状态时读枚举，容量和百分比仍读原数值。
+        if (field == "battery_health" and re.search(r"正常|健康(?:状态|状况|情况|度?好(?:吗|不好))", question)
+                and not re.search(r"最大容量|几成|多少|百分之", question)):
+            if read_fields(question) != ("battery_health",):
+                return Reading("请单独说明要查的本机电池状态。", "", "no_answer")
+            return read_device(field, condition=True)
         warnings = field == "thermal" and bool(re.search("警告|提示|告警|警报|降频|限频|性能限制", question))
         return read_device(field, local_process=local_process, warnings=warnings,
                            logical=field == "cpu_cores" and "逻辑" in question)

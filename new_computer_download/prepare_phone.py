@@ -104,7 +104,7 @@ def install(dry_run=False):
     """校验官方或离线归档，在同一文件系统内一次性发布完整安装。"""
     if dry_run:
         print(f"手机桥接 5.0.1（macOS arm64）→ {DEST}；SHA256 {ARCHIVE_SHA}")
-        print("swiftc 在本机构建 Vision 识别器，用合成图和固定字段自检型号、尺寸、营业时段、图表、面板和线路图。")
+        print("swiftc 在本机构建 Vision 识别器，用合成图和固定字段自检型号、尺寸、营业时段、取件时间、编号状态、图表、面板和线路图。")
         return
     if (platform.system(), platform.machine()) != ("Darwin", "arm64"):
         raise SystemExit("手机桥接当前支持 macOS Apple Silicon")

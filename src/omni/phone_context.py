@@ -5,6 +5,8 @@ import re
 from .dialogue import ABSTRACT_PHRASE, focused_question, incomplete_transcript, spoken_clauses, visual_key
 from .phone_address import corrected_query, not_addressed, other_audience
 from .phone_board import board_key
+from .phone_indicators import indicator_key
+from .phone_pickup import pickup_key
 from .phone_inventory import VISIBLE_UNITS, count_request, count_scope, inventory_command
 from .phone_scene_scope import (delegated_action, directed_observation, layout_question, object_detail,
                                 nonvisual_reading, ordinary_topic, printed_detail, withdraws_observation)
@@ -503,7 +505,7 @@ def question_key(text):
     if reported_speech(text):
         return ""
     # 先由原始转写验证完整日期与时刻，避免把时分冒号抹成一个整数。
-    if scheduled := schedule_key(text) or board_key(text):
+    if scheduled := schedule_key(text) or board_key(text) or pickup_key(text) or indicator_key(text):
         return scheduled
     key = visual_key(text).translate(_VARIANTS)
     if "秤" in key or "称" in key:
@@ -521,7 +523,7 @@ def question_key(text):
         return ""
     key = re.sub(r"[“「]([a-z0-9\u4e00-\u9fff]{1,16})[”」]", r"\1", key)
     # 时间表必须能由完整原问授权。通用标点规整不得把引语、停顿或残缺转写变成可复核问题。
-    if schedule_question(key) or board_key(key):
+    if schedule_question(key) or board_key(key) or pickup_key(key) or indicator_key(key):
         return ""
     # 只改说明书里维护提示的名词。“提醒我”、设置定时和追加操作仍由原有边界处理。
     if key.count("提醒") == 1 and _MAINTENANCE.fullmatch(key):
@@ -557,7 +559,7 @@ def is_printed_question(text):
         return True
     if len(text) > 80:
         return False
-    if _PRINTED_PURCHASE.fullmatch(question_key(text)) or board_key(text):
+    if _PRINTED_PURCHASE.fullmatch(question_key(text)) or board_key(text) or pickup_key(text) or indicator_key(text):
         return True
     key = visual_key(text).translate(_VARIANTS)
     return bool((_NOTICE.fullmatch(key) or printed_detail(key)) and _reading_only(text))
@@ -664,7 +666,7 @@ def view_question(text):
         return _reading_only(text)
     if delegated_action(key) or ordinary_topic(key) or nonvisual_reading(key):
         return ""
-    if schedule_question(text) or board_key(text) or _VISIBLE_SENTENCE.fullmatch(key) or visible_choice(key):
+    if schedule_question(text) or board_key(text) or pickup_key(text) or indicator_key(text) or _VISIBLE_SENTENCE.fullmatch(key) or visible_choice(key):
         return key
     if _NAVIGATION.search(key) or _COLOR_TRANSFER.fullmatch(key):
         return ""

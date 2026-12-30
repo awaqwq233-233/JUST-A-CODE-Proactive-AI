@@ -39,10 +39,12 @@ _MISSING = {
     "process_memory": "没读到当前用户可访问的进程用量，可在活动监视器按内存排序。",
     "process_cpu": "没有可比较的处理器采样，可在活动监视器按 CPU 百分比排序。",
     "model_id": "没读到通用机型标识符，可在系统信息的硬件栏目核对。",
+    "model_family": "没读到可核对的通用机型，可在关于本机中查看。",
     "core_types": "没有取得可核对的各类核心数，可在系统信息的硬件栏目核对。",
     "active_displays": "没读到活动显示器数量，可在系统设置的显示器栏目核对。",
     "volume": "默认输出没有返回音量设置，可在控制中心的声音栏目核对。",
     "wifi": "无法确认本机的无线连接状态，可在控制中心的无线局域网栏目核对。",
+    "wifi_power": "无法确认无线网络开关状态，可在控制中心的无线局域网栏目核对。",
     "bluetooth": "当前权限或接口无法确认蓝牙开关，可在控制中心的蓝牙栏目核对。",
     "battery_elapsed": "系统未提供拔线时刻，无法计算离电使用时长。",
     "fan_speed": "当前接口读不到风扇转速，系统热状态也不能换算成每分钟转数。",
@@ -50,6 +52,14 @@ _MISSING = {
 }
 _PRESSURE = {"1": "正常，对应绿色", "2": "警告，对应黄色", "4": "危急，对应红色"}
 _THERMAL = {0: "正常", 1: "轻度升高", 2: "严重", 3: "危急"}
+_PROFILE_FIELDS = {
+    "model_family": ("SPHardwareDataType", "machine_name"),
+    "battery_condition": ("SPPowerDataType", "sppower_battery_health_info.sppower_battery_health"),
+    "battery_capacity": ("SPPowerDataType", "sppower_battery_health_info.sppower_battery_health_maximum_capacity"),
+}
+_MACHINE_NAMES = {name.encode("ascii"): name for name in (
+    "MacBook", "MacBook Air", "MacBook Pro", "MacBook Neo", "Mac mini", "Mac Studio", "Mac Pro", "iMac", "iMac Pro",
+)}
 _PTR, _UINT = c.c_void_p, c.c_uint32
 
 
@@ -89,11 +99,16 @@ def _battery_cycles():
         release_service(service)
 
 
-def _battery_health():
-    """系统无个人信息的电源摘要直通单键过滤，Python 只取最大容量百分比。不使用当前电量或循环数估算。"""
-    report = ["/usr/sbin/system_profiler", "-detailLevel", "mini", "-timeout", "2", "-json", "SPPowerDataType"]
-    key = "SPPowerDataType.0.sppower_battery_health_info.sppower_battery_health_maximum_capacity"
-    scalar = ["/usr/bin/plutil", "-extract", key, "raw", "-o", "-", "-"]
+def _profile_scalar(field):
+    """最小摘要直通 plutil。每次只抽取一种固定标量，任一工具失败都丢弃结果并回收子进程。"""
+    if field not in _PROFILE_FIELDS:
+        raise ValueError("未知系统摘要字段")
+    section, attribute = _PROFILE_FIELDS[field]
+    report = ["/usr/sbin/system_profiler", "-detailLevel", "mini", "-timeout", "2", "-json", section]
+    scalar = ["/usr/bin/plutil", "-extract", f"{section}.0.{attribute}", "raw"]
+    if field != "battery_capacity":
+        scalar += ["-expect", "string"]
+    scalar += ["-o", "-", "-"]
     options = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env={"LC_ALL": "C"})
     with subprocess.Popen(report, stdin=subprocess.DEVNULL, **options) as source:
         try:
@@ -105,9 +120,51 @@ def _battery_health():
             if source.poll() is None:
                 source.kill()
                 source.wait()
-    if value := re.fullmatch(rb"([1-9]\d?|100)%\n?", result.stdout):
+    return result.stdout
+
+
+def _machine_name():
+    """只取系统提供的通用商品系列。原始字符串永不转述，陌生名称和额外行均不采信。"""
+    try:
+        name = _profile_scalar("model_family")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if type(name) is bytes:
+        return _MACHINE_NAMES.get(name.removesuffix(b"\n"))
+    return None
+
+
+def _battery_scalar(*, condition):
+    """电池请求只能选择原有健康枚举或最大容量百分比。"""
+    return _profile_scalar("battery_condition" if condition else "battery_capacity")
+
+
+def _battery_health():
+    """只回答系统报告的最大容量百分比，不能用当前电量、循环数或检修建议换算。"""
+    if value := re.fullmatch(rb"([1-9]\d?|100)%\n?", _battery_scalar(condition=False) or b""):
         percent = int(value[1])
         return Reading(f"系统报告内置电池最大容量为新电池的百分之{percent}。", f"电池最大容量 {percent}%", "completed")
+    return None
+
+
+def _battery_condition():
+    """逐项比对系统电池健康枚举。仅有供电能力等级时不能断言系统给出了维修建议。"""
+    values = {
+        b"Good": "正常", b"Normal": "正常",
+        b"Check Battery": "建议检修", b"Service Battery": "建议检修", b"Service Recommended": "建议检修",
+        b"Replace Soon": "建议尽快更换", b"Replace Now": "建议立即更换",
+        b"Permanent Battery Failure": "永久故障，需更换",
+        b"Fair": "可以供电但容量受限", b"Poor": "供电能力差",
+    }
+    value = (_battery_scalar(condition=True) or b"").removesuffix(b"\n")
+    if label := values.get(value):
+        note = "，尚无法确认是否有检修提示" if value in (b"Fair", b"Poor") else ""
+        answer = "系统报告内置电池" + label + note + "。"
+        if label == "正常":
+            answer = "系统报告内置电池健康状态正常。"
+        elif label.startswith("建议"):
+            answer = "系统" + label + "内置电池。"
+        return Reading(answer, "电池健康状态 " + label, "partial" if note else "completed")
     return None
 
 
@@ -234,6 +291,16 @@ def _wifi():
     if values == (0, 0):
         return Reading("系统没有报告活动无线连接，暂时无法区分未连接和读数缺失。", "未报告活动无线连接", "partial")
     return None
+
+
+def _wifi_power():
+    """仅读默认无线接口的电源布尔值。开关、网络关联与外网可用性不能互相推断。"""
+    values = _objc_values("CoreWLAN", b"CWWiFiClient", (b"sharedWiFiClient", b"interface"),
+                          ((b"powerOn", c.c_bool),))
+    if not values or len(values) != 1 or type(values[0]) is not bool:
+        return None
+    state = "已开启" if values[0] else "已关闭"
+    return Reading(f"本机无线网络开关{state}。", "无线开关 " + state, "completed")
 
 
 class _TaskInfo(c.Structure):
@@ -383,9 +450,17 @@ def _measure(field, local_process, warnings, logical):
     """只读一项，并从封闭状态、数值或受限简称重建短答，不保留命令回显。"""
     if field == "core_types":
         return _core_types()
-    if field == "model_id":
-        model = _sysctl(field)
-        if re.fullmatch(r"(?:Mac(?:Book(?:Air|Pro)?|Pro|mini|Studio)?|iMac(?:Pro)?)[1-9]\d?,[1-9]\d?", model):
+    if field in {"model_id", "model_family"}:
+        if field == "model_family" and (family := _machine_name()):
+            return Reading(f"这台电脑的机型是 {family}。", "通用机型 " + family, "completed")
+        model = _sysctl("model_id")
+        if match := re.fullmatch(r"(Mac(?:Book(?:Air|Pro)?|Pro|mini|Studio)?|iMac(?:Pro)?)[1-9][0-9]?,[1-9][0-9]?", model):
+            if field == "model_family":
+                family = {"MacBookAir": "MacBook Air", "MacBookPro": "MacBook Pro", "Macmini": "Mac mini",
+                          "MacPro": "Mac Pro", "MacStudio": "Mac Studio", "iMacPro": "iMac Pro"}.get(match[1], match[1])
+                if family == "Mac":
+                    return Reading(f"通用机型标识符是 {model}，仅凭这个标识还无法确认商品名。", "机型 " + model, "partial")
+                return Reading(f"这台电脑属于 {family} 系列，通用机型标识符是 {model}。", "机型 " + model, "completed")
             return Reading(f"本机的通用机型标识符是 {model}。", "机型 " + model, "completed")
     if field == "active_displays":
         count = _active_displays()
@@ -398,6 +473,8 @@ def _measure(field, local_process, warnings, logical):
             return Reading(f"默认输出音量设置为百分之{level:g}。", f"默认输出音量 {level:g}%", "completed")
     if field == "wifi":
         return _wifi()
+    if field == "wifi_power":
+        return _wifi_power()
     if field == "bluetooth":
         enabled = _bluetooth()
         if type(enabled) is bool:
@@ -472,15 +549,21 @@ def _measure(field, local_process, warnings, logical):
     return None
 
 
-def read_device(field, *, local_process=False, warnings=False, logical=False):
+def read_device(field, *, local_process=False, warnings=False, logical=False, condition=False):
     """未支持的平台、接口不可用或测量不完整时只返回相应的固定提示。"""
     if field not in _MISSING:
         raise ValueError("未知设备字段")
     if platform.system() != "Darwin":
         return Reading("当前平台不支持这项本机读数。", "", "no_answer")
+    health = field == "battery_health" and condition is True
     try:
-        if reading := _measure(field, local_process is True, warnings is True, logical is True):
+        if health:
+            if state := _battery_condition():
+                return state
+            if capacity := _battery_health():
+                return Reading(capacity.answer + "只凭容量无法确认系统的健康提示。", capacity.evidence, "partial")
+        elif reading := _measure(field, local_process is True, warnings is True, logical is True):
             return reading
     except (OSError, AttributeError, ValueError, OverflowError, subprocess.SubprocessError, c.ArgumentError):
         pass
-    return Reading(_MISSING[field], "", "no_answer")
+    return Reading("系统没有返回可核对的电池健康状态。" if health else _MISSING[field], "", "no_answer")

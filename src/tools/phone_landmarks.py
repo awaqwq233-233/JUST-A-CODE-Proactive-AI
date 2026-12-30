@@ -7,7 +7,7 @@ import re
 from .phone_research import _fold, can_relay, safe_query
 
 
-_NAME = r"[一-龥]{2,19}?(?:塔|楼|大厦|山|峰|顶|岭|桥|坝|水库|铁路|公路|隧道|运河|河流|机场|场馆|博物馆|剧院)"
+_NAME = r"[一-龥]{2,19}?(?:塔|楼|大厦|山|峰|顶|岭|桥|坝|水库|铁路|高铁|公路|隧道|运河|河流|机场|场馆|博物馆|剧院)"
 _ASK = re.compile(
     rf"({_NAME})(?:的|是)?(哪(?:一|1)?年建成(?:的)?|何年建成|建成于哪年|有多高|多高|"
     r"(?:总高度?|海拔(?:高度)?|全长|总长度?)(?:是|有|为)?多少(?:公里|千米|米))(?:啊|呢)?")
@@ -66,7 +66,11 @@ class Landmark:
             return -6
         hint = r"建成于?\d{4}年|\d{4}年(?:正式)?建成" if self.field == "建成" else (
             rf"(?:{_LABEL[self.field]})(?:为|达)?{_VALUE}")
-        return (10 * int(key in title) + 16 * int(bool(re.search(hint, re.sub(r"\s", "", preview))))
+        compact = re.sub(r"\s", "", preview)
+        # 只在预览内有完整具名测量短语时加权。零散的地名、附属桥梁和速度等相近单位不加分。
+        measured = (self.field != "建成" and
+                    re.search(rf"(?:^|[,。:、]){key}的?{hint}(?![/每])", _fold(preview[len(title):]).strip()))
+        return (10 * int(key in title) + 16 * int(bool(re.search(hint, compact))) + 20 * int(bool(measured))
                 - 8 * int(bool(re.search(r"攻略|打卡|推荐|排行榜|问答|一日游", title))))
 
     def peak(self, title):

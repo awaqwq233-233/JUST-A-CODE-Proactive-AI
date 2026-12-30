@@ -17,6 +17,7 @@ from .phone_fallback import (brand_hint, product_fallback, product_terms, spoken
 from .phone_interrupt import MAX_HOLD
 from .phone_labels import (CUE, NO_FRAME_CUE, SEARCH_CUE, SEARCH_FAILED, SEARCH_MISS, TARGET_CUE, WEB_FAILED, LabelReading,
                            label_answer, matches_labels, read_labels, valid_evidence)
+from .phone_playback_history import ShortAudioBudget, append_compact
 from .phone_products import BRANDS, matches, product_kind
 from .phone_receipt import _PRIVATE, _sensitive, failure, observation, receipt, valid_cloud_line
 from .phone_recall import NO_RECALL
@@ -27,6 +28,9 @@ from .phone_task_language import draft_query
 
 # 长回复备足 1.28 秒可提前起播，慢包沿用声卡的 150 ms 起播上限。
 PREBUFFER_SAMPLES = 24000 * 1280 // 1000
+# 只压掉异常的数字静音前缀，保留起音前最后 150 毫秒。首个有效样本之后不再触碰节奏。
+_PREROLL = 24000 * 150 // 1000
+_PCM_STEP = 1 / 32768
 # 未听部分包括已经进声卡的余音。每条最多约 8.6 MB 浮点 PCM，已消费部分不再占暂存额度。
 MAX_UNHEARD_SAMPLES = 90 * 24000
 MAX_REPLY_SECONDS = 120
@@ -63,6 +67,12 @@ def _valid_readout(text, question):
     from . import phone_geometry
     if kind in phone_geometry.KINDS:
         return phone_geometry.valid_geometry(kind, text, question)
+    if kind == "indicators":
+        from .phone_indicators import valid_indicator_line
+        return valid_indicator_line(text, question)
+    if kind == "pickup":
+        from .phone_pickup import valid_pickup_line
+        return valid_pickup_line(text, question)
     if kind == "scale":
         from .phone_scale import valid_scale_line
         return valid_scale_line(text, question)
@@ -272,6 +282,8 @@ class CloudReply:
         self.deadline = self.watchdog = self.response_id = None
         self.overlap = self.committed = self.complete = False
         self.response_cancelled = self.superseded = False
+        self.reply_incomplete = self.reply_failed = self.failure_eligible = False
+        self.failure_access = None
         self.stop_targets = frozenset()
         self.guard = PhoneGuard()
         self.visual = self.visual_without_frame = False
@@ -300,9 +312,13 @@ class CloudReply:
             self._bind_search_route()
             if callable(access := getattr(client, "view_validity", None)):
                 self._view_access = access(devices)
+            if callable(access := getattr(client, "voice_validity", None)):
+                self.failure_access = access(devices)
         self.image_withheld = self.image_filtered = False
         self.local_view_only = False
         self.audio = []
+        self._short_audio = ShortAudioBudget()
+        self._positive = self._negative = self._long_silence = False
         self.samples = 0
         self.last_audio = self.response_limit = 0.
         self.truncated = False
@@ -344,6 +360,7 @@ class CloudReply:
             self.check.cancel()
         self.frame = self.brand_frame = self.notice = self.pending_narration = self.detail_audio = None
         self.readout_frame = self.readout_line = self._readout_gate = self._view_access = None
+        self.failure_access = None
         self._detail_until = 0.
         self.label_evidence = self.recall_question = ""
         self.table_frame = None
@@ -573,6 +590,50 @@ class CloudReply:
                 and not self.calculation and not self.visual_without_frame and self.brand_frame is None
                 and not self.check and (self.guard.topic != "count" or count_ready) and not self.overflow)
 
+    def ordinary_answer(self, bound, numeric):
+        """只有已绑定的原生普通问答才可使用通用失声处理。算式、视觉、控制与任务各走原通路。"""
+        return (bound and not numeric and not self.visual and not self.recalling
+                and not self.guard.manual and self.streaming_reply)
+
+    @property
+    def missing_answer(self):
+        """只认已终结的普通主答。正在等待、已有补句、主动撤销与另有超限告警的回答不能重报。"""
+        return (self.complete and self.guard.cloud_reply and not self.truncated and not self.overflow
+                and not self.reply_failed and not self.cancelled() and (self.reply_incomplete or not self.audible))
+
+    def confirm_ordinary(self):
+        """转写迟到也按相同的开头判定。仅在确认属于普通问答后处理这份最多十二秒的暂存。"""
+        self.guard.cloud_reply = True
+        if self.audio:
+            pcm = self.audio[0] if len(self.audio) == 1 else np.concatenate(self.audio)
+            self.audio.clear()
+            self.samples = 0
+            pcm = self._ordinary_head(pcm)
+            self.audio.append(pcm)
+            self.samples = len(pcm)
+
+    def _ordinary_head(self, pcm):
+        """保留极弱的起伏波形。仅裁首次发声前超过预缓冲时长的全零或一位量化噪声。"""
+        low, high = float(pcm.min()), float(pcm.max())
+        if not (self._positive or self._negative):
+            silent = max(high, -low) <= _PCM_STEP
+            if self._long_silence and silent:
+                return None
+            if self._long_silence or self.samples + len(pcm) > PREBUFFER_SAMPLES:
+                first = len(pcm) if silent else int(np.argmax(np.abs(pcm) > _PCM_STEP))
+                if self._long_silence or self.samples + first > PREBUFFER_SAMPLES:
+                    self._long_silence = True
+                    keep = max(0, _PREROLL - first)
+                    self.audio = [np.concatenate(self.audio)[-keep:].copy()] if keep else []
+                    self.samples = keep
+                    if first > _PREROLL:
+                        pcm = pcm[first - _PREROLL:].copy()
+        self._positive |= high > _PCM_STEP
+        self._negative |= low < -_PCM_STEP
+        # 原有视觉、工具及续接上文证据阈值不变。这里仅决定是否保留普通主答的弱声音频。
+        self.audible = max(high, -low) > .001 or self._positive and self._negative
+        return pcm
+
     def _stage_stream(self, pcm):
         """按样本总量限制暂存。相邻小包分级合并，单个短包仍可立即播放，满额后不再拼接后续片段。"""
         total = self.guard.submitted + self.samples
@@ -587,34 +648,31 @@ class CloudReply:
             # 插话先于首块交付时，余音还没有 submitted 游标；有实际样本才保护到断点的最长期限。
             self.guard.protect(seconds=MAX_HOLD, visual=self.guard.visual)
         self.samples += len(pcm)
-        self._append_compact(pcm)
+        append_compact(self.audio, pcm)
         return cut
 
-    def _append_compact(self, pcm):
-        """从尾向前分级合并，每块都比下一块大两倍以上，避免小包占满对象队列或反复复制整段。"""
-        while self.audio and len(self.audio[-1]) <= 2 * len(pcm):
-            pcm = np.concatenate((self.audio.pop(), pcm))
-        self.audio.append(pcm)
-
     def stage(self, pcm):
-        """精确核验仍按原有时长和包数整句暂存。普通长答只在需要封口时返回真。"""
+        """手机待转写和待核验的短答共用一个十二秒预算。普通长答只在需要封口时返回真。"""
         self.last_audio = time.monotonic()
-        if self.client.phone_usb and not self.audible:
+        if self.guard.cloud_reply and not self.audible:
+            pcm = self._ordinary_head(pcm)
+            if pcm is None:
+                return False
+        elif self.client.phone_usb and not self.audible:
             self.audible = bool(np.abs(pcm).max() > .001)
         if self.streaming_reply:
             return self._stage_stream(pcm)
-        self.samples += len(pcm)
         short = self.waiting or self.fields or self.handles_task
         limit, packets = (12, 128) if short else (30, 384)
-        compact = (not self.waiting and self.committed and self.fields == ("model",)
-                   and self.guard.product_question is not None and not self.handles_task)
-        if self.overflow or self.samples > limit * 24000 or (not compact and len(self.audio) >= packets):
+        compact = self.client.phone_usb and short
+        if (self.overflow or self.samples + len(pcm) > limit * 24000
+                or (not self._short_audio.accept(self.samples, pcm) if compact else len(self.audio) >= packets)):
             self.overflow = True
             self.audio.clear()
             return False
+        self.samples += len(pcm)
         if compact:
-            # 同图附答仍限十二秒。只消除供应商切包粒度对已确认复合问题的影响。
-            self._append_compact(pcm)
+            append_compact(self.audio, pcm)
         else:
             self.audio.append(pcm)
         return False
@@ -743,7 +801,8 @@ class CloudReply:
         if not self.waiting and self.pending_text:
             self.client.deliver_text(self.pending_text)
             self.pending_text = ""
-        if self.audio:
+        # 先到的静音留在原有总样本预算内。出现有效声音再按原位置整批放出，纯静音不能冒充回答。
+        if self.audio and (self.audible or not self.guard.cloud_reply):
             pcm = self.audio[0] if len(self.audio) == 1 else np.concatenate(self.audio)
             self.audio.clear()
             self.samples = 0
@@ -772,7 +831,7 @@ class CloudReply:
                 self.client.callbacks.on_task_event("reply_audio_failed", {"code": "calculation_voice_missing"})
             elif name in ("phone_label_evidence", "phone_work_reply", "phone_work_report"):
                 self.client.callbacks.on_task_event("reply_audio_failed", {"code": "evidence_voice_missing"})
-            else:
+            elif name != "phone_reply_notice":
                 self.client.callbacks.on_task_event("visual_unclear", {})
         else:
             self.devices.enqueue_complete_reply(pcm, marker)
@@ -811,7 +870,8 @@ class CloudReply:
             self.label_evidence = observation(line)
             self.caption_invalid = True
             self._discard_primary()
-        self.deliver_notice(*notice)
+        # 失声已有专门事件，保留原本可读的字幕，不把提示当作答案或再次报告同一错误。
+        self.deliver_notice(*notice, caption=notice[2] != "phone_reply_notice")
 
     def _offer_parts(self, text):
         """只拆出主回复末尾明确指向同一断点的续问，正文和问句采用同一条校验规则。"""

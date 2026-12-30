@@ -5,6 +5,7 @@ import unicodedata
 
 from .phone_measures import spoken_integer as _number, spoken_reading, spoken_report
 from .phone_machine import EXTRA, corrected_metric, local_source, metric
+from .phone_status_phrase import phrase, private_context, private_device_reply
 
 # 前后都可以说“帮我看看”。逐段剥离固定成分，不从句中任意抽取主题。
 _COURTESY = re.compile(
@@ -104,6 +105,8 @@ _PROCESSOR_NAME = r"(?:cpu|芯片|处理器|中央处理器)"
 _DISPLAY = r"(?:(?:外置|外接|外部|额外)(?:的)?(?:显示器|屏幕|屏)|第二块屏幕)"
 _CORES = r"(?:(?:物理|逻辑)?(?:cpu|处理器)?(?:物理|逻辑)?(?:核心|核)(?:数量|数目|数)?)"
 _DETAILS = {
+    "wifi_power": re.compile(r"(?:wi-?fi|无线网(?:络)?|无线局域网)的?(?:电源)?开关的?状态"),
+    "model_family": re.compile(r"通用机型名称"),
     "chip": re.compile(
         rf"(?:用的?|装的|搭载的?|配的|使用的?)?(?:是|有)?(?:什么|哪一?[个颗款种代]|啥)(?:型号的?)?{_PROCESSOR_NAME}|"
         rf"{_PROCESSOR_NAME}的?(?:具体|实际)?(?:型号|名称|型号名称)?(?:是|叫)?(?:什么|哪一?[个颗款种代]|啥)(?:型号)?|"
@@ -164,7 +167,8 @@ _DETAILS = {
 }
 DEVICE_FIELDS = frozenset(_DETAILS) | frozenset(EXTRA) | {"process_cpu"}
 PROCESS_FIELDS = frozenset({"process_cpu", "process_memory"})
-_HOST_ONLY = frozenset({"chip", "cpu_cores", "muted", "external_display", "battery_health", "process_count"}) | frozenset(EXTRA)
+_HOST_ONLY = frozenset({"chip", "cpu_cores", "muted", "external_display", "battery_health", "process_count",
+                        "wifi_power", "model_family"}) | frozenset(EXTRA)
 _BATTERY_SOURCE = r"(?:正在|在)?(?:使用|用|靠)?电池(?:供电)?"
 _EXTERNAL_SOURCE = r"(?:在|靠|用)?(?:接着|接了|接的?|接上了?|插着|连着)?(?:外接)?(?:充电器|电源)(?:供电)?"
 _POWER_CHOICE = re.compile(
@@ -386,6 +390,8 @@ def _one(key):
         text = re.sub(r"^(?:里面?|上面?)的?(?=有多少|还剩多少|多少|几[个]?g)", "", text)
     if more := _detail(key, text, owner, asked, present):
         return more
+    if owner and asked and re.search(_HOST, key) and text == "内置硬盘总容量":
+        return ("disk",)
     if re.fullmatch(rf"(?:自从|从|自)?(?:这回|本次|此次|这次|上次|上回)?(?:开机|启动)(?:到现在|至今|以来)"
                     rf"(?:{_HOST})?(?:已经|一共|共|一直)?(?:开|跑|运行|工作)(?:了|有)?(?:多久|多长时间)", text):
         return ("boot",)
@@ -559,7 +565,8 @@ def device_context(query):
         return False
     compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", query)).casefold()
     key = re.sub(r"[，,。？！!?、：:]+", "", compact.replace("、", "和"))
-    if _PRIVATE.search(key) or spoken_report(query):
+    if (_PRIVATE.search(key) or private_context(key) or spoken_report(query) or phrase(query)
+            or private_device_reply(query)):
         return True
     # 局部改写不能给本机测量附加公网权限。保留城市时差与通用知识检索。
     if _LEARNING.search(key):

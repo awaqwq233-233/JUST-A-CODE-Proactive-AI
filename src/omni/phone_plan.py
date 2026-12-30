@@ -166,13 +166,16 @@ def _memory_kind(text, key):
     if not re.search(r"记住|记一下|记着|记到记忆|记得|记忆|忘记|忘掉|更正我的|我叫什么|"
                      r"(?:之前|上次)我说我|我(?:之前|上次|先前)(?:让|请)你记下的", key):
         return ""
-    if re.search(r"(?:全部|所有|一切).{0,3}记忆|都忘(?:记|掉)", key):
+    if re.search(r"(?:全部|所有|一切).{0,3}记忆|都忘(?:记|掉)|记忆(?:卡片?|方法|训练|力|技巧)", key):
         return ""
     from src.memory.longterm.extraction import intent
     kind = intent(text)
     if kind == "recall" and re.search(r"我(?:想|打算|需要|准备|要|得|打算先|打算自己|自己|想自己)?"
                                        r"(?:先|再|也|顺便)?记(?:一?下|住|着)", key):
         # “我想记一下数”说明用户的目的，不能因后面的问号读取私有记忆。
+        return ""
+    if (kind == "recall" and re.match(r"^(?:嗯|哎|对了|那个)?我(?:还|明明|好像)?记得", key)
+            and not re.search(r"你(?:还|是否|也)?(?:记不记得|记得|记住了)|(?:替|帮|给)我(?:想想|回忆|查查)我", key)):
         return ""
     if kind == "recall" and not re.search(r"我(?:的|叫|姓|是|喜欢|想|不|爱|喝|说|用|要|平时|比较|偏|之前)|"
                                          r"你还记得.{2,}|记忆|偏好|称呼|上次我|之前我|以前我", key):
@@ -230,8 +233,9 @@ def _visual_part(text):
         if visual_turn(before) or _VISUAL.search(before):
             return before, ()
     key = visual_key(text)
-    if re.search("型号|机型|哪一?款|同款", key) and _VISUAL.search(key):
-        return "这是什么型号", ("model",)
+    # 任务正文中的“型号”也可能是列名或例句。只有用户说出的整句或前面完整子问才可申请查图。
+    if _VISUAL.search(key) and (fields := label_fields(text)):
+        return text, fields
     if _VISUAL.search(key):
         if re.search("材质|材料", key):
             return "眼前的物品看起来是什么材质", ()
@@ -453,6 +457,8 @@ def plan_turn(text, prior=""):
         return None
     if is_printed_question(text):
         return None
+    if re.search(r"(?:存|拷贝|移|放|转移|保存|另存)(?:到|入|进|在)(?:我的?)?(?:私密|私人|个人)(?:目录|文件夹|空间|相册|磁盘)", key):
+        return clarification(text, "我无法操作私人目录，这次没有查图或保存文件。")
     if (quoted_product_request(text) and not _NEGATIVE.search(key) and not _COMMAND.search(key)
             and not _LOOKUP.search(key) and required_files(text)):
         from .phone_receipt import competing_objects, public_observation
@@ -470,6 +476,9 @@ def plan_turn(text, prior=""):
         return plan_turn(forecast)
     if reported_speech(text):
         return None
+    from src.tools.phone_status_phrase import private_device_reply
+    if reply := private_device_reply(text):
+        return clarification(text, reply)
     # 普通“复述”不能调用工具，只允许指向已播报后台结果的完整问句。
     from .phone_task_language import report_request
     if (request := report_request(text)).action:
@@ -548,7 +557,16 @@ def plan_turn(text, prior=""):
         guard_key = re.sub(r"转到(?=(?:背|正|侧|另一)面给你看)", "转向", guard_key)
         guard_key = re.sub(r"^(我(?:已经|刚刚?|现在)?把[一-鿿]{1,12}?)转到"
                            r"(?=(?:背|正|侧|另一)面了(?:你|请|帮我|替我|给我|麻烦))", r"\1转向", guard_key)
-    if _COMMAND.search(guard_key) or re.search(r"运行(?!测试|状态|情况|内存|了?(?:多久|多长时间))|脚本|shell|终端|发邮件|发消息|发微信|转给|发布到|"
+    if "转给" in guard_key:
+        from .phone_item_intent import shown_object
+        if shown_object(guard_key) and label_fields(original):
+            guard_key = guard_key.replace("转给你看", "朝向镜头", 1)
+    if "中转出去" in guard_key:
+        # “中转出去玩”是在描述行程。只在完整原话已通过预报检查时消除词界歧义。
+        from src.tools.phone_weather import weather_request
+        if weather_request(text):
+            guard_key = re.sub(r"中转出去(?=玩|逛|走)", "转机出去", guard_key)
+    if _COMMAND.search(guard_key) or "转给" in guard_key or re.search(r"运行(?!测试|状态|情况|内存|了?(?:多久|多长时间))|脚本|shell|终端|发邮件|发消息|发微信|发布到|"
                                         r"(?:然后|之后|后|再|并且|顺便|同时|和)(?:帮我|给我)?(?:打开|启动|操作|点击|发送|输入|执行它|执行指令|照着做)", key):
         return clarification(text, "这条指令超出了语音工具的范围，没有执行。")
     memory_text = memory_directive(text) or re.sub(
@@ -560,7 +578,7 @@ def plan_turn(text, prior=""):
     from .task_pipeline import route_instruction
     from src.brain.agent.weather_document import phone_document_query
     from src.tools.phone_weather import (
-        clarify_weather_region, forecast_choices, unclear_period, weather_request,
+        clarify_weather_conditions, clarify_weather_region, forecast_choices, unclear_period, weather_request,
     )
     command, action = local_command(text)
     if command:
@@ -629,6 +647,8 @@ def plan_turn(text, prior=""):
         return combined
     forecast = weather_request(text)
     if not forecast and not produces and (prompt := clarify_weather_region(text)):
+        return clarification(text, prompt)
+    if not forecast and not produces and (prompt := clarify_weather_conditions(text)):
         return clarification(text, prompt)
     if not forecast and not produces and unclear_period(text):
         return clarification(text, "想查哪一天，从几点到几点的天气？跨夜可以说今晚到明早。")

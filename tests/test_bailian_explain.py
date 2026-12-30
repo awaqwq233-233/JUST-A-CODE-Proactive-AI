@@ -306,13 +306,15 @@ def test_deduplicate_spoken_resume_only_for_the_same_subject(phrase, inline):
 
 @pytest.mark.parametrize("mode,elapsed,played", [
     ("complete", 70, 70), ("cancel", 5, 4), ("stall", 48, 0), ("midstall", 50, 46),
-    ("suspended", 1, 0), ("unbound", 48, 48), ("silence", 48, 48),
+    ("suspended", 1, 0), ("unbound", 48, 48), ("silence", 1, 0),
 ])
 def test_rotation_only_extends_a_confirmed_reply_with_speaker_progress(monkeypatch, mode, elapsed, played):
     """关采集后的正常轮换要保住已确认的长答尾句，停止、挂起与无进展时不能拖慢重连。"""
     async def run():
         """各轮推进一秒回调，使用真实 stream 退出逻辑，不连接设备或服务。"""
         session, clock = dialogue()
+        if mode == "silence":
+            session.callbacks.on_task_event = Mock()
         if mode == "unbound":
             await session._speech_started({"item_id": "long"})
             session._committed({"item_id": "long"})
@@ -326,6 +328,11 @@ def test_rotation_only_extends_a_confirmed_reply_with_speaker_progress(monkeypat
         for _ in range(35):
             chunk(session, "long", 0 if mode == "silence" else 8192, 48000)
         finish(session, "long")
+        if mode == "silence":
+            # 全静音曾被当作 70 秒已提交回答，轮换耗完 48 秒。失声只报一次，不排队静音。
+            session.callbacks.on_task_event.assert_called_once_with(
+                "reply_audio_failed", {"code": "response_audio_missing"})
+            assert not old.guard.submitted and session.devices.playback.empty()
         if mode == "suspended":
             await interject(session, "side")
             assert old.guard.suspended

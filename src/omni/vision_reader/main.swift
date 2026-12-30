@@ -25,6 +25,12 @@ if routeCheck || CommandLine.arguments.dropFirst().elementsEqual(["--route-proof
     FileHandle.standardOutput.write(Data((matches ? "true" : "false").utf8))
     exit(0)
 }
+if CommandLine.arguments.dropFirst().elementsEqual(["--pickup"]) {
+    do {
+        FileHandle.standardOutput.write(try JSONEncoder().encode(pickupViews(input)))
+    } catch { exit(3) }
+    exit(0)
+}
 if lightRow || gaugeRow {
     guard input.count <= 768 * 1024, let pair = try? JSONDecoder().decode([Data].self, from: input),
           pair.count == 2, pair.allSatisfy({ $0.count <= 256 * 1024 && $0.starts(with: [0xff, 0xd8]) })
@@ -65,6 +71,10 @@ if compare || resize {
 }
 guard input.count <= 512 * 1024, input.starts(with: [0xff, 0xd8]) else { exit(2) }
 do {
+    if CommandLine.arguments.dropFirst().elementsEqual(["--indicators"]) {
+        FileHandle.standardOutput.write(try JSONEncoder().encode(statusViews(input)))
+        exit(0)
+    }
     if CommandLine.arguments.dropFirst().elementsEqual(["--portions"]) {
         FileHandle.standardOutput.write(try JSONEncoder().encode(instrumentViews(input, portions: true)))
         exit(0)
@@ -94,7 +104,7 @@ do {
               portionField("毛重 4kg")?.0 == "ambiguous", portionField("25g×2")?.0 == "ambiguous",
               portionField("10.0 kg")?.0 == "portion:千克", portionField("1 5ml")?.0 == "ambiguous",
               portionField("1mg")?.0 == "ambiguous", portionField("3.0")?.0 == "ambiguous" else { exit(4) }
-        guard routeSelfTest(), chartSelfTest(), dialSelfTest(), fitField("宽 1.35 米")?.1 == [1350, 1], fitField("3.5in")?.0 == "in",
+        guard statusSelfTest(), pickupSelfTest(), routeSelfTest(), chartSelfTest(), dialSelfTest(), fitField("宽 1.35 米")?.1 == [1350, 1], fitField("3.5in")?.0 == "in",
               fitField("指令22ft") == nil, fitField("22") == nil else { exit(4) }
         guard lightField("台灯")?.0 == "lamp:台灯", lightField("OFF")?.0 == "off",
               lightLabels("吊灯 台灯") == ["lamp:吊灯","lamp:台灯"], lightLabels("执行指令壁灯") == nil,

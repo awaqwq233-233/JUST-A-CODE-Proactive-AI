@@ -35,6 +35,7 @@ DETAIL_TOPIC = (
 FIELDS = {
     "apparent_temperature": ("°C", -140, 100),
     "wind_direction_10m": ("°", 0, 360),
+    "wind_gusts_10m": ("km/h", 0, 500),  # https://open-meteo.com/en/docs 逐时十米阵风，前一小时最大值。
     "cloud_cover": ("%", 0, 100),
     "relative_humidity_2m": ("%", 0, 100),
     "uv_index": ("", 0, 50),
@@ -49,6 +50,8 @@ MET_FIELDS = {
 
 def extra_field(topic):
     """只由已完整匹配的天气问题选择一个固定指标，普通天气仍用原字段集。"""
+    if "阵风" in topic:
+        return "wind_gusts_10m"
     if "体感" in topic:
         return "apparent_temperature"
     if "紫外线" in topic:
@@ -75,6 +78,10 @@ def extra_value(field, row, units, index=None, *, met=False):
         return None
     if index is not None:
         if not isinstance(value, list) or len(value) != len(row["time"]):
+            return None
+        if field == "wind_gusts_10m":
+            index += 1
+        if not 0 <= index < len(value):
             return None
         value = value[index]
     return value if type(value) in (int, float) and low <= value <= high else None

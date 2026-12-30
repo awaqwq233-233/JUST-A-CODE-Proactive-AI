@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import re
 
 from .phone_public import venue_query
+from .phone_sports import team_subject
 from .phone_weather import unclear_period, weather_request
 from .search_query import normalized_query, weather_query
 
@@ -79,7 +80,9 @@ def public_query_guard(query):
     if not isinstance(query, str) or not 2 <= len(query) <= 200:
         return False
     key = re.sub(r"\s+", "", normalized_query(query))
-    return bool(key and not (_DENIED.search(key) or _PRIVATE.search(key) or _EXTRA.search(key)))
+    # “同时上场”描述比赛时刻。只有整个问题都匹配公开赛制，才不把“同时”当成另一条指令。
+    return bool(key and not _DENIED.search(key) and not _PRIVATE.search(key)
+                and (not _EXTRA.search(key) or team_subject(query)))
 
 
 def _implicit(text):

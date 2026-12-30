@@ -6,6 +6,7 @@ import re
 from zoneinfo import ZoneInfo
 
 from . import phone_weather as weather
+from .phone_measures import ZONE_CLAUSE
 from .phone_readings import percentage_limit
 from .phone_status import Sample
 from .search_query import normalized_query
@@ -48,6 +49,8 @@ _STATUS = {
     "core_types": "本机性能核和能效核各有几个", "model_id": "本机机型标识符是什么",
     "wifi": "本机连着无线网吗", "bluetooth": "本机蓝牙开没开",
     "battery_elapsed": "电脑拔掉电源后用了多久",
+    "wifi_power": "查一下本机无线网络电源开关状态", "model_family": "查一下本机通用机型名称",
+    "brightness": "本机内建屏幕亮度是多少",
 }
 _SUBJECT = {
     "cpu": "cpu", "处理器": "cpu", "内存": "memory", "运行内存": "memory", "ram": "memory",
@@ -135,6 +138,13 @@ def status_context(fields, text, sample, now):
             question = "本机内存用了多少"
         elif "空闲" in text:
             question = "查看本机空闲内存"
+    # 限定口径优先于同类默认项。容量、提示状态与时区偏移都没有可用于比较的连续采样。
+    if field == "time" and "时区" in text:
+        question, sample = "查一下" + ZONE_CLAUSE, None
+    if field == "disk" and "内置硬盘总容量" in text:
+        question, sample = "查一下本机内置硬盘总容量", None
+    if field == "battery_health" and "正常" in text:
+        question, sample = "查一下本机电池健康状态正常吗", None
     return Recent(now + 45, question, field=field, sample=sample) if question else None
 
 

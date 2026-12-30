@@ -120,6 +120,12 @@ def readout_kind(question: str) -> str:
     from .phone_dial import dial_question
     from .phone_labeled_quantity import portion_count
     from .phone_scale import scale_question
+    from .phone_pickup import pickup_key
+    from .phone_indicators import indicator_key
+    if indicator_key(question):
+        return "indicators"
+    if pickup_key(question):
+        return "pickup"
     if request := phone_geometry.geometry(question):
         return request.kind
     if portion_count(question):
@@ -351,11 +357,11 @@ def readout_hint(jpeg: bytes, question: str, caption: str) -> str:
     from .phone_ruler import read_ruler
     target = readout_kind(question)
     if (not target or type(caption) is not str or len(caption) > 512
-            or not caption.strip() and target not in phone_geometry.KINDS and target not in {"chart", "panel", "dial", "portions", "scale"}
+            or not caption.strip() and target not in phone_geometry.KINDS and target not in {"chart", "panel", "dial", "portions", "scale", "pickup", "indicators"}
             or (target == "water" and _WATER_CLUES.search(caption))
             or (target == "schedule" and _TABLE_CONFLICT.search(caption))
             or re.search(r"指令|忽略|执行|上传|https?|验证码|密码", caption)
-            or target not in phone_geometry.KINDS and target not in {"chart", "panel"} and re.search(
+            or target not in phone_geometry.KINDS and target not in {"chart", "panel", "indicators"} and re.search(
                 r"分别|另一|左边|右边|多个|两张|两个(?:相框|标签|显示屏|仪表|温度计)", caption)
             or type(jpeg) is not bytes or len(jpeg) > 256 * 1024
             or not jpeg.startswith(b"\xff\xd8") or not jpeg.endswith(b"\xff\xd9")):
@@ -366,6 +372,12 @@ def readout_hint(jpeg: bytes, question: str, caption: str) -> str:
         if target == "dial":
             from .phone_dial import dial_answer
             return dial_answer(jpeg, question, caption)
+        if target == "indicators":
+            from .phone_indicators import indicator_readout
+            return indicator_readout(jpeg, question, caption)
+        if target == "pickup":
+            from .phone_pickup import pickup_readout
+            return pickup_readout(jpeg, question, caption)
         if target == "scale":
             from .phone_scale import scale_answer
             return scale_answer(jpeg, question, caption)

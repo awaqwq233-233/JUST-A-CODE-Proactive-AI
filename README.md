@@ -50,7 +50,7 @@ python3.11 new_computer_download/setup_new_computer.py --only gateway
 
 **macOS 26 及以上默认使用 SwiftUI 和 AppKit 原生工作台。** 安装器用本机 macOS 26 或更新 SDK 编译并签名，模型滑块和操作按钮使用 Apple Liquid Glass。已有安装沿用原启动命令，首次启动时自动构建。较早系统或本机编译失败时保留 Qt 界面。[原生界面、检查与兼容模式](docs/INSTALL.md#mac-workbench)
 
-使用 MIX 2S 时，从仓库根目录执行[手机安装](docs/INSTALL.md#phone-usb)。**已有本地后端的机器先做[补丁升级](#upgrade-phone)，再安装手机组件。**安装器验证 USB 桥接、Vision 和查图浏览器，首次最多另下载约 600 MB 的 SigLIP 2、SenseVoiceSmall 和 BGE 编码器。已有校验通过的 BGE 文件时可离线复用。在 Mac 上用随附的公开示例和合成语料拟合小型口语分类器，不读个人记忆或录音。已配置本地后端时还会准备同一参考音的数字和常用提示。只用云端声音可加 `--skip-phone-voice`，仍可在 Mac 比对图片。
+使用 MIX 2S 时，从仓库根目录执行[手机安装](docs/INSTALL.md#phone-usb)。**已有本地后端的机器先做[补丁升级](#upgrade-phone)，再安装手机组件。**安装器验证 USB 桥接、Vision 和查图浏览器，首次最多另下载约 600 MB 的 SigLIP 2、SenseVoiceSmall 和 BGE 编码器。已有校验通过的 BGE 文件时可离线复用。Mac 用随附的公开示例和合成语料拟合话题和词元分类器，帮助分清用户正在展示的物品、所问的型号和被转述的请求。更新手机组件时会一并生成新参数，不读个人记忆或录音。已配置本地后端时还会准备同一参考音的数字和常用提示。只用云端声音可加 `--skip-phone-voice`，仍可在 Mac 比对图片。
 
 ```bash
 python3.11 new_computer_download/setup_new_computer.py --only phone

@@ -12,7 +12,8 @@ from .phone_fallback import line_brand_hint, valid_brand_hint, valid_hint
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_DIR = Path(__file__).with_name("vision_reader")
-SOURCES = ("Photo.swift", "Instrument.swift", "Schedule.swift", "Chart.swift", "Panel.swift", "Route.swift", "main.swift")
+SOURCES = ("Photo.swift", "Instrument.swift", "Schedule.swift", "Pickup.swift", "Status.swift", "Chart.swift",
+           "Panel.swift", "Route.swift", "main.swift")
 CUE = "这张图里，我还没分辨出你问的细节。"
 TARGET_CUE = "请把要查的那一件放在画面中央，再问一次。"
 NO_FRAME_CUE = "没收到画面，请再问一次。"

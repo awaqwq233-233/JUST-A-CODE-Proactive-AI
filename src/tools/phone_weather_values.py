@@ -193,13 +193,17 @@ def _day_rain(slots, report, readings):
 
 def _hour_list(hours):
     """把相邻的整点合并，清楚区分最后一个样本和连续时段的结束边界。"""
+    def clock(hour):
+        """次日钟点不能读成二十四点以后的数字。"""
+        return ("次日" if hour >= 24 else "") + f"{hour % 24}点"
+
     spans = []
     for hour in hours:
         if spans and spans[-1][1] + 1 == hour:
             spans[-1][1] = hour
         else:
             spans.append([hour, hour])
-    return "、".join(f"{start}点" if start == end else f"{start}点至{end}点" for start, end in spans)
+    return "、".join(clock(start) if start == end else clock(start) + "至" + clock(end) for start, end in spans)
 
 
 def _aggregate(slots, readings, partial):
@@ -317,6 +321,9 @@ def measured_answer(slots, reports):
 
     if slots.calculation == "sky":
         return _sky(slots, reports)
+    if slots.calculation == "window":
+        from .phone_weather_windows import window_answer
+        return window_answer(slots, reports[0])
     if slots.calculation in {"samples", "aggregate"}:
         return _sampled(slots, reports[0])
     if slots.calculation == "difference":

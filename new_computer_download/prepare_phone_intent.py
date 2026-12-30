@@ -72,6 +72,73 @@ def train(folder, spec):
     return quantized.astype("<i2").tobytes()
 
 
+def role_samples(entry):
+    """校验全量自编片段和顺序。脚本不接收外部语料、转写、记忆或用户数据路径。"""
+    from new_computer_download.phone_role_corpus import phrases
+    rows = list(phrases())
+    raw = json.dumps(rows, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if digest(raw) != entry["synthetic_sha256"]:
+        raise ValueError("口语片段语料与锁不一致")
+    return rows
+
+
+def train_roles(folder, spec):
+    """按批累积词元岭回归的正规方程。冻结原编码器与整句话题参数，不保留训练特征。"""
+    import numpy as np
+    from src.omni.dialogue import visual_key
+    from src.omni.phone_roles import ROLES, tokens
+    from src.omni.phone_semantic import Encoder, WIDTH, SCALE
+
+    rows = role_samples(spec["roles"])
+    encoder = Encoder(folder)
+    gram = np.zeros((WIDTH + 1, WIDTH + 1), dtype=np.float64)
+    right = np.zeros((WIDTH + 1, len(ROLES)), dtype=np.float64)
+    features, labels = [], []
+
+    def accumulate():
+        """只在小批量内拼接向量。加常数列允许每类截距独立，末列不加正则。"""
+        x = np.concatenate(features)
+        y = np.eye(len(ROLES))[labels]
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            gram[:] += x.T @ x
+            right[:] += x.T @ y
+        features.clear()
+        labels.clear()
+
+    for index, row in enumerate(rows):
+        parts = [(tag, visual_key(value)) for tag, value in row]
+        key = "".join(word for _, word in parts)
+        if len(key) < 5:
+            continue
+        truth = [ROLES.index(tag) for tag, word in parts for _ in word]
+        encoded, offsets = encoder.encode(key)
+        values, spans = tokens(encoded[0], offsets, len(key))
+        features.append(np.column_stack((values, np.ones(len(spans)))))
+        labels.extend(truth[start] for start, _ in spans)
+        if index % 256 == 0:
+            accumulate()
+    if features:
+        accumulate()
+    gram[:-1, :-1] += np.eye(WIDTH) * 3
+    if not np.isfinite(gram).all() or not np.isfinite(right).all():
+        raise ValueError("口语片段特征矩阵含异常数值")
+    matrix = np.linalg.solve(gram, right)
+    error = np.max(np.abs(np.einsum("ij,jk->ik", gram, matrix) - right))
+    quantized = np.rint(matrix * SCALE)
+    if not np.isfinite(error) or error > 1e-7 or np.max(np.abs(quantized)) > 32767:
+        raise ValueError("口语片段拟合未通过残差或定长检查")
+    return quantized.astype("<i2").tobytes()
+
+
+def _write_parameters(path, raw):
+    """所有待更新参数都核验通过后，用同目录内的私有临时文件原子替换每一份。"""
+    with tempfile.TemporaryDirectory(dir=path.parent) as temp:
+        scratch = Path(temp) / path.name
+        scratch.write_bytes(raw)
+        scratch.chmod(0o600)
+        os.replace(scratch, path)
+
+
 def prepare(folder, spec):
     """核验固定编码器后才训练，参数必须与发布摘要一致才能原子替换。"""
     from new_computer_download.prepare_phone_models import verified
@@ -82,20 +149,22 @@ def prepare(folder, spec):
     for filename in ("tokenizer.json", "model_int8.onnx"):
         if not verified(folder / filename, spec["files"][filename]):
             raise ValueError("本机语义编码器未通过校验")
-    path = folder / "intent.i16"
-    entry = spec["files"][path.name]
-    if verified(path, entry):
-        return
-    if path.is_symlink():
-        raise ValueError("手机意图参数不能是软链接")
-    raw = train(folder, spec)
-    if len(raw) != entry["bytes"] or digest(raw) != entry["sha256"]:
-        raise ValueError("语义分类参数未复现。请核对系统、Python 3.11、NumPy 和 ONNX Runtime 版本。")
-    with tempfile.TemporaryDirectory(dir=folder) as temp:
-        scratch = Path(temp) / path.name
-        scratch.write_bytes(raw)
-        scratch.chmod(0o600)
-        os.replace(scratch, path)
+    from src.omni.phone_roles import FILENAME
+    outputs = [("intent.i16", spec["files"]["intent.i16"], train)]
+    if "roles" in spec:
+        outputs.append((FILENAME, spec["roles"], train_roles))
+    pending = []
+    for filename, entry, fit in outputs:
+        path = folder / filename
+        if path.is_symlink():
+            raise ValueError("手机意图参数不能是软链接")
+        if not verified(path, entry):
+            raw = fit(folder, spec)
+            if len(raw) != entry["bytes"] or digest(raw) != entry["sha256"]:
+                raise ValueError("语义分类参数未复现。请核对系统、Python 3.11、NumPy 和 ONNX Runtime 版本。")
+            pending.append((path, raw))
+    for path, raw in pending:
+        _write_parameters(path, raw)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ import numpy as np
 
 from .dialogue import incomplete_transcript, visual_key
 from .phone_models import cpu_session, model_files
+from . import phone_roles
 
 
 TOPICS = ("model", "brand", "view", "abstain", "ordinary", "task", "device", "weather")
@@ -50,6 +51,7 @@ class Proposal:
     topic: str
     margin: float
     abstain: float
+    references: phone_roles.References | None = field(default=None, repr=False)
 
 
 class Encoder:
@@ -62,15 +64,20 @@ class Encoder:
         self.session = cpu_session(folder / "model_int8.onnx", threads=2)
         self.inputs = tuple(item.name for item in self.session.get_inputs())
 
-    def features(self, text):
-        """CLS 按句归一化，与领域标志拼接。截断或非正常输出没有分类结果。"""
-        key = visual_key(text)
+    def encode(self, key):
+        """本轮只前向计算一次。返回特征和词元对原文的偏移，不把话轮写入实例。"""
         sentence = self.tokenizer.encode(key)
         if sentence.overflowing or not 3 <= len(sentence.ids) <= 128:
             raise ValueError("口语句子长度不适用")
         values = dict(input_ids=sentence.ids, attention_mask=sentence.attention_mask, token_type_ids=sentence.type_ids)
         feeds = {name: np.asarray([values[name]], dtype=np.int64) for name in self.inputs}
         out = self.session.run(None, feeds)[0]
+        return out, sentence.offsets
+
+    def features(self, text, *, encoded=None):
+        """CLS 按句归一化，与领域标志拼接。截断或非正常输出没有分类结果。"""
+        key = visual_key(text)
+        out = self.encode(key)[0] if encoded is None else encoded
         vector = out[0, 0] if out.ndim == 3 else out[0]
         norm = np.linalg.norm(vector)
         if vector.shape != (WIDTH,) or not np.isfinite(norm) or norm < 1e-7:
@@ -90,10 +97,19 @@ class Classifier:
             raise ValueError("口语分类参数大小不符")
         self.weights = np.frombuffer(raw, dtype="<i2").reshape(shape).astype(np.float64) / SCALE
         self.encoder = Encoder(folder)
+        try:
+            self.roles = phone_roles.parameters(folder, WIDTH, SCALE)
+        except (OSError, ValueError, KeyError):
+            self.roles = None
 
     def predict(self, text):
         """保留原句用于当次逐字核对，旁白分数不参加话题排名。"""
-        vector = self.encoder.features(text)
+        key = visual_key(text)
+        if self.roles is None:
+            vector = self.encoder.features(text)
+        else:
+            encoded, offsets = self.encoder.encode(key)
+            vector = self.encoder.features(text, encoded=encoded)
         scores = np.einsum("i,ij->j", vector, self.weights[:-1]) + self.weights[-1]
         if not np.isfinite(scores).all():
             raise ValueError("口语分类结果无效")
@@ -101,7 +117,14 @@ class Classifier:
         abstain = float(scores[index])
         scores[index] = -np.inf
         second, first = scores.argsort()[-2:]
-        return Proposal(text, TOPICS[first], float(scores[first] - scores[second]), abstain)
+        refs = None
+        if self.roles is not None and TOPICS[first] == "model" and encoded.ndim == 3:
+            try:
+                refs = phone_roles.references(encoded[0], offsets, len(key), self.roles)
+            except ValueError:
+                # 异常偏移只禁用本次的片段补充，整句话题与原有授权仍能独立工作。
+                pass
+        return Proposal(text, TOPICS[first], float(scores[first] - scores[second]), abstain, refs)
 
 
 @lru_cache(maxsize=1)

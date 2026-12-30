@@ -34,7 +34,8 @@ _DAILY_DELAY = .65
 # 两个接口的描述都映射到本地封闭词表，不将供应方字符串或错误消息念给用户。
 _SKY = {
     0: "晴", 1: "大部晴", 2: "多云", 3: "阴", 45: "有雾", 48: "有雾",
-    51: "毛毛雨", 53: "毛毛雨", 55: "毛毛雨", 56: "冻雨", 57: "冻雨",
+    # https://open-meteo.com/en/docs 冻毛毛雨与冻雨分开，不能用一种现象回答另一种。
+    51: "毛毛雨", 53: "毛毛雨", 55: "毛毛雨", 56: "冻毛毛雨", 57: "冻毛毛雨",
     61: "小雨", 63: "中雨", 65: "大雨", 66: "冻雨", 67: "冻雨",
     71: "小雪", 73: "中雪", 75: "大雪", 77: "雪粒", 80: "阵雨", 81: "阵雨",
     82: "强阵雨", 85: "阵雪", 86: "强阵雪", 95: "雷雨", 96: "雷雨伴冰雹", 99: "雷雨伴冰雹",
@@ -367,12 +368,12 @@ def _report(city, day, slot, now, hours, url, fetched, upcoming, outdoor):
     temps = [_number(row.temp, -95, 65) for row in readings]
     skies = Counter(row.sky for row in readings)
     wet = [sky for sky in skies if re.search("雨|雪|冰雹", sky)]
-    sky = max(wet, key=lambda s: (bool(re.search("雷|冰雹|冻雨", s)), skies[s])) if wet else skies.most_common(1)[0][0]
+    sky = max(wet, key=lambda s: (bool(re.search("雷|冰雹|冻(?:毛毛)?雨", s)), skies[s])) if wet else skies.most_common(1)[0][0]
     water = round(sum(_number(row.water, 0, 600) for row in readings), 1)
     chance = _peak([_number(row.chance, 0, 100) if row.chance is not None else None for row in readings])
     wind = _peak([row.wind for row in readings])
     wet_at = next((datetime.fromtimestamp(t, zone) for t in ticks if hours[t].wet()), None)
-    window = _window(ticks, hours, zone, now, slot) if outdoor and not re.search("雷|冰雹|冻雨", sky) else None
+    window = _window(ticks, hours, zone, now, slot) if outdoor and not re.search("雷|冰雹|冻(?:毛毛)?雨", sky) else None
     return _Report(city, day, period, sky, min(temps), max(temps), water,
                    round(chance) if chance is not None else None, url, provider, fetched, wind, wet_at, window,
                    samples=tuple((datetime.fromtimestamp(t, zone), hours[t]) for t in ticks))

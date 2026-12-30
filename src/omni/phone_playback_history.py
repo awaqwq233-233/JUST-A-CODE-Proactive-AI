@@ -7,12 +7,37 @@ import numpy as np
 from .phone_product_followup import ProductTrail, _Access, model_evidence, model_presented
 
 
+class ShortAudioBudget:
+    """一份 24 kHz 单声道短答最多十二秒，按有效时长而非供应商分包方式分配包数。"""
+
+    def __init__(self):
+        """沿用一百二十八包起步额度，正常流量可至每五毫秒一包，至多两千四百包。"""
+        self.packets = 0
+
+    def accept(self, samples, data):
+        """先验布局、样本数和字节，再在复制或拼接前拦截超长和极碎的输入。"""
+        if not isinstance(data, np.ndarray) or data.ndim != 1 or data.dtype != np.float32 or not len(data):
+            return False
+        total = samples + len(data)
+        self.packets += 1
+        return (total <= 12 * 24000 and samples * 4 + data.nbytes <= 12 * 24000 * 4
+                and self.packets <= max(128, total // 120))
+
+
+def append_compact(chunks, pcm):
+    """按时间顺序合并相邻短块，块长逐级减半，首包可直接取用，不随每包重复复制整段。"""
+    while chunks and len(chunks[-1]) <= 2 * len(pcm):
+        pcm = np.concatenate((chunks.pop(), pcm))
+    chunks.append(pcm)
+
+
 class HeardReply:
     """限长的助手原声。仅保留已生成的短答样本、必要字幕和授权条件。"""
 
     def __init__(self):
         """准备一次收集，画面、麦克风、任务资料不进入这里。"""
         self.chunks = []
+        self._budget = ShortAudioBudget()
         self.samples = self.played = 0
         self.until = 0.
         self.caption = ""
@@ -23,12 +48,10 @@ class HeardReply:
         """播放队列的生产端收集短答。超过长度、出现坏样本或重复封口则整段作废。"""
         if not self.available:
             return
-        if (self.until or not isinstance(data, np.ndarray) or data.ndim != 1 or data.dtype != np.float32
-                or self.samples + len(data) > 12 * 24000 or len(self.chunks) >= 128
-                or not len(data) or not np.isfinite(data).all()):
+        if self.until or not self._budget.accept(self.samples, data) or not np.isfinite(data).all():
             self.drop()
             return
-        self.chunks.append(data.copy())
+        append_compact(self.chunks, data.copy())
         self.samples += len(data)
 
     def drop(self):
