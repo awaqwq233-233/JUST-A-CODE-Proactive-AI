@@ -31,6 +31,18 @@ class CatalogItem:
             return query
         return ""
 
+    def signed_lookup(self):
+        """仅供本轮网页与图像一致的候选。保留已知版本尾缀，不扩充印字或语音的外发词表。"""
+        if query := self.lookup():
+            return query
+        part = _SEGMENTED.fullmatch(self.name)
+        if (not part or self.name != f"{part[1]}{part[2]}-{part[3]}".upper()
+                or not product_code(part[1] + part[2]) or self.brand not in BRANDS[0].values()
+                or self.kind not in TYPES[0].values()):
+            return ""
+        query = f"{self.brand} {self.name} {self.kind}"
+        return query if len(query) <= 48 and equipment_item(query, self.kind) == self else ""
+
 
 # 同名数字在不同产品线意义不同。系列词只提供语法和消歧，不能自己决定某代产品。
 _LINES = (
@@ -203,7 +215,8 @@ def equipment_item(title, kind, *, infer=False):
             return CatalogItem()
     if len(brands) == 1 and kinds == {kind}:
         for match in _SEGMENTED.finditer("".join(rest)):
-            if _NOT_CODE.match(match[1]) or _REST.match(text[match.end():]):
+            if (_NOT_CODE.match(match[1]) or _REST.match(text[match.end():])
+                    or not product_code((match[1] + match[2]).upper())):
                 return CatalogItem()
             code = f"{match[1]}{match[2]}-{match[3]}".upper()
             models.add(CatalogItem(code, next(iter(brands)), kind))

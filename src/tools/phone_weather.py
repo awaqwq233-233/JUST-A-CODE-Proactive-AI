@@ -95,13 +95,20 @@ _PREFIX = re.compile(
     r"(?:播报|报|说|念|读|瞧|瞅)(?:一?下|一遍)|说说|播报|查个|查(?=下(?:周|星期|礼拜))|" + ACTION + r")){0,5}",
     re.I,
 )
+_TEMPERATURE = r"(?:室外)?(?:气温|温度)"
+_ESTIMATE = r"(?:大约|大概|预计|可能)?(?:会|能|可以)?"
 _QUESTION = re.compile(
     r"(?:天气(?:预报|情况|状况|预报情况)?(?:怎么样|如何|怎样|是什么|好不好|咋样|好吗|情况如何|会怎么样|咋样了)?|"
     r"(?:天气|气温)?(?:会不会|会|要|有没有|是否会|是不是会)?(?:降温|升温|变冷|变热|回暖|降低|升高)(?:吗|么|了|多少度?)?|"
     r"(?:最高|最低)(?:气温|温度|温)?(?:和|跟|与|以及|、|,)?(?:最高|最低)(?:气温|温度|温)?"
     r"(?:分别|各自|各)?(?:是|有|为|会有|能到)?(?:多少度?|几度)|"
-    r"(?:(?:最高|最低)(?:气温|温度|温)|(?:室外)?(?:气温|温度))"
-    r"(?:有|是|为|会有|会是|能到|能有)?(?:几度|多少度?|高不高|怎么样|如何)?|"
+    # “多高”也能问建筑高度，必须和气温词连用。升到与降到的方向不能互换。
+    rf"(?:最高(?:气温|温度|温)|{_TEMPERATURE}(?:最高)?){_ESTIMATE}(?:(?:有|是|到|达到|升到)?多高|升到(?:几度|多少度))|"
+    rf"(?:最低(?:气温|温度|温)|{_TEMPERATURE}(?:最低)?){_ESTIMATE}(?:(?:有|是|到|达到|降到)?多低|降到(?:几度|多少度))|"
+    rf"(?:天气|外面)?{_ESTIMATE}有?多[冷热]|"
+    rf"(?:最高|最低){_ESTIMATE}(?:有|是|到|达到)?(?:几度|多少度)|"
+    rf"(?:(?:最高|最低)(?:气温|温度|温)|{_TEMPERATURE}(?:最高|最低)?)"
+    rf"(?:{_ESTIMATE}(?:有|是|为|到|达到)?(?:几度|多少度?)|高不高|低不低|怎么样|如何)?|"
     r"(?:气温|温度)?(?:有|是|大概|大约|会有|(?:能|会|可能)?(?:升到|降到|达到|暖到|冷到))?(?:几度|多少度)|"
     r"(?:天气|外面)?(?:会|是不是)?(?:冷不冷|热不热|冷吗|热吗)|"
     r"(?:出门|室外|外面|天气)?(?:到底)?(?:下不下(?:雨|雪)|"
@@ -581,6 +588,18 @@ def _temperature(low, high):
     return (first if first == last else first + "到" + last) + "度"
 
 
+def _temperature_limits(topic, low, high):
+    """保留显式高低温的询问顺序，把“有多热”“降到几度”对应到所问时段的极值。"""
+    keys = tuple(dict.fromkeys(re.findall(r"最高|最低", topic)))
+    if not keys:
+        if re.search(r"多[高热]|升到|暖到", topic):
+            keys = ("最高",)
+        elif re.search(r"多[低冷]|降到|冷到", topic):
+            keys = ("最低",)
+    values = {"最高": high, "最低": low}
+    return "，".join(f"{name}{_degrees(values[name])}度" for name in keys)
+
+
 def _wind(speed, current=False, scale=False):
     """风速只对应近地面的逐时样本，不作阵风或官方预警推断。"""
     if speed is None:
@@ -736,13 +755,19 @@ def _voice(request, reports):
                 return f"{span}，{_temperature(low, high)}，{_clothes(low, high)}。"
             speed = max(r.wind for r in reports) if all(r.wind is not None for r in reports) else None
             return f"{span}，{_wind(speed, scale=True)}。"
+    if len(reports) > 3:
+        first, last = reports[0], reports[-1]
+        span = f"{first.city.name}{first.day.month}月{first.day.day}日到{last.day.month}月{last.day.day}日{request.slot}"
+        low, high = min(r.low for r in reports), max(r.high for r in reports)
+        if limits := _temperature_limits(request.topic, low, high):
+            return f"{span}，{limits}。"
+        wet = [r for r in reports if r.water or re.search("雨|雪|冰雹", r.sky + r.night)]
+        rain = f"有{len(wet)}天预计有降水" if wet else "预计无明显降水"
+        return f"{span}，{_temperature(low, high)}，{rain}。"
     parts = []
     for report in reports:
-        if "最高" in request.topic or "最低" in request.topic:
-            # 只问温度时无需额外播报降水概率，尤其是两个“最高”容易听混。
-            values = {"最高": report.high, "最低": report.low}
-            keys = dict.fromkeys(re.findall(r"最高|最低", request.topic))
-            detail = "，".join(f"{name}{_degrees(values[name])}度" for name in keys)
+        # 当前值只有一个采样点，不能把它说成全天极值。只问气温也不用额外播报最高降水概率。
+        if report.period != "当前预估" and (detail := _temperature_limits(request.topic, report.low, report.high)):
             parts.append(_label(report) + detail)
             continue
         if report.night:
@@ -778,14 +803,6 @@ def _voice(request, reports):
                 phrase += f"，最早{_at(report, report.wet_at)}前后可能有降水"
         parts.append(phrase)
     prefix = request.place + "部分城市预报，" if request.place in _REGIONS else ""
-    if len(parts) > 3:
-        low = _degrees(min(r.low for r in reports))
-        high = _degrees(max(r.high for r in reports))
-        wet = [r for r in reports if r.water or re.search("雨|雪|冰雹", r.sky + r.night)]
-        rain = f"有{len(wet)}天预计有降水" if wet else "预计无明显降水"
-        first, last = reports[0], reports[-1]
-        return (f"{first.city.name}{first.day.month}月{first.day.day}日到{last.day.month}月{last.day.day}日，"
-                f"{low}到{high}度，{rain}。")
     return prefix + "。".join(parts) + "。"
 
 

@@ -61,9 +61,12 @@ _OVERVIEW = re.compile(r"(?:机器|系统|整个系统|设备|这边)?(?:运行|
                        r"(?:怎么样|如何|怎样|咋样|好不好|正常吗|还好吗|正常不正常)?")
 _QUESTION = re.compile(r"几|多少|多高|多大|多忙|多不多|情况|状态|怎么样|如何|怎样|咋样|率|占用|负载|负荷|够用|够不够|忙不忙|高不高|什么程度")
 _DISK_NAME = r"(?:系统盘|启动盘|数据盘|磁盘|硬盘|磁碟)"
-_DISK = re.compile(r"(?:剩余|可用|空闲|已用)?" + _DISK_NAME + r"(?:的|总|存储|容量|空间|还|有|剩|下|剩余|可用|空闲|空余|"
-                   r"富余|能用|可以用|空着|用|已|了|占用|掉|大概|多少|多大|几|个|gb|gib|g|吉|t|tb|是|够用|够不够|够){1,12}|"
-                   r"(?:还|有|剩|剩余|下|可用|空闲){0,4}(?:多少|几)(?:个?g|gb|gib|吉)?的?" + _DISK_NAME + r"(?:空间|容量)?")
+_FREE_SPACE = r"(?:剩余|可用|空闲|空余|富余)"
+_DISK = re.compile(rf"(?:{_FREE_SPACE}的?|已用)?{_DISK_NAME}(?:的|总|存储|容量|空间|还|有|剩|下|{_FREE_SPACE}|"
+                   r"能用|可以用|空着|用|已|了|占用|掉|大概|多少|多大|几|个|gb|gib|g|吉|t|tb|是|够用|够不够|够){1,12}|"
+                   rf"(?:还|有|剩|下|{_FREE_SPACE}|大概){{0,4}}(?:多少|多大|几)(?:个?(?:gib|gb|g|吉))?的?"
+                   rf"(?:{_FREE_SPACE}的?)?{_DISK_NAME}(?:(?:的?{_FREE_SPACE}的?)?(?:空间|容量))?"
+                   rf"(?:能用|可以用|(?:还?是)?{_FREE_SPACE}的?)?")
 _BOOT = re.compile(r"(?:从|自从|上次|最后一次|上回|最近一次|距离|离|是|哪天|什么时候|几点|几时|多久){0,4}"
                    r"(?:开机|启动)(?:的|时间|时长|以来|之后|起|过去|经过|距离|到|现在|目前|已经|一共|总共|运行|跑|有|多长|多久|了|是|在|什么时候|哪天|几点|几时){0,8}")
 _DEVICE = re.compile(r"电脑|笔记本|这台(?:设备|机器)|系统|本机|主机|mac|cpu|gpu|处理器|内存|ram|电池|电量|充电器|"
@@ -227,8 +230,11 @@ def _one(key):
     if owner and re.fullmatch(r"(?:有|还|正)?(?:多忙|忙不忙|忙到什么程度|是不是很忙)", text):
         return ("cpu",)
     if (owner and re.search(r"本机|电脑|主机|笔记本|mac|计算机", key)
-            and "内存" not in text and "空间" in text and not re.search(_DISK_NAME, text)):
-        text = "磁盘" + text
+            and "内存" not in text and "空间" in text):
+        # “电脑上还有多少空间”可以省略“磁盘”，画面、参数表、云盘等限定仍要保留并参与整句校验。
+        text = re.sub(r"^(?:上面?|里面?)", "", text).replace("储存空间", "存储空间")
+        if not re.search(_DISK_NAME, text):
+            text = "磁盘" + text
     if _DISK.fullmatch(text) and (_QUESTION.search(text) or asked or owner):
         return ("disk",)
     if _BOOT.fullmatch(text) and re.search(r"开机|上次启动|最近一次启动", text) and re.search(r"时间|时长|多久|几|哪|多长|什么时候", text):

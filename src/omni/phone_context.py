@@ -6,6 +6,7 @@ from .dialogue import ABSTRACT_PHRASE, focused_question, incomplete_transcript, 
 from .phone_address import not_addressed
 from .phone_board import board_key
 from .phone_inventory import VISIBLE_UNITS, count_request, count_scope, inventory_command
+from .phone_scene_scope import delegated_action, layout_question, ordinary_topic, printed_detail, withdraws_observation
 from .phone_schedule import schedule_key, schedule_question
 from .phone_view_only import unsafe_view_request, view_only_question
 
@@ -434,6 +435,8 @@ def reported_speech(text):
     if _SIDE_CHANGE.fullmatch(key):
         return False
     request = count_request(key)
+    if withdraws_observation(request) and not view_only_question(text):
+        return True
     scene = _SCENE_TOPIC.search(key) or _SCENE_FIELDS.search(key)
     if scene and _SCENE_QUOTE.search(key):
         return True
@@ -527,7 +530,7 @@ def is_printed_question(text):
     if _PRINTED_PURCHASE.fullmatch(question_key(text)) or board_key(text):
         return True
     key = visual_key(text).translate(_VARIANTS)
-    return bool(_NOTICE.fullmatch(key) and _reading_only(text))
+    return bool((_NOTICE.fullmatch(key) or printed_detail(key)) and _reading_only(text))
 
 
 def quoted_product_request(text):
@@ -545,8 +548,13 @@ def _reading_only(text):
     if not isinstance(text, str) or not 2 <= len(text) <= 92 or reported_speech(text):
         return ""
     key = visual_key(text).translate(_VARIANTS)
-    if not _PLAIN.fullmatch(key):
+    if not _PLAIN.fullmatch(key) or delegated_action(key):
         return ""
+    if detail := printed_detail(key):
+        if (not _PLAIN.fullmatch(detail) or _RESTRICTED.search(detail) or unsafe_view_request(text)
+                or incomplete_transcript(text) or not_addressed(text) or re.search(r'["“”「」‘’]', text)):
+            return ""
+        return detail
     if match := _NOTICE.fullmatch(key):
         if match["ask"] == "吗" and not match["visible"]:
             return ""
@@ -618,10 +626,14 @@ def view_question(text):
     key = question_key(text)
     if not key:
         return _reading_only(text)
+    if delegated_action(key) or ordinary_topic(key):
+        return ""
     if schedule_question(text) or board_key(text) or _VISIBLE_SENTENCE.fullmatch(key) or visible_choice(key):
         return key
     if _NAVIGATION.search(key) or _COLOR_TRANSFER.fullmatch(key):
         return ""
+    if layout_question(key):
+        return key
     from .phone_conversion import wants_conversion
     from .phone_ruler import share_question
     from .phone_dial import dial_question

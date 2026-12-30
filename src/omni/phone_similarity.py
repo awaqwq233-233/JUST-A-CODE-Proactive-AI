@@ -15,7 +15,8 @@ from .phone_equipment_titles import visual_seed
 from .phone_evidence import cloud_crop, product_source
 from .phone_gamepad import gamepad_match
 from .phone_handset import pro_family, refinement, title_tone
-from .phone_match import Sources, article_signature, reconcile, spoken_model, verify_sources, visual_refinement
+from .phone_match import (Sources, article_signature, confirmed_query, reconcile, spoken_model, verify_sources,
+                          visual_refinement)
 from .phone_photo import allowed_query, check_family, independent_indices, independent_scores, prepare
 from .phone_product_shapes import valid_shape_query
 
@@ -32,6 +33,7 @@ class Candidate:
     tone: str = ""
     brand: str = ""
     signature: bytes = b""
+    targeted: bool = False
 
 
 class _ImageList(HTMLParser):
@@ -141,12 +143,13 @@ def choose(matches, *, fallback=False):
 async def _download(photo, client, count, cancelled, reverse_task=None, seed_task=None):
     """共用有界网络客户端，不追随跳转，不连接结果原站，不访问 API 凭据。"""
 
-    async def index(query, *, refined=False):
+    async def index(query, *, refined=False, confirmed=""):
         """只向国内入口交付本机预置词或经双路核对后重建的商品名。"""
         if cancelled() or not query:
             return []
         if not allowed_query(query) and not (refined and (
                 catalog_item(query, photo.kind, infer=True).lookup() == query
+                or query == confirmed and catalog_item(query, photo.kind, infer=True).signed_lookup() == query
                 or len(photo.queries) == 3 and valid_shape_query(query, photo.kind))):
             return []
         try:
@@ -164,21 +167,34 @@ async def _download(photo, client, count, cancelled, reverse_task=None, seed_tas
     pages = await asyncio.gather(*(index(query) for query in initial))
     if reserve and not cancelled():
         done, _ = await asyncio.wait(pending, timeout=4.5)
-        evidence = reverse_task.result() if reverse_task in done else None
+        if cancelled():
+            return "", "cancelled", ()
+        evidence = reverse_task.result() if reverse_task in done and not reverse_task.cancelled() else None
         refined = evidence.equipment_query(pages, photo.kind) if evidence else ""
         backup = next(iter(photo.queries[2:]), "")
+        seed = seed_task.result() if seed_task in done and not seed_task.cancelled() else None
+        if seed and seed.kind != photo.kind:
+            seed = None
+        # 反搜只有厂商品类时，别漏掉本机看见、同帧网页也有的完整型号。已有精确反搜优先。
+        confirmed = ""
+        if seed and (not refined or refined.endswith(" 实拍")):
+            confirmed = confirmed_query(seed, photo.queries, pages, evidence)
+            if confirmed:
+                refined = confirmed
         # 只有品牌和品类时，同品牌的预置检索词通常保留了更具体的可见特征。
         if refined and backup and refined.endswith(" 实拍"):
             brand = catalog_item(backup, photo.kind, infer=True).brand
             if brand and brand == evidence.suggestion.brand:
                 refined = ""
-        if not refined and seed_task in done and not seed_task.cancelled():
-            seed = seed_task.result()
-            if seed and seed.kind == photo.kind:
-                refined = visual_refinement(seed, photo.queries, pages, evidence)
+        if not refined and seed:
+            refined = visual_refinement(seed, photo.queries, pages, evidence)
         extra = refined if refined and refined not in initial else backup
         if extra and extra not in initial:
-            page = await index(extra, refined=extra == refined)
+            page = await index(extra, refined=extra == refined, confirmed=confirmed)
+            if page and confirmed and extra == confirmed:
+                # 记录哪些图片来自补查，保留原始查询的对照图。检索词本身不计作一个来源。
+                page = [replace(row, targeted=True) if row.model == seed.name and row.brand == seed.brand else row
+                        for row in page]
             # 可选模型无新词或超时，原有三页顺序不变，避免挤掉原来可用的缩略图。
             if reverse_task is None and extra == backup:
                 pages.append(page)
@@ -313,14 +329,18 @@ def _hint(photo, pairs, sources):
     return photo.kind, getattr(photo, "hint_detail", ""), source
 
 
-async def _local_seed(callback, kind, cancelled):
+async def _local_seed(callback, kind, cancelled, *, alternate=""):
     """限时并行取一次本机看图建议。失败或过期只影响第三个图集，不影响已获证据。"""
     try:
         if not cancelled():
             async with asyncio.timeout(4.5):
                 data = await callback()
                 if not cancelled():
-                    return visual_seed(data, kind)
+                    # 并行时初判品类可能被反搜纠正。保留同一次观察中明确说出的备选类别。
+                    seed = visual_seed(data, kind)
+                    if seed is None and alternate and type(data) is dict and data.get("kind"):
+                        return visual_seed(data, alternate)
+                    return seed
     except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError):
         pass
     return None
@@ -340,9 +360,10 @@ async def lookup_photo(jpeg, kind_hint, category, count, cancelled, *, client=No
         if not photo.queries and reverse is not True and not supplement:
             return "", "skipped"
         task = asyncio.create_task(_reverse(photo, count, cancelled)) if reverse is True else None
-        seed_task = (asyncio.create_task(_local_seed(visual_hint, photo.kind, cancelled)) if supplement else None)
+        alternate = getattr(photo, "alternate_kind", "") if task and not kind_hint else ""
+        seed_task = (asyncio.create_task(_local_seed(visual_hint, photo.kind, cancelled, alternate=alternate))
+                     if supplement else None)
         try:
-            alternate = getattr(photo, "alternate_kind", "") if not kind_hint else ""
             if task and (alternate or not photo.kind and not photo.queries):
                 # 图库没有覆盖到该外形时，要求摘要与至少一条独立标题的品类和品牌一致。
                 # 只重试已授权的固定品类检索，不会再次上传照片。

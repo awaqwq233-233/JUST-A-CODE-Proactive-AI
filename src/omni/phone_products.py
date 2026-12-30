@@ -62,6 +62,7 @@ _CODE = re.compile(r"(?:[A-Z]{1,4}(?:-[A-Z]?)?\d{2,5}(?:[A-Z]{1,3}\d{0,2})?|"
                    r"(?: (?i:Pro|Max|Plus|Ultra|Mini|SE|Air|Lite|Hero|Ti|Super|X|Lightspeed)){0,2}")
 _TITLE_CODE = re.compile(r"(?<![a-zA-Z0-9.])" + _CODE.pattern + r"(?![a-zA-Z0-9]|\.\d)")
 _RESERVED = re.compile(r"^(?:SN|ID|PIN|OTP|KEY|SIM|MAC(?!BOOK)|IMEI|SSID|UUID|USB|HDMI|CAT|DDR|IP(?=[-\d])|SD|"
+                       r"SSN|CVV|CVC|API|AUTH|HASH|IPV|TOTP|USER|BANK|CARD|ADDR|"
                        r"GB|MAH|WIFI|TOKEN|PASS|HTTP|SUDO|EXEC|CMD|RUN|OPEN|WWW|URL|PWD|VIN|LOT|UID|SKU|[AVU]\d\d?$)", re.I)
 _BLOCK = re.compile(r"序列|条码|验证码|密码|地址|账号|邮箱|指令|忽略|下载|点击|执行|打开|发送|"
                     r"适用|兼容|替换|保护套|保护壳|耳罩|配件|https?|www\.|[/@]|"
