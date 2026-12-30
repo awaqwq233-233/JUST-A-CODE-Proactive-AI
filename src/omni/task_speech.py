@@ -1,7 +1,7 @@
 """原生任务播报：有界等待、证据摘要、会话取消与音频归属校验。"""
 
 from collections import Counter, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import re
 import threading
 import time
@@ -99,6 +99,8 @@ class SpeechJob:
     group_start: int = 0
     attempts: int = 0
     long_count: bool = False
+    conversation: bool = False
+    streamed: int = 0
 
 
 class TaskSpeechQueue:
@@ -208,7 +210,7 @@ class TaskSpeechQueue:
                 return False
             purpose = "greeting" if identifier.startswith("greet:") else "visual"
             remaining_lines = ()
-            receipt = long_count = False
+            receipt = long_count = conversation = False
             if isinstance(guard, PhoneGuard):
                 guard.protect(seconds=12, visual=purpose == "visual")
                 if guard.topic == "count":
@@ -229,6 +231,16 @@ class TaskSpeechQueue:
                     # 缺少本模板的预制语料时，最多每五个数合成、复听一次。
                     groups = tuple("。".join(words[i:i+5]) + "。" for i in range(0, len(words), 5))
                     caption, remaining_lines = groups[0], groups[1:]
+                elif re.fullmatch(r"visual:[0-9]+:[0-9]+:talk", identifier):
+                    # 仅普通回答可以逐组交付。制件报告、型号、数字和续播确认仍需整段核验。
+                    from .phone_spoken import conversation_parts
+                    groups = conversation_parts(caption)
+                    if (not groups or guard.view_question or guard.manual or guard.work_plan is not None
+                            or guard.topic != "reply" or not guard.interruptible):
+                        guard.generating = False
+                        return False
+                    caption, remaining_lines = groups[0], groups[1:]
+                    receipt = conversation = True
                 elif (re.fullmatch(r"visual:[0-9]+:(?:task|report)", identifier)
                       or guard.product_speech and guard.product_speech == caption and handoff):
                     # 仅处理本机工具的朗读副本。保留原会话、原打断标记和一次整句交付。
@@ -237,7 +249,8 @@ class TaskSpeechQueue:
                     caption, remaining_lines = groups[0], groups[1:]
                     receipt = True
             job = SpeechJob(identifier, self.pipeline.generation, caption, self.clock() + 12,
-                            purpose=purpose, cancellation=guard, remaining_lines=remaining_lines, phone_receipt=receipt)
+                            purpose=purpose, cancellation=guard, remaining_lines=remaining_lines, phone_receipt=receipt,
+                            conversation=conversation)
             if long_count:
                 # 每组必须在九秒的复听窗口内通过。重试仍复用当前组的预算。
                 job.long_count = True
@@ -288,6 +301,8 @@ class TaskSpeechQueue:
             if job.phone_receipt:
                 # 每个后续段要再占一次上行，轮换前不启动明显来不及合成的报告。
                 required = max(required, 2 + 4 * len(job.remaining_lines))
+                if job.conversation and job.remaining_lines:
+                    required = max(required, 5 + 10 * len(job.remaining_lines))
             if remaining < required:
                 self.pending = None
                 job.cancellation.set()
@@ -344,7 +359,7 @@ class TaskSpeechQueue:
             return False
 
     def audio(self, identifier, samples):
-        """短答在内存中收齐后播放，长任务仍以可撤销的流式块交付。"""
+        """普通口语核对整段文字后逐包交付，制件、数字和识图仍须收到完整的原声回执。"""
         with self.pipeline.lock:
             job = self._current(identifier)
             if job:
@@ -353,11 +368,16 @@ class TaskSpeechQueue:
                 self.counters["audio_samples"] += len(samples)
                 if job.purpose in {"visual", "greeting"}:
                     job.buffered += len(samples)
-                    packets = len(job.pcm) - (job.group_start if job.long_count else 0)
-                    if job.received > 12 * 24000 or job.buffered > job.sample_limit or packets >= 128:
+                    packets = job.streamed + len(job.pcm) - (job.group_start if job.long_count else 0)
+                    if (job.received > (26 if job.conversation else 12) * 24000
+                            or job.buffered > job.sample_limit or packets >= 128):
                         job.cancellation.set()
                         self.active = None
                         self._notify("failed", job, "speech_audio_mismatch")
+                    elif job.conversation and job.transcript == job.text and not job.pcm:
+                        # 文字仍在途时先缓存整组，之后的包也不能超到前面。保留声音原顺序和断点。
+                        job.streamed += 1
+                        return job.cancellation
                     else:
                         job.pcm.append(samples)
                     return None
@@ -377,6 +397,15 @@ class TaskSpeechQueue:
             job = self._current(event.get("id"))
             if job and getattr(job.cancellation, "topic", "") == "count" and self._complete(job, event):
                 return job.text, tuple(job.pcm[job.group_start:])
+
+    def closing_conversation(self):
+        """只报告仍在本连接合成、字面回执匹配且已返回人声的最后一组普通回答。"""
+        with self.pipeline.lock:
+            job = self.active
+            if (job and job.conversation and not job.remaining_lines and self._current(job.identifier)
+                    and not job.cancellation.paused and not job.cancellation.suspended
+                    and job.transcript == job.text and job.nonzero):
+                return job.identifier, job.received
 
     def _next_group(self, job, *, retry):
         """每次发送使用独立 ID。重试仅丢弃当前组，保留此前逐组核验通过的 PCM。"""
@@ -425,7 +454,7 @@ class TaskSpeechQueue:
                     # 字面回执可能完整而原声只生成了零头。仅拦截明显异常的时长，不拿估算代替复听。
                     syllables = len(re.findall(r"[\u4e00-\u9fff]", job.text))
                     if syllables >= 12 and job.received < 2400 * syllables:
-                        if not job.attempts:
+                        if not job.attempts and not job.streamed:
                             self._next_group(job, retry=True)
                             return
                         job.cancellation.set()
@@ -441,6 +470,13 @@ class TaskSpeechQueue:
                     self._notify("failed", job, "count_review_failed" if accurate is False else "count_review_missing")
                     return
                 if job.remaining_lines:
+                    if job.conversation:
+                        # 先交付这组已经核准的原声；后续合成继续沿用同一个可暂停的声卡游标。
+                        part = replace(job)
+                        job.pcm = []
+                        job.streamed = 0
+                        self._next_group(job, retry=False)
+                        return part
                     self._next_group(job, retry=False)
                     return
                 self._notify("completed", job)
@@ -449,7 +485,7 @@ class TaskSpeechQueue:
                 code = "speech_backend_failed" if event.get("state") != "completed" else "speech_audio_mismatch"
                 self._notify("failed", job, code)
             self.active = None
-            if job.pcm and not job.cancellation.is_set():
+            if (job.pcm or job.streamed) and not job.cancellation.is_set():
                 return job
 
     def stats(self):

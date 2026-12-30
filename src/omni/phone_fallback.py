@@ -3,6 +3,7 @@
 import re
 import unicodedata
 
+from .phone_equipment_titles import LINE_MAKERS, equipment_family, line_identity
 from .phone_products import BRANDS, TYPES, matches, product_kind
 
 
@@ -240,10 +241,22 @@ def spoken_brand_hint(text, *, kind=""):
     return _APPEARANCE_BRAND + brands.pop() + "。"
 
 
+def line_brand_hint(subject, *, kind=""):
+    """仅供已签发的查图模板查表。厂商与品类必须完整连写，不能从普通颜色词推断品牌。"""
+    for maker, category in LINE_MAKERS:
+        if subject == maker + category and (not kind or kind == category):
+            return f"{_SIMILAR}{maker}的{category}。"
+    return ""
+
+
 def similar_brand(subject, *, kind=""):
     """从已核实的相似商品投影出唯一厂商和品类。机型、商家标题和网页原文一概不朗读。"""
     if type(subject) is not str or not 1 <= len(subject) <= 80 or _UNSAFE.search(subject):
         return ""
+    value = subject.removesuffix("系列")
+    if equipment_family(value):
+        item = line_identity(value, series=value != subject)
+        return line_brand_hint(item.brand + item.kind, kind=kind)
     name = _name(subject)
     brands = matches(BRANDS, name)
     kinds = matches(TYPES, name)
@@ -313,7 +326,9 @@ def valid_brand_hint(text):
         return bool(subject in _KINDS or text == _RIVALS + _CLOSE)
     if text.startswith(_SIMILAR) and text.endswith("。"):
         brand, sep, category = text[len(_SIMILAR):-1].rpartition("的")
-        return bool(sep and brand in _BRANDS and (category in _KINDS or category == "产品"))
+        # 部分登记厂商名也是颜色词。仅限完整的联网口播搭配，不能借此扩大印字或模型字幕的品牌词表。
+        return bool(sep and ((brand, category) in LINE_MAKERS
+                             or brand in _BRANDS and (category in _KINDS or category == "产品")))
     if text.endswith(_NO_MARK):
         body = text[:-len(_NO_MARK)]
         if body.startswith(_PREFIX):

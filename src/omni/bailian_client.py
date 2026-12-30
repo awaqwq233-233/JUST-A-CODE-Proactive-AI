@@ -21,7 +21,8 @@ from .dialogue import playback_stop
 from .phone_address import not_addressed, request_text
 from .phone_playback_history import HeardReply, PlaybackHistory
 from .phone_cloud import MAX_REPLY_SECONDS, CloudReply, PhoneImagePreview, catalog_voice
-from .phone_dialogue import LONG_COUNT_THRESHOLD, canonical_count, followup_request, number_answer
+from .phone_dialogue import (LONG_COUNT_THRESHOLD, canonical_count, fact_followup, fact_relation, followup_request,
+                             number_answer)
 from .phone_interrupt import RESUME_CUES, PhoneInterruption
 from .phone_receipt import CloudLine
 from .phone_recall import recall_request
@@ -32,6 +33,8 @@ from .voice_client import VoiceClient
 MAX_TURNS = 9
 _RESPONSE_IDLE = 30.
 _QUEUE_WATERMARK = 64
+_DRAIN_SECONDS = 48
+_DRAIN_PROGRESS = 3.
 # 轮换前留足建立连接和完成一段短答的时间。副回复不占用主话轮或断点。
 _SIDE_MARGIN_MS = 20_000
 
@@ -219,7 +222,9 @@ class _Conversation:
         if self.client.phone_usb:
             guards = self.playing + [t.guard for t in self.turns if not t.waiting]
             self.interruption.begin(item, guards)
+        prior = self.turn.guard.heard_relation(self.interruption.clock()) if self.turn and self.client.phone_usb else None
         self.turn = CloudReply(self.client, self.devices, self.turn, item, protected, work=self.work)
+        self.turn.guard.prior_relation = prior
         self.turns.append(self.turn)
         if self.client.phone_usb:
             self.phone = self.turn
@@ -666,8 +671,14 @@ class _Conversation:
         # 检索资格只取完整的原始语句。不能把否定、转述或工具尾句切掉，再拿局部问句发图。
         if bound and turn is self.turn and not (failed or stop or switch or numeric or turn.handles_task or turn.recalling):
             turn.confirm_brand(text)
+        # 原句已先走完控制、工具、复听与授权判定。只读省略问句只影响普通问答的接纳，不改服务器输入。
+        related = ""
+        if (bound and turn is self.turn and turn.guard.prior_relation
+                and not (failed or stop or switch or numeric or turn.handles_task or turn.plan_failed or turn.recalling
+                         or turn.guard.product_followup or turn.brand_question)):
+            related = fact_followup(text, turn.guard.prior_relation, self.interruption.clock())
         if not stop and (turn.guard.is_set() or turn.handles_task and turn is not self.turn
-                         or not self._classify(turn, switch or text)
+                         or not self._classify(turn, switch or related or text)
                          or (failed and self.client.phone_usb)
                          or (turn.response_cancelled and not turn.handles_task and not turn.recalling
                              and "等于" not in numeric and not (turn.fields and turn.frame))):
@@ -710,6 +721,11 @@ class _Conversation:
                 # 要有同一已提交输入项的完整转写；兼容旧协议的无项号字幕不得扩大音频预算。
                 turn.guard.long_count = (bound and not turn.handles_task and not turn.fields
                                          and len(canonical_count(numeric)) > LONG_COUNT_THRESHOLD)
+                # 只有已绑定的普通主答能用持续出声的进展延长轮换；图像、工具、数列各走原期限。
+                turn.guard.cloud_reply = (bound and not numeric and not turn.visual and not turn.recalling
+                                          and not turn.guard.manual and turn.streaming_reply)
+                if turn.guard.cloud_reply and not (turn.plan_failed or switch):
+                    turn.guard.relation = fact_relation(related or text)
                 if ("model" in turn.fields or turn.guard.product_followup) and not turn.handles_task:
                     turn.guard.topic = "search"
                 turn.guard.interruptible = True
@@ -923,6 +939,21 @@ class _Conversation:
         return (any(pending(guard) for guard in self.playing)
                 or any(pending(turn.guard, turn.samples) for turn in self.turns))
 
+    def _has_reply_tail(self, now):
+        """仅凭声卡最近确实交付的样本延长普通长答，服务器持续发包或声卡卡住均不能续期。"""
+        if not self.client.phone_usb or self.client._stop.is_set():
+            return False
+
+        def pending(guard, staged=0):
+            """声卡队列暂时读空时也检查同一响应被水位线暂存的尾包。"""
+            return (guard.cloud_reply and not guard.is_set() and not guard.suspended and not guard.paused
+                    and guard.submitted + staged > guard.consumed and guard.last_played_at is not None
+                    and guard.first_audible is not None and guard.consumed > guard.first_audible
+                    and now - guard.last_played_at < _DRAIN_PROGRESS)
+
+        return (any(pending(guard) for guard in self.playing)
+                or any(pending(turn.guard, turn.samples) for turn in self.turns))
+
     async def stream(self, *, rotating=False):
         """全双工持续发送 100ms 采样，收尾限时等待已生成音频，手动停止直接撤销。"""
         receiver = asyncio.create_task(self.receive())
@@ -975,13 +1006,16 @@ class _Conversation:
                 self.turn.wait_for_transcript(self._missing_transcript)
             draining = time.monotonic()
             while not self.client._stop.is_set():
-                elapsed = time.monotonic() - draining
-                if elapsed >= 48 and (elapsed >= MAX_REPLY_SECONDS + 1 or not self._has_count_tail()):
+                now = time.monotonic()
+                elapsed = now - draining
+                pending = (self.turns or elapsed >= _DRAIN_SECONDS) and (
+                    self._has_count_tail() or self._has_reply_tail(now))
+                if elapsed >= _DRAIN_SECONDS and (elapsed >= MAX_REPLY_SECONDS + 1 or not pending):
                     break
                 if receiver.done():
                     await receiver
-                if self.turns and self._has_count_tail():
-                    # 最后一包上行后仍需卸下长数列被声卡背压暂存的小块。
+                if self.turns and pending:
+                    # 最后一包上行后仍需卸下长数列和普通长答被声卡背压暂存的小块。
                     self._pump()
                 if (self.devices.playback.empty() and not len(self.devices.pending_output)
                         and not self.client.playing_now()):

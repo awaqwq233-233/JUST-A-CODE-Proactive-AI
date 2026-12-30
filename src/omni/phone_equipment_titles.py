@@ -55,6 +55,7 @@ _LINES = (
     ("佳明", "手表", ("Forerunner", "Fenix")),
     ("Blue", "麦克风", ("Yeti",)),
 )
+LINE_MAKERS = frozenset((brand, kind) for brand, kind, _ in _LINES)
 _PLAIN = frozenset(("MX Keys", "MX Mechanical", "Yeti"))
 _NAMES = {name.replace(" ", "").lower(): (brand, kind, name)
           for brand, kind, names in _LINES for name in names}
@@ -229,11 +230,30 @@ def equipment_item(title, kind, *, infer=False):
 
 def equipment_family(name):
     """只给明确带厂商、产品线的规范名降为系列，拒绝拼接相似数字或保留外部标题。"""
+    if name in _COMPACT_LINES:
+        return name
     if name.startswith(_COMPACT_LINES) and _compact_camera(name):
         return next(prefix for prefix in _COMPACT_LINES if name.startswith(prefix))
     families = (f"{brand} {line}" for brand, _, line in _NAMES.values())
     return max((prefix for prefix in families if name.startswith(prefix + " ") or name == prefix),
                key=len, default="")
+
+
+def line_identity(name, *, series=False):
+    """从完整规范名反查唯一厂商和品类。系列和具体款分开核对，不给外部标题或未知代号补词。"""
+    line = equipment_family(name)
+    if not line:
+        return CatalogItem()
+    owners = {(brand, kind) for brand, kind, names in _LINES
+              if any(line == f"{brand} {word}" for word in names)}
+    if line in _COMPACT_LINES:
+        owners.add(("佳能", "相机"))
+    if len(owners) != 1:
+        return CatalogItem()
+    owner = CatalogItem(name, *next(iter(owners)))
+    if series:
+        return owner if name == line else CatalogItem()
+    return owner if equipment_item(name, owner.kind) == owner else CatalogItem()
 
 
 def visual_seed(data, kind):

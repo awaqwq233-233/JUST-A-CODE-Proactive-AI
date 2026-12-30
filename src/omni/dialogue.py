@@ -242,6 +242,8 @@ _ACTION = re.compile(r"打开|打開|查询|搜索|上网|联网|查一下|运�
 _PREFIX = r"(?:请问|请你看看|帮我看看)?"
 _DEICTIC = r"(?:这(?:个|只|台|包|袋|款|瓶|杯|盒|件|把|支|本|张|双|块)?|那(?:个|只|台|包|款)?)"
 _BRAND = r"(?:什么|啥|哪个|哪种)(?:牌子|品牌|牌)(?:的)?"
+ABSTRACT_PHRASE = r"(?:什么|啥)(?:意思|原因|原理|道理|情况|问题|概念|逻辑|梗|感觉|关系|时候)"
+_ABSTRACT_FOCUS = re.compile(ABSTRACT_PHRASE + r"(?:(?:一般|通常|一共)?(?:有|分为|分成)?(?:几|多少)[类种])?$")
 
 
 def focused_question(text):
@@ -259,7 +261,8 @@ def focused_question(text):
     match = re.fullmatch(_PREFIX + _DEICTIC + rf"是(?:什么|啥)(?:型号的)?({_NOUN})?", key)
     if match:
         subject = match[1] or ""
-        if not _ACTION.search(subject):
+        # 问的是抽象含义时不能把词语当成物名。检查完整词尾，以免拦住“概念车”等具体名词。
+        if not _ACTION.search(subject) and not _ABSTRACT_FOCUS.search(key):
             return "object", "" if subject in {"东西", "物品", "物体"} else subject
     return None
 

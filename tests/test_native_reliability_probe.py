@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from src.omni import realtime_protocol as protocol
-from verify_native_reliability import NativeObserver
+from verify_native_reliability import NativeObserver, SIDE_ID, STORY, STORY_ID
 
 
 def prepared():
@@ -60,3 +60,70 @@ def test_failed_backend_is_not_a_finished_test():
     with pytest.raises(ValueError, match="失败"):
         observer.accept(dict(type="task.speech", id="probe-1", state="error", code="busy"))
     assert not observer.report()["jobs"][0]["done"]
+
+
+def started_story():
+    """模拟真实原声在首包到达前已经回传完整文本。"""
+    observer = NativeObserver()
+    assert observer.start_story() == {"id": STORY_ID, "text": STORY}
+    observer.accept(dict(type="task.speech", id=STORY_ID, state="accepted"))
+    observer.accept(dict(type="response.output.delta", task_speech_id=STORY_ID, kind="text", text=STORY))
+    return observer
+
+
+def packet(observer):
+    """用一秒内存波形模拟原声流。"""
+    event = audio_event(np.full(24000, .2, np.float32))
+    event["task_speech_id"] = STORY_ID
+    observer.accept(event)
+
+
+def complete_story(observer):
+    """终态样本数使用实际送入内存的总数。"""
+    observer.accept(dict(type="task.speech", id=STORY_ID, state="completed",
+                         audio_samples=observer.jobs[STORY_ID]["samples"]))
+
+
+def test_overlap_probe_uses_independent_ids_and_redacts_transcript():
+    """验证长答和插入答案交错，报告只保留固定长答及时间、计数。"""
+    observer = started_story()
+    with pytest.raises(ValueError, match="期间"):
+        observer.side_question()
+    packet(observer)
+    request = observer.side_question()
+    assert request["id"] == SIDE_ID and request["kind"] == "explain"
+    observer.accept(dict(type="visual.reply", id=SIDE_ID, state="accepted"))
+    packet(observer)
+    observer.accept(dict(type="visual.reply", id=SIDE_ID, state="caption", text="首都是巴黎。"))
+    for _ in range(5):
+        packet(observer)
+    complete_story(observer)
+    observer.overlap["verified"] = observer.check_overlap()
+    report = observer.report()
+    assert report["overlap"]["packets"] == 7
+    assert report["overlap"]["samples_at_question"] == 24000
+    assert report["overlap"]["samples_at_answer"] == 48000
+    assert "巴黎" not in str(report)
+
+
+@pytest.mark.parametrize("fault", ["late", "same", "no_ack", "empty", "twice", "wrong", "missing_tail", "short"])
+def test_overlap_probe_detects_late_wrong_and_incomplete_answers(fault):
+    """旧声音已经结束、丢失尾音、插话无效或标识错用均不可通过。"""
+    observer = started_story()
+    for _ in range(1 if fault == "short" else 5):
+        packet(observer)
+    observer.side_question()
+    if fault != "no_ack":
+        observer.accept(dict(type="visual.reply", id=SIDE_ID, state="accepted"))
+    if fault == "late":
+        complete_story(observer)
+    answer = dict(type="visual.reply", id=STORY_ID if fault == "same" else SIDE_ID,
+                  state="caption", text={"empty": "", "wrong": "伦敦"}.get(fault, "巴黎"))
+    with pytest.raises(ValueError, match="插话|交错"):
+        observer.accept(answer)
+        if fault == "twice":
+            observer.accept(answer)
+        if fault != "missing_tail":
+            packet(observer)
+        complete_story(observer)
+        observer.check_overlap()

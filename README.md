@@ -189,6 +189,8 @@ cmake --build "$JAC_ENGINE_DIR/build" --target llama-omni-server llama-omni-cli 
 
 **播报中可以插话。** 例如数到一半问“三加五等于多少”，助手先暂停、回答，再问要不要接着数。说“继续”从断点接回，“不用了”放弃。本地预制数列会把打断时没念完的数字重新说完整。数列、短答和续播确认沿用当前路径的音色。单独说“别说了”或“停一下”会清空余音。背景误触发可能造成短暂停顿。
 
+**讲解中也能插话。** 本地语音可以讲短故事或分步解释。听到一半可以先问别的问题，等答完再说“把刚才的故事讲完”。长答与续问使用本连接的参考音。后台工作独立运行。会话轮换时短暂停止采集，跨重连的半句话可能需要重说。
+
 **看图和追问。** 问“这是什么型号，后盖用的什么材料”，部分可核验的候选会按型号和部件读取原厂资料，出处留在 Mac。看过两件物品后，可以问“第一件叫什么来着”，同一连接中最多保留 90 秒已完整播出的短答用于复述。清晰的营业时间表、菜单和带公制直尺的单件物品可在本机复核。单张图不能保证分清相同外观的不同版本，估算长度假设物品与尺在同一平面。
 
 **连续追问。** 查过“上海明天的天气”，可以接着问“后天呢”“晚上要带伞吗”“换成杭州呢”。问完本机内存可以问“跟刚才比呢”。同一次连接中保留最近的查询条件 45 秒，换话题会清除。
@@ -207,6 +209,6 @@ cmake --build "$JAC_ENGINE_DIR/build" --target llama-omni-server llama-omni-cli 
 .cache/m0/venv/bin/python new_computer_download/update_native_backend.py --build
 ```
 
-再[更新手机组件和核对缓存](docs/INSTALL.md#phone-usb)。同一个参考音也可能因补丁版本变化而需要重建缓存。可复用既有 MiniCPM 和 Whisper 权重。
+再[更新手机组件和重建本地音色缓存](docs/INSTALL.md#phone-usb)。新版支持 `phone_explain=1`，可复用既有 MiniCPM 和 Whisper 权重。也可以运行[静音插话检查](docs/INSTALL.md#native-overlap)，无需启动摄像头、麦克风或扬声器。
 
 模型、后端检出、运行缓存、实际录音录像、私有任务及密钥保存在 Git 仓库之外或忽略目录中。[安装脚本与依赖清单](new_computer_download/) · [桌面技术契约](docs/ARCHITECTURE.md) · [历史验收](docs/HISTORY.md)

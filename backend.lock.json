@@ -40,8 +40,10 @@
         "1e935902663e28c696cee1c64071f2eb3f9d2901e07a4f35ab3f299b4fe63f4e",
         "89b2025365f9e5ec1db6a3f3817ea72bb8d1c7ff62c3a8a6a5099e57c936e13c",
         "ed503efc65391f8d459cfc7b55e9627ddd8ad87ba4346375b1ceaca80f156e19",
-        "6bf753611b336cf8caa6eb169d57640a1cef91eab7712285c1049f39d37d7ae9"
-      ]
+        "6bf753611b336cf8caa6eb169d57640a1cef91eab7712285c1049f39d37d7ae9",
+        "faf5de407a5d889e59f27866454c69ff187ae4ca50f6f33d679bb48e2a80ad41"
+      ],
+      "patch_sha256": "3d47eb93ce0c925c631506db2f481bbd867486f48257fa77b2cea9c4d41ef051"
     }
   },
   "model": {
@@ -99,6 +101,15 @@
       "input_field": "visual_query",
       "kind": "question",
       "max_question_bytes": 192
+    },
+    "phone_explain": {
+      "version": 1,
+      "input_field": "visual_query",
+      "kind": "explain",
+      "max_question_bytes": 192,
+      "max_reply_tokens": 96,
+      "max_speech_tokens": 125,
+      "max_audio_tokens": 640
     }
   },
   "ports": {

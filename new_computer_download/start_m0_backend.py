@@ -23,6 +23,15 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 
+def checked_engine_patch(directory: Path, engine: dict) -> Path:
+    """按锁文件核验完整组合补丁，允许 Windows 工作树的 CRLF 换行。"""
+    patch = directory / engine["patch"]
+    canonical = patch.read_text(encoding="utf-8").encode("utf-8")
+    if hashlib.sha256(canonical).hexdigest() != engine.get("patch_sha256"):
+        raise ValueError("组合补丁 SHA256 与 backend.lock.json 不符，请恢复同版本的补丁和锁文件")
+    return patch
+
+
 def check_checkout(path: Path, expected: str, patch: Path | None = None) -> None:
     """验证 commit，且仅接受 lock 指定的已审阅完整引擎补丁。"""
     try:
@@ -210,7 +219,7 @@ def main() -> int:
         report_event(args, 'phase', '正在校验后端版本与模型…')
         check_checkout(args.demo_dir, lock["repositories"]["demo"]["commit"])
         engine = lock["repositories"]["engine"]
-        check_checkout(args.engine_dir, engine["commit"], ROOT / engine["patch"])
+        check_checkout(args.engine_dir, engine["commit"], checked_engine_patch(ROOT, engine))
         if not (args.engine_dir / "build/bin/llama-omni-server").is_file():
             raise ValueError("尚未编译 llama-omni-server")
         cache = (args.engine_dir / "build/CMakeCache.txt").read_text(encoding="utf-8")

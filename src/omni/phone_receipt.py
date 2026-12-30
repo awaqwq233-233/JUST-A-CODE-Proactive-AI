@@ -81,6 +81,9 @@ def spoken_units(text):
     if not isinstance(text, str) or len(text) > 145:
         return ""
     value = _MEASUREMENT.sub(lambda match: _UNITS[match[1]], text)
+    # 票价的“人”只在金额后和单位边界内展开。不能把人名、路径或后续文件名变成可朗读的单价。
+    value = re.sub(r"(?<=\d)[ \t]*元[ \t]*[/／][ \t]*人([次天日]?)(?=$|[\s，。；：、！？,;:!?（）()【】]|[.](?![\w/]))",
+                   r"元每人\1", value)
     value = re.sub(r"(?<=元)/(?=[袋盒份个张件瓶套千公斤台支升次月天年])", "每", value)
     value = re.sub(r"(?<=[\d年月日时分秒点度℃%])\s*[~～—–]\s*(?=\d)", "到", value)
     value = re.sub(r"(?<=\d)\s*×\s*(?=\d)", "乘", value)

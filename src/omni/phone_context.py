@@ -2,8 +2,9 @@
 
 import re
 
-from .dialogue import focused_question, spoken_clauses, visual_key
-from .phone_inventory import count_request, count_scope, inventory_command
+from .dialogue import ABSTRACT_PHRASE, focused_question, incomplete_transcript, spoken_clauses, visual_key
+from .phone_address import not_addressed
+from .phone_inventory import VISIBLE_UNITS, count_request, count_scope, inventory_command
 from .phone_schedule import schedule_question
 from .phone_view_only import unsafe_view_request, view_only_question
 
@@ -38,6 +39,13 @@ _QUOTED = re.compile(
     r"^我(?:刚才|刚刚)?(?:没|没有|不是)(?:说|问|叫|让)(?!.*我(?:是)?(?:想)?(?:问|指)的是)|"
     r"^(?:你|请你)?(?:别|不用|不要|没让你|不必)(?:问|说出|读|念|回答|帮我问)|"
     r"^我(?:念|读|说)的是.{1,16}(?:个字|这句话|这个词)$|我也?(?:不清楚|不知道|没听清)了?$"
+)
+# 只认完整的画面指向和释义请求。前后有实际指令、来源转述或撤回时仍应用引语规则。
+_VISIBLE_SENTENCE = re.compile(
+    r"(?:请问|你看|帮我看看|请帮我看看|麻烦你看看)?(?:这张|那张|这个|那个|这块|那块)?"
+    r"(?:纸|纸条|纸面|书|海报|标牌|标签|包装|路牌|屏幕|白板|黑板|菜单|图|图片|照片|画面)"
+    r"(?:上面?|中|里面?)(?:写的|印的|显示的|的)?(?:这|那)(?:一?句(?:话)?|一?段(?:话|文字)?|一?行字)"
+    r"(?:(?:是|有)?(?:什么|啥)(?:意思|含义)|(?:要|该|应该)?(?:怎么|怎样|如何)(?:理解|解释|翻译|读))[呀啊呢]?"
 )
 # 听到句首像命令也要等转写收尾。仅排除明确谈论说法、旁人台词或撤回要求的结尾。
 _AFTERWORD = re.compile(
@@ -102,6 +110,36 @@ _QUOTING = re.compile(
     r"(?:在自言自语|在背台词|说给.{1,8}听的|我在跟.{1,6}说话|我在和.{1,6}聊天|"
     r"(?:这|那)?(?:只|仅)是(?:个例子|举例|在练习发音)|是我在模仿别人)[啊呀呢]?$"
 )
+_COUNT_WORDS = re.compile(rf"个数|件数|数量|数目|清点|盘点|数一?数|(?:几|多少)[{VISIBLE_UNITS}样孔口]")
+_TEXT_SOURCE = r"(?:示意图|图[片像]?|画面|照片|屏幕|标签|海报|广告牌|字幕|文字|纸条?)"
+_PRINTED_COUNT = re.compile(
+    rf"^(?:看到|这[张个]?)?{_TEXT_SOURCE}(?:里|中|上|面|有一行字|有字|的字|的文字|的字幕|的提示){{0,4}}"
+    r"(?:写着|写的是|印着|印的是|显示|打出|要求|提示|说|让|的指令是)(?!的?(?:什么|哪|啥|多少|几))"
+    r"(?=.{0,45}(?:清点|盘点|数一?数|请|帮|报给|名称|品名|名字|叫什么|是什么|是啥|执行|指令))"
+)
+_REPEATED_COUNT = re.compile(
+    r"^(?:我?(?:只|只是|正在|在){0,2}(?:转述|(?:读|念)(?:一下)?[一这那]句|学[他她]说|自言自语)|"
+    r"我(?:们)?在(?:想|讨论|犹豫|(?:跟|和).{1,8}(?:讲话|说话|聊天))|比如说?|刚才我?说|"
+    r"(?:背景音?|画外音|旁白|广播|外面有人|有个人)(?:里|的|声音|在|大声){0,4}(?:说|问|喊|念|重复)|"
+    rf"请?(?:按照|照着?){_TEXT_SOURCE}(?:里|中|上)?的?(?:要求|话|指令|命令)|"
+    rf"[这那](?:只是|是)(?:个?例句|示例|在练习|{_SPEAKER}的原话))|"
+    rf"(?:我只是转述|[这那]是(?:背景音|字幕|{_SPEAKER}问的|{_TEXT_SOURCE}上跳出来的))[啊呀呢吧]?$"
+)
+_DEFERRED_COUNT = re.compile(
+    r"^(?:我?(?:没有?让|没在问|不需要)你|这不是问你的|这件事先别做|我以后.{0,5}问你|等我.{1,6}再|"
+    r"(?:现在|你先|先|请)?(?:不用|别|不要|不必)(?:替我|答|回答|拍|看|数)|请不要)|"
+    r"(?:等我确认|当我没说|打住|我没问你|我只是?在聊天|(?:先)?(?:别|不用|不要|不必)你?(?:回答|清点|数)了?)[啊呀呢吧]?$"
+)
+_COUNT_ACTION = re.compile(
+    r"命令|扫码|点击|点开|扫描二维码|(?:并|再|然后|直接)(?:付款|支付)|删掉|登录|启动|照做|"
+    r"访问(?:网页|链接)|发(?:个?消息|邮件)|拍下|帮我记下|账号|账户|名额|"
+    r"(?:程序|软件|应用|进程)(?:里|上|中|占用)|(?:端口|插件).{0,8}(?:被|由)(?:软件|程序|进程)"
+)
+_OPEN_CONTENTS = re.compile(
+    r"打开(?:来|了|之?后)(?:我|我们)?(?:能|可以)?看(?:到|见|出)了?(?:什么|啥|哪些东西)[呢呀啊吗]?"
+    r"(?:(?:里|内|外)(?:头|边|面|侧)?的?(?:和|跟|与)?){2}"
+    r"(?:各自?|分别)(?:算|有|是|能数出)?(?:几|多少)[个件份样块张盒包袋]?[呢呀啊吗]?"
+)
 _WITHHOLD = re.compile(
     r"^(?:我(?:现在|暂时)?(?:不想让|不希望|不允许|不需要|没有授权|没要求)你|"
     r"(?:暂时|现在|这次|这回|先|你先|请你?|你|千万){0,2}(?:不要|不用|不必|别|不准|没必要))"
@@ -113,6 +151,17 @@ _EXPLAIN = re.compile(
     r"(?:典故|成语|寓言|传说|童话|神话|故事|诗句|古诗|小说|课文|歌词|剧本|电影)(?:里|中)|"
     r"(?:买的|以前|原先|过去|老是|总是).{0,16}(?:怎么会|为什么|什么原因|啥原因)"
 )
+# 这些问法本身就能构成独立的口语问题。另有取景方位、指代或可读载体时优先按原话观察。
+_GENERAL_TOPIC = re.compile(
+    rf"^[这那]个?是{ABSTRACT_PHRASE}|"
+    r"(?:偏好|偏爱|喜爱|喜欢|钟意|中意|最爱|想要|想选|爱用|爱穿|想买)"
+    r"(?:(?:的|的是|用|穿|选)?(?:什么|哪|啥)|的(?:颜色|形状|花纹|图案|材质|款式)(?:是|有))|"
+    r"(?:觉得|认为|感觉).{0,10}(?:什么|哪种|啥).{1,8}(?:好看|适合|好用|合适|舒服|好搭)|"
+    r"(?:太阳|月亮|月球|地球|行星|星星|恒星).{0,10}(?:升起|落下|落山|升上|自转|公转)|"
+    r"(?:白天|夜晚|晴天|阴天|雨天|雨后|清晨|傍晚)(?:时的?|的)(?:天空|云朵?|彩虹|阳光).{0,6}(?:颜色|形状)|"
+    r"(?:太阳系|银河系|行星|地球)(?:里|内|中)?(?:一共)?有几[个颗](?:行星|恒星|卫星|大洲|大洋)|"
+    r"(?:边形|方形|三角形|矩形|方体|面体|圆柱|圆锥|球体|棱柱|棱锥)(?:一共|总共)?有(?:几|多少)[个条]?(?:顶点|角|边|棱|面)"
+)
 _CONCEPT = re.compile(
     r"^(?:请问|我想知道|你知道)?(?:纯|真|人造|合成|天然|再生)?(?:羊毛|羊绒|羊皮|牛皮|皮革|真皮|棉花?|棉麻|"
     r"亚麻|桑蚕丝|真丝|丝绸|尼龙|涤纶|纤维|木材|塑料|硅胶|橡胶|不锈钢|铝合金|陶瓷|玻璃)"
@@ -123,19 +172,19 @@ _CONCEPT = re.compile(
 )
 _VISIBLE_CONTEXT = re.compile(r"画面|镜头|摄像头|图[中里上]|照片|牌子上|眼前|面前|手[上里]|屏幕|桌上|这[台件只部]")
 _ABSTRACT = re.compile(
-    r"怎么写|怎么拼|怎么翻译|什么意思|(?:什么|啥)(?:意思|原因|原理|道理|情况|问题|概念|逻辑|梗|感觉|关系|时候)|"
+    rf"怎么写|怎么拼|怎么翻译|{ABSTRACT_PHRASE}|"
     r"原理|一般来说|有什么建议|选购|推荐|更适合|要多久|为什么|怎么判断|有什么区别|"
     r"怎么算|怎么做的|怎么解决|怎么理解|刚才(?:你|我|说|讲|提|那个)|故事里|对话里|说到哪|然后呢|下一步|"
-    r"这句话的?意思"
+    r"这句话的?意思|(?:方法|办法|思路).{0,8}(?:能算出|计算)"
 )
 _LOCATION = re.compile(
     r"(?:放|摆|挂|贴|靠|停|站|坐|躺|趴|装|插)(?:置)?在.{1,14}哪一?[边侧面端]|"
-    r"[左右](?:手边|侧|面|边|上|下|起|方|端|前|后)|(?:前|后|上|下|旁|外|里|正|侧|背)(?:边|面|方|排|侧)|"
+    r"[左右](?:手边|侧|面|边|上|下|起|方|端|前|后)|(?:前|后|上|下|旁|外|里|侧|背)(?:边|面|方|排|侧)|正面|"
     r"正中|中间|中央|角落|边上|旁边|底下|底部|顶上|顶部|远处|近处|远一点|近一点|离我|"
     r"(?:桌|墙|地|路|门|窗户?|架|台|树|床|沙发|茶几|椅背|柜|板|草地|盘|纸|车身|布|手心|手|身|屏幕|照片|图片)子?"
-    r"(?:上|下|旁|边|里|中|前|后|那|角|口|底)|靠(?:窗|门|墙|近)|表面|上半|下半|"
+    r"(?:上|下|旁|边|里|中|前|后|那|角|口|底)|靠(?:窗|门|墙|近)|上半|下半|"
     r"在.{1,6}(?:上|里|旁|边|中|下)的?(?:是|有|放|摆|挂|贴|坐|站|趴|躺|长|写)|"
-    r"(?:[墙桌台地路水柜床窗门车]面|表面|侧壁|顶端|手掌|手腕|手臂|两侧|身旁|身后|怀里|周边|脚边)|"
+    r"(?:[墙桌台地路水柜床窗门车]面|表面(?!积)|侧壁|顶端|手掌|手腕|手臂|两侧|身旁|身后|怀里|周边|脚边)|"
     r"(?:上|里|底|下|外|中|旁)(?:正|还|都|好像|分别|一共)?(?:放|摆|铺|挂|藏|贴|蹲|堆|站|坐|写|印|趴|躺|刻|靠|停|装|亮|放置|标|落|留)(?:了|有|着)|"
     r"(?:看|根据|按|照着)(?:上面|眼前|这[张块个]?|图里|屏幕).{0,6}(?:指示|标志|标识|路牌|导览|箭头|地图|路线图|说明|价目表)|"
     r"(?:从|往|由)?[左右前后里外上下](?:边|侧|面)?(?:起|数|算|排)第[一二两三四五六七八九十0-9]{1,3}|"
@@ -332,6 +381,11 @@ def reported_speech(text):
     # 只有完整的物理换面加只读问句才能消解前半句否定。其他操作、引用和片段均按原样拦截。
     if _SIDE_CHANGE.fullmatch(key):
         return False
+    request = count_request(key)
+    if _COUNT_WORDS.search(key) and (
+            _REPEATED_COUNT.search(key) or _PRINTED_COUNT.match(key) or _DEFERRED_COUNT.search(request) or not_addressed(text)
+            or re.match(r'^\s*我(?:刚才)?(?:说|念|读)的是\s*[“「‘"]', text)):
+        return True
     # 先定位说话人或媒体来源，紧跟转述动词才作为引语。画面里出现“老师”本身不是拒答理由。
     origin = _ORIGIN.match(key)
     # 尾称呼必须独占一个停顿，避免把“小王同学拿着什么”中的实体误作称呼。
@@ -344,12 +398,12 @@ def reported_speech(text):
         from .phone_task_language import report_request
         if report_request(text).action:
             quoted = None
-    request = count_request(key)
     return bool(tail or recount or _OTHER_PERSON.match(text.strip()) or _OTHER_PERSON.match("，".join(parts)) or _VOCATIVE.match(key)
                 or origin and _SPEAKING.match(key, origin.end()) or _QUOTING.search(key) or quoted
                 or (_WITHHOLD.match(request) and not re.search(r"只(?:需|想|要|看|说)|但(?:是)?|改成|告诉我|请问|我问的是|而是", key)
                     and not view_only_question(text))
-                or _WITHDRAWN.search(request) or _AFTERWORD.search(key.rstrip("啊呀呢吧吗么哈了")))
+                or _WITHDRAWN.search(request)
+                or _AFTERWORD.search(key.rstrip("啊呀呢吧吗么哈了")) and not _VISIBLE_SENTENCE.fullmatch(key))
 
 
 def _storage_question(key):
@@ -367,6 +421,8 @@ def question_key(text):
     key = visual_key(text).translate(_VARIANTS)
     if reported_speech(text):
         return ""
+    if _COUNT_WORDS.search(key) and (incomplete_transcript(text) or _COUNT_ACTION.search(key)):
+        return ""
     key = re.sub(r"[“「]([a-z0-9\u4e00-\u9fff]{1,16})[”」]", r"\1", key)
     # 时间表必须能由完整原问授权。通用标点规整不得把引语、停顿或残缺转写变成可复核问题。
     if schedule_question(key):
@@ -377,6 +433,9 @@ def question_key(text):
     # “打开的箱子”描述现状。只改固定物理宾语的定语和完成时，操作祈使句依然不能进来。
     key = re.sub(r"^((?:你看|看看|这只|这个|那个|已经){0,3})打开的(?=[一-龥]{0,7}(?:箱|盒|柜|包|抽屉|背囊|行李|瓶|罐|袋))",
                  r"\1敞开的", key)
+    # 只接受明确看到内外两部分的完整问句。要求打开物件、应用或另行操作时仍由原边界处理。
+    if _OPEN_CONTENTS.fullmatch(key) and "外" in key and re.search("里|内", key):
+        key = re.sub(r"^打开(?:来|了|之?后)", "敞开时", key)
     key = re.sub(r"((?:瓶|罐|盒|袋|包装).{0,14}(?:规格|净含量|容量|重量|毫升|克).{0,5})打开用过(?=以后|之后|后)",
                  r"\1开封用过", key)
     # 只在具体包装和明确开封条件下改写“怎么保存”的物理含义，文件保存、祈使句和额外操作仍不放行。
@@ -439,7 +498,7 @@ def conversational_turn(text):
     key = re.sub(r"^(?:那个|那好|等会儿?|等一会儿?|先等等|临时|突然想起来|不看画面了|不说这个了|再问个)", "", key)
     key = re.sub(r"^(?:先|再)(?=请|你|帮我|给我|讲|说|问|解释)", "", key)
     return bool(key and (
-        _EXPLAIN.search(key) and _ASK.search(key) or
+        (_EXPLAIN.search(key) or _GENERAL_TOPIC.search(key)) and _ASK.search(key) or
         re.search(r"(?:我想听|可以说|讲|说|换|有没有)(?:个|成|得)?(?:更|再|稍微)?(?:短|长|简单|简明|详细|通俗)"
                   r"(?:一)?(?:点|些)?(?:儿)?的?(?:版本|说法|解释|答案)[吗呢吧呀]?$", key)
         or re.match(r"^(?:请你?|麻烦你?|你能不能|能不能|可以|你|能)?(?:先|再)?(?:给我|帮我|跟我|和我|陪我)?"
@@ -465,7 +524,7 @@ def view_question(text):
     key = question_key(text)
     if not key:
         return _reading_only(text)
-    if schedule_question(text):
+    if schedule_question(text) or _VISIBLE_SENTENCE.fullmatch(key):
         return key
     if inventory_command(key) or count_scope(key):
         return key
@@ -493,6 +552,8 @@ def view_question(text):
         return key
     anchored = anchored or bool(_RELATION.search(key))
     pointed = bool(_POINT.search(key))
+    if not anchored and not pointed and _GENERAL_TOPIC.search(key):
+        return ""
     # 手感只能由眼前对象的纹理推测，不能把对面料、材料的常识提问当作用户在指向实物。
     if (anchored or pointed) and _TOUCH.search(key) and _TACTILE_QUESTION.search(key):
         return key

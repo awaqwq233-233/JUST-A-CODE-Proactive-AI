@@ -319,7 +319,7 @@ def step_m0(args):
     log(f"GUI 启动：{m0_python} {os.path.join(PROJECT_ROOT, 'main.py')} --gateway --gui")
     log("在「百炼配置」保存凭据后可管理实时音色，默认 Tina。安装器只在本机校验银狼参考音。启用本地语音须按 docs/INSTALL.md 配置模型并启动固定后端。")
     log("音色前端资源安装：prepare_native_voice.py --model-dir <GGUF目录>/voice-frontend --download-models --self-test")
-    log("手机物品、品牌及连续短问答需要 visual_focus=1、phone_question=1。旧机器停止后端后，用项目 Python 运行 new_computer_download/update_native_backend.py --build。")
+    log("手机识图、短问和长回答需要 visual_focus=1、phone_question=1、phone_explain=1。旧机器停止后端后，用项目 Python 运行 new_computer_download/update_native_backend.py --build，再用 new_computer_download/prepare_phone_voice.py --reference voices/silverwalf_voice.wav 重建本地音色片段。")
     log(f"Qwen 独立只读验证：{m0_python} {os.path.join(PROJECT_ROOT, 'verify_toolcall.py')}")
     if not args.skip_transcription_model:
         prepared = run_cmd([m0_python, os.path.join(SCRIPT_DIR, "prepare_transcription.py"),

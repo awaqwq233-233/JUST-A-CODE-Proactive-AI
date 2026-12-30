@@ -12,7 +12,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-from new_computer_download.start_m0_backend import check_checkout, ensure_free_ports
+from new_computer_download.start_m0_backend import check_checkout, checked_engine_patch, ensure_free_ports
 
 
 def git(directory, *arguments):
@@ -28,7 +28,7 @@ def update_engine(directory, lock):
     if git(directory, 'rev-parse', 'HEAD').strip() != engine['commit']:
         raise ValueError('引擎 commit 与 backend.lock.json 不符，未修改源码')
     current = git(directory, 'diff', 'HEAD', '--no-ext-diff')
-    patch = ROOT / engine['patch']
+    patch = checked_engine_patch(ROOT, engine)
     expected = patch.read_text(encoding='utf-8')
     if current.strip() == expected.strip():
         return False

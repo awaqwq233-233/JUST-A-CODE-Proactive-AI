@@ -126,7 +126,21 @@ def local_parts(text):
     line = _literal(text)
     if not line or len(line) > 160:
         return (_LONG,)
-    limit = 31
+    return _partition(line, 31) or (_LONG,)
+
+
+def conversation_parts(text):
+    """普通回答尽量在同一段合成。超长时按语义断开，不能用任务中心的回执占位。"""
+    if not isinstance(text, str) or not 0 < len(text) <= 112 or re.search(r"[<>\x00-\x1f\x7f]", text):
+        return ()
+    line = _literal(text)
+    if not line or len(line) > 144:
+        return ()
+    return _partition(line, 72, ideal=48)
+
+
+def _partition(line, limit, *, ideal=24):
+    """按标点和连词选取停顿，不拆开计量单位、型号和日期。"""
     if len(line) <= limit:
         return (line,)
     blocked = {i for span in _PROTECTED.finditer(line) for i in range(span.start() + 1, span.end())}
@@ -141,7 +155,7 @@ def local_parts(text):
             if start not in best:
                 continue
             score, parts = best[start]
-            cost = score + 30 + pause + (24 - (end - start)) ** 2 / 12
+            cost = score + 30 + pause + (ideal - (end - start)) ** 2 / 12
             if end not in best or cost < best[end][0]:
                 best[end] = cost, (*parts, line[start:end].strip())
-    return best.get(len(line), (0, (_LONG,)))[1]
+    return best.get(len(line), (0, ()))[1]

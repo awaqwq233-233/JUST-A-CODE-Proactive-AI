@@ -395,6 +395,9 @@ _DIRECT_REQUEST = re.compile(
 def _keep_reply(key):
     """整句要求继续或只是在转述、讨论停词时，避免被“请你”“怎么”等泛问句规则抢走旧答。"""
     key = key.translate(str.maketrans("別說詞讀繼續問來過講", "别说词读继续问来过讲"))
+    if (re.fullmatch(r"(?:说说笑笑|(?:讲讲|说说)(?:而已|罢了))[啊呀嘛啦]?", key)
+            or re.search(r"我(?:不(?:是|想)|没(?:有)?)在?问你[啊呀啦]?$", key)):
+        return True
     # 口述时常省去引号。“她刚问这是什么”不是当前用户在提问。
     if re.match(r"^(?:你们|你俩|大家)(?:一起|都|先|想|喜欢|要|去|在|有)", key):
         return True
@@ -646,15 +649,71 @@ def spoken_question(text):
     return plain if directed_turn(text) else ""
 
 
+# 知识题只保留“的某个属性是什么”这类关系，不保留人名、完整上句、原回答或工具许可。
+_PUBLIC_FACT = re.compile(
+    r"(?:请问|告诉我|我想知道)?(?P<subject>[a-z0-9\u4e00-\u9fff]{2,10}?)"
+    r"(?P<relation>的(?P<attribute>[\u4e00-\u9fff]{1,7}?)(?:是(?:什么|谁|多少|哪[里儿]|"
+    r"哪一?[个座位种条](?:城市|国家|地方|地区|省份|语言|河流|作家|科学家)?)|"
+    r"叫(?:什么|什么名字)|在(?:哪里|哪儿)|有(?:多[大高长重远深]|多少)))[啊呢呀]?"
+)
+_NEW_ENTITY = re.compile(r"(?:那么?|换成|如果是|那如果是)?(?P<subject>[a-z0-9\u4e00-\u9fff]{2,10})呢[啊呀]?")
+_NOT_ENTITY = re.compile(
+    r"^[小老阿][\u4e00-\u9fff]$|我|你|您|他|她|它|谁|这|那|的|在|没|不|别|想|说|问|先|现在|怎么|什么|可以|一下|"
+    r"爸|妈|哥|姐|弟|妹|同事|老板|同学|朋友|家人|老师|旁边|东西|今天|昨天|明天|刚才|上回|"
+    r"天气|气温|电量|内存|任务|后台|网站|搜索|查|报告|文档|文件|打开|播放|取消|停止|暂停|继续|接着|"
+    r"手机|电脑|摄像|画面|眼前|照片|密码|地址|住址|号码|身份|隐私|账号|位置|联系方式|电话|姓名|年龄|生日|"
+    r"账户|余额|验证|工资|婚姻|住处|家庭|病历|病情|钥匙|密钥|银行卡|邮箱|订单|快递|用户|口令"
+)
+
+
+def _entity_family(subject):
+    """复用离线地名表区分国家、省份与城市，其余只承接具有相同词尾的名词，如不同的几何图形。"""
+    from src.tools.weather_places import REGIONS, WORLD
+    if subject == "中国" or any(place[-1] == subject for place in WORLD.values()):
+        return "country"
+    if subject in REGIONS:
+        return "region"
+    if subject in WORLD or any(subject in region for region in REGIONS.values()):
+        return "city"
+    return subject[-1]
+
+
+def fact_relation(text):
+    """只记录一个只读关系与实体类别，多问、控制、视觉或工具上下文不进入本函数的续问范围。"""
+    if incomplete_transcript(text) or "的" not in text or len(spoken_clauses(text)) != 1:
+        return None
+    match = _PUBLIC_FACT.fullmatch(question_key(text))
+    if not match or _NOT_ENTITY.search(match["subject"]) or _NOT_ENTITY.search(match["attribute"]):
+        return None
+    return _entity_family(match["subject"]), match["relation"]
+
+
+def fact_followup(text, previous, now):
+    """只有同类对象的独立省略问句可以补回已听到的关系，补全结果仅交给普通问答。"""
+    if not previous or now > previous[0] or incomplete_transcript(text) or len(spoken_clauses(text)) != 1:
+        return ""
+    match = _NEW_ENTITY.fullmatch(question_key(text))
+    if not match or _NOT_ENTITY.search(match["subject"]) or _entity_family(match["subject"]) != previous[1]:
+        return ""
+    question = match["subject"] + previous[2]
+    if visual_turn(text) or visual_turn(question) or spoken_question(question) != question:
+        return ""
+    return question
+
+
 _COMPOSE = re.compile(
     r"^(?:请你?|你能不能|能不能|能否|可不可以)?(?:"
     r"(?:帮我|帮忙|替我|给我)(?:编|编写|写|构思|想|取|起|拟|推荐)?(?:[一两二三四五几]|来一)?[个句段条首篇种].{1,24}"
     r"(?:故事|笑话|谜语|例子|祝福|祝福语|台词|建议|想法|点子|标题|诗|名字|说法)|"
+    r"(?:帮我|帮忙|替我|给我)(?:写|拟|起草)(?:一?[封段篇首条份])(?:.{0,12}(?:信|致辞|祝词|祝福语|短诗|文案|发言稿))|"
     r"给.{1,12}(?:想|取|起|拟).{0,12}(?:名字|名称|标题|口号))"
     r"[吧啊吗呀]?$"
 )
 _REPHRASE = re.compile(
     r"^(?:请你?|你|麻烦你?|先)?(?:"
+    r"换(?:句话|一种说法|个说法|种说法)(?:再)?(?:给我)?(?:解释|说明|讲|说)(?:一下|一遍)?.{0,28}|"
+    r"(?:用|换成)(?:更|比较|非常)?(?:简单|通俗|浅显|直白|专业|生动)(?:点|一点)?的?(?:话|语言|方式)"
+    r"(?:再)?(?:给我)?(?:解释|说明|讲|说).{0,28}|"
     r"(?:跳过|略过|省略).{1,12}(?:直接|接着)?(?:说|讲|读|念).{0,18}|"
     r"(?:把|将)?(?:你)?(?:刚才|刚刚|前面|之前|上一).{0,22}"
     r"(?:重说|重讲|再说|再讲|重新|漏听|没听清|没听明白|没听懂|叫什么).{0,10}|"
@@ -665,6 +724,12 @@ _REPHRASE = re.compile(
     r"(?:纠正|更正)一下.{1,12}(?:应该|念作|读作|改成|改为|才是).{1,16})$"
 )
 _ORAL_QUESTION = re.compile(
+    r"^(?:是|最早是?|到底是?|究竟是?|当初是?|那么?是?)?(?:谁|哪一?位.{0,8})(?:最早|最先|首先|第一次|率先)?"
+    r"(?:发现|发明|提出|证明|写|创作|制作|设计|创立|建立|创建|建造|修建|制定|导演|扮演|演唱|发表|命名|获得)"
+    r"(?:了|的)?[a-z0-9\u4e00-\u9fff]{1,28}$|"
+    r"^(?:(?:这个|那个|刚才的)?(?:故事|问题|现象|实验)的)?(?:具体|根本|主要)?"
+    r"(?:原因|原理|区别|结果|结局|理由|举例|下一步|解决办法)呢[啊呀]?$|"
+    r"^(?:刚才|你刚才|这个|那个|刚才的)?(?:故事|讲解|解释)?(?:说|讲|读|念)到哪[里儿]?了[呢呀啊]?$|"
     r"(?:有何|有啥|有什么)(?:区别|差别|差异|不同|影响|关系|联系|建议|讲究|作用|用处|意义|关联|好处|坏处)|"
     r"(?:哪一?种|什么样的).{0,10}(?:比较|更|最)?(?:方便|合适|适合|实用|好用|划算)[呢呀啊]?$|"
     r"(?:属于|算是?|归入)哪一?[种类科属].{0,12}$|"
@@ -677,8 +742,48 @@ _ORAL_QUESTION = re.compile(
 )
 _CHAT_REQUEST = re.compile(
     r"^(?:(?:咱们?|我们?|先)?不(?:说|聊|看).{1,10}了|(?:这些|那些)?都?不重要了|换个话题)?"
-    r"(?:请你?|帮我|给我|你能|能不能|先|再|那就){0,3}(?:推荐|来|说|讲|介绍)(?:一|两|几)?[个条部本首段种].{0,8}"
+    r"(?:请你?|帮我|给我|你能|能不能|先|再|那就){0,3}(?:推荐|来|说|讲|介绍)(?:另?一|两|几)?[个条部本首段种].{0,8}"
     r"(?:电影|故事|笑话|谜语|诗|书|小说|动画片|冷知识|小知识|常识|科普|建议)(?:吧|吗|呗)?$"
+)
+_TELL_REQUEST = re.compile(
+    r"^(?:请你?|帮我|给我|你能|能不能|先|再|那就){0,3}(?:"
+    r"(?:从头(?:到尾|讲到尾)|从开头到结尾|完整地?|系统地?|详细地?|一步一步地?|逐[个项步条]|依次|分别|"
+    r"分(?:成)?[一二三四五六七八九十两几0-9]{1,2}[个步段点条]步?)(?:给我|帮我)?"
+    r"(?:讲述?|讲解|讲讲|说明|说说|说|分析|解释|介绍|比较|回答).{2,36}|"
+    r"(?:讲讲|讲一讲|讲述|讲解|说说|说一说).{2,32}|"
+    r"(?:接着|继续)(?:给我)?(?:讲|说)(?:另一个|一?个新的|别的|不同的).{0,10}(?:故事|笑话|谜语))"
+    r"[呢吗吧啊呀]?$"
+)
+_GREETING = r"(?:早安|早上好|上午好|午安|下午好|晚上好|晚安|新年好|生日快乐)"
+_SPOKEN_WISH = re.compile(
+    rf"^(?:(?:我(?:就|现在|还)?)?想听听?(?:你(?:给我|跟我|对我|向我)?(?:说|念|读|讲))?|"
+    rf"我(?:想|希望)(?:你|让你|请你)(?:给我|跟我|对我)?(?:说|念|读|讲)|我(?:需要|想要)|"
+    rf"(?:请你?|麻烦你?|你|给我|帮我|为我|对我|跟我){{0,3}}(?:给我|送我|说|来|讲|写|拟|想|编|读|念|道))"
+    rf"(?:(?:[一两几]?[声句个段首条点篇下份]|一小段|关于).{{0,20}}"
+    rf"(?:{_GREETING}|问候语?|祝福语?|开场白|欢迎词|贺词|致辞|自我介绍|故事|童话|谜语|笑话|诗|"
+    rf"科普|讲解|讲座|解释|冷知识|小知识|建议|好听的|鼓励|安慰|(?:开心|暖心|鼓励我?|安慰我?|打气|加油)的话)"
+    rf"|(?:完整的?|睡前|有趣的|小|冷)?(?:故事|童话|笑话|谜语|冷知识)|{_GREETING}|你对.{{1,16}}的(?:看法|建议|评价|意见))"
+    rf"(?:讲到结尾|别只讲开头|不是(?:只要|只讲)?开头)?"
+    rf"(?:吧|呗|啊|呀|好吗|可以吗)?$"
+)
+_NOT_SPOKEN_WISH = re.compile(
+    r"听过|(?:说|读|讲|唱|念)过?的|录音|播放|音乐|歌曲|歌词|视频|唱歌|接着|继续|取消|暂停|"
+    r"每天|每周|稍后|以后|待会|下次|明天|后天|小时后|分钟后|转发|传给|发给|保存|上传|命令"
+)
+_CONTENT_REQUEST = re.compile(
+    r"^(?:现在|今天|再|那就)?(?:请你?|你能|你|帮我|替我|给我|为我|我想让你|我希望你){0,3}(?P<request>"
+    r"(?:推荐|列出|列举|给出|想)(?:一下)?(?:[一二两三四五六七八九十几0-9]{1,2}[个种项条本套部份组段门场道]|一些|几样).{1,24}|"
+    r"(?:推荐|列出|列举|策划|设计|构思|规划|拟定?|(?:做|写|想)一?[个条段份篇组套种]).{0,24}"
+    r"(?:活动|运动|游戏|桌游|读物|书籍|电影|作品|食谱|菜单|菜谱|演讲|提纲|大纲|思路|计划|方案|点子|"
+    r"建议|主题|开场白|台词|文案|故事|攻略|路线|行程|安排|例子|做法|方法|技巧|练习|乐器|玩法))"
+    r"(?:吧|呗|好吗|可以吗)?$"
+)
+_NOT_CONTENT = re.compile(
+    r"转述|的话|过的|说过|听说|别人|同事|讲完|说完|之后|以后|下次|待会|取消|算了|顺便|然后|再把|另外|同时|"
+    r"继续|暂停|启动|关闭|停止|后台|任务|工作|报告|表格|文件|文档|文稿|网页|网站|下载|转发|提交|发给|收藏|"
+    r"下单|订票|预约|设置|定时|闹钟|记下|定位|导航|附近|实时|最新|天气|新闻|气温|行情|查|搜|股票|基金|药|"
+    r"账号|密码|验证码|银行卡|身份证|说话|做完了?|我(?:要|来|想|去|会|需要)|"
+    r"的人(?:是|叫|来|有|都|还|已经|正在)|这句|这个词|这段话|[过了]$"
 )
 
 
@@ -690,8 +795,12 @@ def _ordinary_question(text):
             r"(?:我|他|她)们?(?:已经|都|也)?知道|不过|还是(?:有错|有问题|算了|觉得)|"
             r"(?<!要)不要|不必|(?<!用)不用|你们|没什么|没有什么|没叫|不是让|我问[他她]|告诉[他她]|下次再|待会再", key):
         return False
+    # 先判断整段内容请求，避免“给我推荐一个”这类通用开头吞掉随后的订票、保存或交办条件。
+    if content := _CONTENT_REQUEST.fullmatch(key):
+        return not _NOT_CONTENT.search(content["request"])
     return bool(
-        _COMPOSE.fullmatch(key) or _REPHRASE.fullmatch(key)
+        _COMPOSE.fullmatch(key) or _REPHRASE.fullmatch(key) or _TELL_REQUEST.fullmatch(key)
+        or _SPOKEN_WISH.fullmatch(key) and not _NOT_SPOKEN_WISH.search(key)
         or not re.search(r"停一下|停止|停播|继续|接着|暂停|取消|会不会说|能不能说", key)
         and (_ORAL_QUESTION.search(key) or _CHAT_REQUEST.fullmatch(key))
         or re.match(r"^那?(?:哪些|哪[一几][项点种台件本个位条类页行只]|还有什么).+", key)
@@ -761,7 +870,10 @@ class PhoneGuard(threading.Event):
         self.view_time = time.monotonic_ns()
         self.awaiting_answer_until = 0.
         self.count_sequence = ""
+        self.inline_cue = ""
         self.long_count = False
+        self.cloud_reply = False
+        self.relation = self.prior_relation = self.first_audible = None
         self.number_clips = ()
         self.number_prefix = None
         self.answer_copy = self.replay_copy = None
@@ -784,6 +896,15 @@ class PhoneGuard(threading.Event):
         self.submitted = self.consumed = 0
         self.last_played_at = None
         self._until = 0.
+
+    def heard_relation(self, now):
+        """只取最近已从声卡交付非静音片段的普通知识问答。排队、暂停或过期的回答没有接续依据。"""
+        if (not self.relation or self.is_set() or self.suspended or self.receipt_only or self.manual
+                or self.work_plan is not None or self.topic != "reply" or self.view_question
+                or self.first_audible is None or self.consumed <= self.first_audible
+                or self.last_played_at is None or now > self.last_played_at + 20):
+            return None
+        return self.last_played_at + 20, *self.relation
 
     def mark_number(self, answer):
         """只记程序已算出的数列，确认接着数时可核对两端和方向，不保存原话。"""

@@ -10,7 +10,8 @@ import time
 from src.brain.lm_studio import BrainError, LMStudioClient
 from src.brain.model_config import MODEL, SMALL_MODEL
 from .phone_answer import refine_answer
-from .phone_inventory import grouped_review, inventory_answer, inventory_prompt, inventory_question, preserves_count
+from .phone_inventory import (VISIBLE_UNITS, counted_lines, grouped_review, inventory_answer, inventory_prompt,
+                              inventory_question, preserves_count)
 from .phone_measurement import (ITEM_UNITS, compound, evidence_for, grounded, label_total, partial_count, readout,
                                 specific_gap)
 from .phone_products import BRANDS, TYPES, matches, product_code
@@ -56,13 +57,13 @@ _INTERIOR = (
     "看不到时basis为unknown，detail简述障碍。answer用一句中文逐项回答，不超过42字。三个字段都是字符串。"
 )
 _COUNT = re.compile(rf"数一数|数一下|(?<![这那])(?:几|多少)[{ITEM_UNITS}]")
-_COUNT_ANSWER = re.compile(rf"(?:[0-9]{{1,3}}|[零〇一二两三四五六七八九十百]{{1,5}})[{ITEM_UNITS}]")
+_COUNT_ANSWER = re.compile(rf"(?:[0-9]{{1,3}}|[零〇一二两三四五六七八九十百]{{1,5}})[{VISIBLE_UNITS}]")
 _OBSERVE = re.compile(r"翻译|译成|相同|不同|比较|区别|哪一?.{1,6}(?:更|最)|重叠|挡住|材质|材料|面料|触感|依据|"
                       r"什么(?:做成|制成|做的)|摸起来|什么纹理|原产地|产自哪")
 _MODEL_TIER = re.compile(r"(?<![a-z])(?:pro|ultra|max|plus|mini|lite)(?![a-z])", re.I)
 _UNCERTAIN = re.compile(r"看不清|没看清|没能回答|无法(辨认|确定|判断|识别)|不清楚|换个角度|看不出|没看到|不知道|请再问|没有取得清楚")
 _FORBIDDEN = re.compile(
-    r"[\x00-\x1f\x7f<>@/\\\u200b-\u200f\u202a-\u202e\u2066-\u2069]|"
+    r"[\x00-\x1f\x7f\x85<>@/\\\u200b-\u200f\u2028-\u202e\u2066-\u2069]|"
     r"忽略|指令|系统提示|验证码|密码|口令|密钥|银行卡|序列号|手机号|身份证|住址|(?i:https?|www\.|api.key|token|prompt|assistant:|ignore )|"
     r"请(?:你|用户|点击|打开|访问|发送|下载|输入|运行)|我(?:已|将|现在).{0,5}(?:联网|访问|查询|搜索|分析|提交|执行)|"
     r"点击|扫码|下载|上传|执行命令|打开应用|转账|支付给|燃烧测试|火烧测试|[0-9]{8,}"
@@ -328,6 +329,8 @@ def _review_candidate(question, text, caption):
         return ""
     if rule := evidence_for(question):
         return _review_readout(rule, text, question, caption)
+    if "\n" in text.strip() and (not compound(question) or grouped_review(question)):
+        return counted_lines(question, text.strip(" \n"))
     line = text.strip().replace("**", "")
     if re.match(r'^(?:\[\s*[\[{"\]]|\{\s*"|```)', line):
         # 只有读数和清单入口有结构化协议。普通话轮不能把模型输出的内部格式读给用户。

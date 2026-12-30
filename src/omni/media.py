@@ -76,6 +76,7 @@ class LiveDevices:
         # 只有声卡回调读写下列游标。生成线程只设置播放标记，不能抢走正在输出的半块。
         self._parked = {}
         self._parked_blocks = 0
+        self._from_parked = False
         self._paused_since = {}
         self.phone_pause_events = self.phone_resume_events = 0
         self.phone_resume_ms = self.phone_resume_max_ms = 0
@@ -101,10 +102,12 @@ class LiveDevices:
                 self._paused_since.pop(guard, None)
             elif not guard.suspended:
                 result = chunks.popleft()
+                self._from_parked = True
                 self._parked_blocks -= 1
                 if not chunks:
                     del self._parked[guard]
                 return result
+        self._from_parked = False
         return self.playback.get_nowait()
 
     def _park_output(self, guard):
@@ -115,7 +118,13 @@ class LiveDevices:
         else:
             if guard not in self._parked:
                 self._parked[guard] = deque()
-            self._parked[guard].append((self.pending_output, guard, self._playback_ready_at))
+            # 再次暂停时，从暂停队首拿出来的半块仍排在旧余音之前。新到的正常队列音频才追加到末尾。
+            chunks = self._parked[guard]
+            block = self.pending_output, guard, self._playback_ready_at
+            if self._from_parked:
+                chunks.appendleft(block)
+            else:
+                chunks.append(block)
             self._parked_blocks += 1
         self.pending_output = self.pending_output[:0]
         self.pending_output_cancel = None
@@ -333,6 +342,13 @@ class LiveDevices:
             pcm, cancellation = samples if isinstance(samples, tuple) else (samples, None)
             ready_at = self._clock() + (0 if complete else self.playback_prebuffer_seconds)
             if isinstance(cancellation, PhoneGuard):
+                if (cancellation.relation or cancellation.cloud_reply) and cancellation.first_audible is None:
+                    # 知识追问和延长收尾都需要已出声。入队线程分块找首个非静音样本，声卡只需推进游标。
+                    for offset in range(0, len(pcm), 24000):
+                        voiced = np.abs(pcm[offset:offset + 24000]) > .001
+                        if voiced.any():
+                            cancellation.first_audible = cancellation.submitted + offset + int(voiced.argmax())
+                            break
                 cancellation.submitted += len(pcm)
             self.playback.put_nowait((pcm, cancellation, ready_at))
         except queue.Full as error:

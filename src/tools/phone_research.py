@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import date
 import re
 import time
 import unicodedata
@@ -176,12 +177,13 @@ _UNITS = {
     "时间": {"年": 1, "月": 1, "日": 1, "号": 1, "点": 1, "时": 1},
     "数量": {unit: 1 for unit in "个本册件套台份次条张座位把支人只名页杯箱瓶双"},
 }
+TICKET_TYPE = r"(?:成人|全价|学生|儿童|老人|半价)票"
 _MEASURES = {
     "时长": r"续航时间|续航|耗时|时长|多久|多长时间|几小时|多少(?:分钟|小时|天)|需要多长",
-    "重量": r"重量|重多少|多重|多少(?:公?斤|千?克)|净重",
+    "重量": r"重量|重多少|重几克|多重|多少(?:公?斤|千?克)|净重",
     "面积": r"面积|多少平(?:方)?",
     "距离": r"距离|海拔|高度|长度|宽度|厚度|直径|多(?:高|长|宽|厚|远)|多少(?:[毫厘千]?米|公里)|有几米",
-    "价格": r"多少钱|价格|多少元|售价|票价|门票|收费|费用|免费|免票|定价|零售价|指导价|报价|标价|原价|价钱|卖多少",
+    "价格": TICKET_TYPE + r"(?:价(?!格))?|多少钱|价格|多少元|售价|票价|门票|收费|费用|免费|免票|定价|零售价|指导价|报价|标价|原价|价钱|卖多少",
     "容量": r"(?:电池|电芯|额定)?容量|容积|多少(?:毫升|升|毫安时?|安时|mah|gb|tb)",
     "功率": r"功率|多少瓦",
     "电压": r"电压|多少伏",
@@ -218,7 +220,8 @@ _PROCESS = re.compile(r"折射|反射|散射|色散|衍射|照射|蒸发|凝结|
                       r"在.{1,12}作用下|经过.{1,10}后|受.{1,10}影响|发生.{1,8}反应")
 _DERIVED_NAME = re.compile(r"\s*(?:色|光圈|光斑|图案|纹理|斑纹|造型|样式|般的|特效|贴纸|模拟器|风格|"
                            r"形(?:状|的|图)|状(?:的|物)|图像|照片|视频|图片|滤镜|预警|预报|路径|示意图)")
-_OPENING = re.compile(r"不开放|开放|开馆|开门|营业(?!额|收入|利润|成本|收益)|闭馆|闭门|闭园|休馆|休息|暂停参观|开园|开市|闭市|休市|停业|歇业|迎客|关门")
+_OPENING = re.compile(r"不开放|开放|开馆|开门|营业(?!额|收入|利润|成本|收益)|闭馆|闭门|闭园|休馆|休息|暂停参观|"
+                      r"开园|开市|闭市|休市|停业|歇业|迎客|关门|(?:开始|停止)?入(?:场|馆)")
 _LOCATION = re.compile(r"分布(?:在)?|在哪里|在哪儿|在哪(?:个|座|一)?站?|位置|什么地方|地址|哪里|哪(?:一|个|座)?站")
 _TRANSIT = re.compile(r"换乘|转乘|中转|转车|换车")
 _PROTOCOL = re.compile(r"蓝牙|bluetooth|wi-?fi|usb|hdmi|固件|系统|安卓|android|ios")
@@ -227,6 +230,9 @@ _VERSION = re.compile(r"(?:蓝牙|bluetooth|wi-?fi|usb|hdmi|版本号?|固件|�
 _EXTENSION = re.compile(r"(?:分机(?:号(?:码)?)?|转接)\s*(?:为|是|:)?\s*(\d{2,5})(?!\d)")
 _CONTACT = re.compile(r"咨询电话|咨询热线|服务电话|客服电话|咨询号码|电话(?!机|卡|线|会议)|热线|联系方式|怎么联系|联系渠道|公共咨询")
 _WIRELESS = re.compile(r"无线连接|连接方式|连接标准|连接协议|通信协议|无线协议|协议版本|无线标准|支持协议")
+_VENUE = re.compile(r"博物馆|博物院|美术馆|科技馆|图书馆|纪念馆|海洋馆|水族馆|天文馆|艺术馆|展览馆|"
+                    r"文化馆|展览中心|动物园|植物园|公园|游乐园|景区|剧院")
+_NAMED_VENUE = re.compile(r"[\u4e00-\u9fff]{2,18}(?:" + _VENUE.pattern + r")")
 _FREE = re.compile(r"(?:门票|票价|入场|参观)?\s*:?\s*(?:免费|免票|不收费)(?:入场|参观|开放|通行)?")
 _MATERIAL = re.compile(r"不锈钢|铝合金|钛合金|纯钛|钛|镁合金|钢化玻璃|玻璃|铝|铸铁|钢|纯铜|铜|(?<!重)金属(?!析出|离子)|实木|竹材|竹制|木材|"
                        r"木质|陶瓷|塑料|聚碳酸酯|聚丙烯|树脂|真皮|皮革|硅胶|橡胶|羊毛|纯棉|尼龙|亚克力|碳纤维|abs|pvc")
@@ -322,6 +328,8 @@ class _Focus:
     season: str
     parts: frozenset
     camera_url: str = ""
+    ticket: str = ""
+    visit_season: str = ""
 
 
 def _seasons(text):
@@ -343,12 +351,16 @@ def _case_subject(text):
     return subject if len(subject) >= 2 else ""
 
 
+def opening_words(text):
+    """归一问句末尾的口语开闭表达。只供焦点和固定入口判断，不改写正文或原始查询。"""
+    text = re.sub(r"(?:开不开(?:门|馆|园)?|开不开放|营不营业)[呢吗啊呀嘛]?$", "是否开放", text)
+    return re.sub(r"((?:周|星期|礼拜)[一二三四五六日天])开[吗呢呀嘛]?$", r"\1开放", text)
+
+
 def _focus(query):
     """只依据问题本身归纳焦点，来源内容绝不参与下一次出网参数。"""
     text = _fold(query).strip(" ,.。!?")
-    # 仅转换问句结尾。网页原文中的否定词和原始检索词都保留。
-    text = re.sub(r"(?:开不开(?:门|馆|园)?|开不开放|营不营业)[呢吗啊呀]?$", "是否开放", text)
-    text = re.sub(r"(?<=周[一二三四五六日])开[吗呢呀]?$", "开放", text)
+    text = opening_words(text)
     text = re.sub(r"(?:\s+|^)(?:官方|原厂|官网)(?:提供的)?(?=\s|说明|续航|参数|保养|价格|规格)", " ", text).strip()
     original = text
     seasons = _seasons(text)
@@ -394,7 +406,7 @@ def _focus(query):
     elif _OPENING.search(text) and not re.search(_MEASURES["价格"], text):
         kind = "开闭"
         if re.search(r"几点|什么时候|时间|几时", text):
-            cue = "关门" if _CLOSED.search(text) else "开门"
+            cue = "停止入馆" if _LAST_ENTRY.search(text) else "关门" if _CLOSED.search(text) else "开门"
         topic = _OPENING.sub("", re.sub(r"(?:周[一二三四五六日末]|几点|几时|时间|什么时候|是否|是|会)", "", text))
     elif _GUIDE.search(text) and not any(re.search(pattern, text) for pattern in _MEASURES.values()):
         kind, cue = "资料", "维修手册" if "维修手册" in text else "说明书"
@@ -440,6 +452,16 @@ def _focus(query):
         topic = topic.replace("原版", "")
     if kind in _UNITS:
         topic = re.sub(r"官方|官网|原厂|使用说明书|用户手册|说明书|规格参数|技术参数|参数|规格", "", topic)
+    ticket = visit_season = ""
+    if kind == "价格":
+        if match := re.search(TICKET_TYPE, original):
+            ticket = match[0]
+        elif re.search(r"门票|票价|(?:馆|院|园|景区|景点|剧场)(?:是否|收不|要)?(?:免费|收费)", original):
+            ticket = "门票"
+            topic = re.sub(r"(?:开放|参观|收不)(?=[呢吗嘛]?$)", "", topic)
+    if (ticket or kind == "开闭") and (match := re.search(r"旺季|淡季", topic)):
+        visit_season = match[0]
+        topic = topic.replace(visit_season, "")
     topic = _QUESTION.sub(" ", topic).strip(" 的呢吗呀啊吧是有")
     if not topic:
         topic = cue if kind == "版本" else text
@@ -449,7 +471,7 @@ def _focus(query):
     return _Focus(topic, kind, cue, _tokens(topic), _facets(text), target,
                   bool(target and schedule(query)), bool(target and annual_schedule(query)),
                   "".join(sorted(seasons)) if seasonal and kind in ("方法", "温度") else "", _parts(original),
-                  phone_camera_specs.target_url(query))
+                  phone_camera_specs.target_url(query), ticket, visit_season)
 
 
 def _entity_query(query, focus):
@@ -492,6 +514,10 @@ def _entity_query(query, focus):
 def _alternate(query):
     """用连续的对象和焦点重查，消除开头问词被当作词典查询的影响。"""
     focus = _focus(query)
+    if focus.ticket or focus.visit_season:
+        # 补查不退化为泛泛的场馆“价格”，保留日期、票种、淡旺季和所问对象。
+        candidate = query + " 官方"
+        return candidate if safe_query(candidate) else ""
     if focus.parts and len(focus.qualifiers["型号"]) == 1:
         # 部件问题不能缩写成整机参数。检索首词若只是品牌，改以完整系列名加型号开头，保留原条件。
         parts = re.fullmatch(r"([\u4e00-\u9fff]{2,12})\s*([A-Za-z][A-Za-z0-9 .+-]{1,54})\s*([\u4e00-\u9fff].*)", query)
@@ -584,6 +610,12 @@ class _Sources:
         points += 3 * int(host.endswith(_OFFICIAL))
         if focus.topic and focus.topic in title:
             points += 5
+        if focus.ticket:
+            # 票种和常规收费说明优先于主题日、特殊人群、预约或停车信息。
+            points += 6 * int(focus.ticket in preview)
+            points += 5 * int(bool(_TICKET_AMOUNT.search(preview)))
+            if focus.ticket == "门票" and _RESTRICTED_TICKET.search(title):
+                points -= 12
         if focus.season:
             points += 8 * int(focus.season in _seasons(preview))
             points += 4 * int(bool(re.search(r"养护|养殖|栽培|如何养|怎么养|保养", title)))
@@ -694,6 +726,77 @@ def _specifications(page, body):
                 yield line, raw
 
 
+_DAY_OF_YEAR = r"(?:1[012]|0?[1-9])月(?:3[01]|[12]\d|0?[1-9])日"
+_ANNUAL_RANGE = rf"每年{_DAY_OF_YEAR}(?:至|到)(?:次年|来年)?{_DAY_OF_YEAR}"
+_VISIT_TIME = r"[:：] *(?:[01]?\d|2[0-3])[:：][0-5]\d"
+_ENTRY = rf"{_ANNUAL_RANGE}(?:采用|实行|为)[淡旺]季开放时间 +(?:开放入馆|开馆|入场|开园)时间{_VISIT_TIME}"
+_STOP = rf"{_ENTRY} +停止(?:入场|入馆)时间{_VISIT_TIME}"
+_CLOSE = rf"{_STOP}(?: +[\u4e00-\u9fff、]{{2,16}}停止(?:入场|入馆)时间{_VISIT_TIME})? +(?:闭馆|闭园)时间{_VISIT_TIME}"
+_SEASON_TICKET = rf"{_ANNUAL_RANGE}为[淡旺]季[，,] *大?门票 *\d+(?:\.\d+)?元(?:/人)?"
+_TARIFF = rf"(?:门票价格|票价)(?:[:：] *| +){_SEASON_TICKET}(?:[；;] *| +){_SEASON_TICKET}"
+_TARIFF_ROW = re.compile(_TARIFF + r"(?=[。！\n]|(?:[；;] *| +)[\u4e00-\u9fff]{2,10}(?:馆|厅|展)门票[:：])")
+_HOURS_FIELDS = {
+    "开门": re.compile(_ENTRY + r"(?= +停止(?:入馆|入场|售票|检票)时间[:：])"),
+    "停止入馆": re.compile(_STOP + r"(?= +(?:闭馆|闭园|[\u4e00-\u9fff、]{2,16}停止入[场馆])时间[:：])"),
+    "关门": re.compile(_CLOSE + r"(?=$|[。！\n]| +(?:\d{1,2}\.\d|淡季|旺季|导览|参观须知))"),
+}
+
+
+def _in_season(row):
+    """无指定日期的常规开放查询只选当前所在的完整日期段，跨年和闰日按月日判断。"""
+    today = date.today()
+    try:
+        start, end = (date(2000, int(m), int(d)) for m, d in re.findall(r"(\d{1,2})月(\d{1,2})日", row))
+    except ValueError:
+        return False
+    current = today.replace(year=2000)
+    return start <= current <= end if start <= end else current >= start or current <= end
+
+
+def _visit_fields(focus, page, body, title):
+    """只读同一场馆正文里的连续表格字段，保留整段适用日期与单位。正文截尾、摘要和相邻场馆不可补齐。"""
+    if (not body or focus.period or focus.qualifiers["星期"] or not focus.topic
+            or focus.topic not in title or focus.topic not in _fold(str(page.get("title", "")))):
+        return
+    if focus.kind == "开闭" and focus.cue in _HOURS_FIELDS:
+        pattern = _HOURS_FIELDS[focus.cue]
+    elif focus.ticket == "门票":
+        pattern = _TARIFF_ROW
+    else:
+        return
+    for match in pattern.finditer(body):
+        # 前一季完整闭馆行的结尾也是表格分界，不能把相邻多个时间连成一串数字。
+        before = re.split(rf"[。！？\n]|(?:闭馆|闭园)时间{_VISIT_TIME} +", body[:match.start()])[-1].strip()
+        line = match[0]
+        if before and (not can_relay(before) or _RESTRICTED_TICKET.search(before)
+                       or _NAMED_VENUE.search(before) and focus.topic not in _fold(before)
+                       or re.search(r"如果|除外|仅限|取消|暂停|原定|原价|旧版|调整|临时|不再", before)):
+            continue
+        if match.end() == len(body) and (page.get("truncated") or len(body) >= 3500):
+            continue
+        if pattern is _TARIFF_ROW and not ("淡季" in line and "旺季" in line):
+            continue
+        if list(_sentences(line)) == [line]:
+            yield line, line
+
+
+def admission_table(query, title, body):
+    """已获准的机构导览正文过长时，取首屏以外唯一完整的常规票价表，不重新请求或扩大返回上限。"""
+    if len(body) <= 3500 or not safe_query(query) or not can_relay(title):
+        return ""
+    focus = _focus(query)
+    if focus.ticket != "门票" or focus.period or focus.qualifiers["星期"]:
+        return ""
+    fields = [line for line, _ in _visit_fields(focus, {"title": title}, body[:20000], _fold(title))]
+    if len(fields) != 1 or fields[0] in body[:3500] or not focus_quote(query, fields[0], title):
+        return ""
+    # 不丢掉第一页已有的适用价格，也不把另一份价格表覆盖到不同的票种或时段上。
+    for line in _sentences(body[:3500], clipped=True):
+        if (_TICKET_AMOUNT.search(_fold(line)) or _FREE_VISIT.search(line)) and focus_quote(query, line, title):
+            return ""
+    return fields[0]
+
+
 def _scope(focus, line, title_facets):
     """优先核对原句本身的限定。参数页标题只可为不含其他型号的省略句补齐唯一条件。"""
     facts = _facets(line)
@@ -730,7 +833,8 @@ _MEASURE_PATTERNS = {
     for name, values in _UNITS.items()
 }
 _CLOSED = re.compile(r"不(?:对外)?(?:开放|开门|营业|开馆|开市)|闭馆|关门|闭门|闭园|休馆|休息|暂停参观|暂停开放|闭市|休市|停业|歇业")
-_START = re.compile(r"开门|开园|开馆|开市|开始营业|迎客")
+_START = re.compile(r"开门|开园|开馆|开市|开始营业|开放入馆|迎客")
+_LAST_ENTRY = re.compile(r"停止入[场馆]")
 _CLOCK = re.compile(r"(?<!\d)([01]?\d|2[0-3])(?:[:：]([0-5]\d)|[点时]([0-5]?\d|半)?分?)(?!\d)")
 _NEGATIVE = re.compile(r"不(?:可|能|支持|兼容|允许|提供|具备|需要|适用|建议)|禁止|没有|无法|不可|不宜|不含")
 _AFFIRMATIVE = re.compile(r"可以|允许|支持|能够|兼容|提供|具备|需要|适用|建议|包含|设有")
@@ -799,6 +903,50 @@ def _quantity(focus, text):
         label = f"{series}={value:.12g}"
     grade = 8 + bool(_DETAIL.search(text)) + int(focus.cue in text)
     return grade + int(len(values) == 1 and "." in values[0][1]) + int("最新" in text), label
+
+
+_RESTRICTED_TICKET = re.compile(
+    r"儿童|学生|老人|老年|未成年|残疾|军人|民警|医务|志愿者|教师|会员|团体|半价|优惠|凭证|"
+    r"凭.{1,8}证|周岁|岁以下|岁以上|特展|专题展|临时展|夜场|联票|套票|限时|当天|主题|免费日|活动日|仅限|"
+    r"优待|特定|部分(?:群体|观众|人群)|指定(?:人群|观众)|工作证|内部|专场|特邀")
+_TICKET_AMOUNT = re.compile(
+    rf"(?P<category>{TICKET_TYPE}|大?门票|票价|全价|成人|儿童|学生|老人|半价)"
+    r"(?:价格|票价|费用)? *(?:(?:每人|每张|每位|人民币|约为|约|为|是|:|售价) *){0,4}"
+    r"(?:\d+(?:\.\d+)? *元|(?:免费|免票|不收费)(?!票|预约|讲解|导览|停车))")
+_FREE_VISIT = re.compile(r"免费(?:入场|入馆|开放|参观|游览)|免(?:收)?门票|免票(?:入场|入馆|参观)")
+
+
+def _ticket_answer(focus, line, title):
+    """核对相邻票种和费用；特殊群体的免费活动、预约服务或停车价格不能充当普通门票。"""
+    general = focus.ticket == "门票"
+    if general and _RESTRICTED_TICKET.search(title.replace(focus.topic, "")):
+        return 0, ""
+    if general and (re.search(r"(?:免费|免票).{0,6}(?:仅限|只限|仅对|限于|只对)", line)
+                    or not focus.period and _EVENT_DATE.search(line) and not re.search(_ANNUAL_RANGE, line)):
+        return 0, ""
+    for match in _TICKET_AMOUNT.finditer(line):
+        label = match["category"]
+        if general:
+            if label not in {"大门票", "门票", "票价", "全价票", "成人票", "成人", "全价"}:
+                continue
+            prefix = line[:match.start()].replace(focus.topic, "")
+            if label in {"全价票", "成人票", "全价", "成人"}:
+                prefix = re.split(r"[,;]", prefix)[-1]
+            if _RESTRICTED_TICKET.search(prefix):
+                continue
+        elif label.removesuffix("票") != focus.ticket.removesuffix("票"):
+            continue
+        break
+    else:
+        if (general and _FREE_VISIT.search(line) and not _RESTRICTED_TICKET.search(line)
+                and not re.search(r"[不非]免|取消|停车|预约服务|讲解|导览|不再|不予|仅对|只对|只限", line)):
+            return 8, "价格=0"
+        return 0, ""
+    grade, claim = _quantity(focus, line)
+    # 同一行有免费和付费两项时，保留整行，不给不同人群签发同一个单价。
+    if _FREE.search(line) and _MEASURE_PATTERNS["价格"].search(line):
+        claim = ""
+    return grade, claim
 
 
 def _clock_answer(line):
@@ -940,6 +1088,14 @@ def _answer(focus, line, title):
         return 0, ""
     if not _component_scope(focus, line, title):
         return 0, ""
+    if focus.visit_season and focus.visit_season not in line:
+        return 0, ""
+    if (focus.ticket or kind == "开闭") and (site := _VENUE.search(focus.topic)) and site.end() == len(focus.topic):
+        # 不能靠标题和“博物馆”等通用后缀给另一家机构的票价、参观日期补主语。
+        if focus.topic not in line and (focus.topic not in title or _NAMED_VENUE.search(line)):
+            return 0, ""
+    if focus.ticket:
+        return _ticket_answer(focus, line, title)
     if focus.season:
         return _seasonal_answer(focus, line, title)
     if kind == "案例":
@@ -969,6 +1125,21 @@ def _answer(focus, line, title):
     if kind == "原因":
         return _cause_score(focus, line, title), ""
     if kind == "开闭":
+        if re.match(_ENTRY, line) and not focus.visit_season and not focus.period and not _in_season(line):
+            return 0, ""
+        if focus.cue == "停止入馆" and not _LAST_ENTRY.search(line):
+            return 0, ""
+        if focus.cue != "停止入馆" and _LAST_ENTRY.search(line) and not (_START.search(line) or _CLOSED.search(line)):
+            return 0, ""
+        if (not focus.period and focus.qualifiers["星期"] and _EVENT_DATE.search(line)
+                and not re.search(r"每周|逢周|全年(?:实行)?周", line)):
+            return 0, ""
+        if (not focus.period and re.search(r"免费|优惠|票价|专场|活动日", line)
+                and _RESTRICTED_TICKET.search(line.replace(focus.topic, ""))):
+            return 0, ""
+        if (re.search(r"开放(?:网上|线上)?(?:预约|订票|售票|报名)|(?:预约|报名|售票)(?:时间|通道)?开放", line)
+                and not _START.search(line) and not _CLOSED.search(line)):
+            return 0, ""
         # “如遇周一闭馆则提前一天享受优惠”是活动说明，不能证明周一的开闭政策。
         if (re.search(r"(?:如遇|如逢|若逢|若遇|假如|如果|恰逢).{0,12}(?:闭馆|休馆|关门|开馆|开放)", line)
                 and not re.search(r"每周|逢周|全年(?:实行)?周", line)):
@@ -1034,6 +1205,9 @@ def _answer(focus, line, title):
 def _complete(focus, line):
     """普通摘录要有完整句尾。短规格行仅放行以实际数值和匹配单位收尾的原文。"""
     if line.endswith(_FINISHED):
+        return True
+    if ((focus.kind == "开闭" and any(re.fullmatch(field, line) for field in (_ENTRY, _STOP, _CLOSE)))
+            or (focus.ticket == "门票" and re.fullmatch(_TARIFF, line))):
         return True
     if len(line) > 32 or re.search(r"如果|假如|虽然|不仅|要是|并非|除了|除非|但是|：$", line):
         return False
@@ -1189,7 +1363,8 @@ def _rank(focus, item):
     article = body.removeprefix(str(page.get("title") or "") + " ")
     paragraphs = _period_lines(focus.period, article, title, bool(page.get("truncated")) or len(body) >= 3500)
     snippets = _period_lines(focus.period, snippet, title, len(snippet) >= 700)
-    for quality, rows in (("正文", fields), ("正文", ((s, s) for s in paragraphs)),
+    for quality, rows in (("正文", fields), ("正文", _visit_fields(focus, page, body, heading)),
+                          ("正文", ((s, s) for s in paragraphs)),
                           ("摘要", ((s, s) for s in snippets))):
         for line, original in rows:
             if assessed := _assess(focus, line, heading, title_hits, title_facets):
@@ -1297,10 +1472,30 @@ def _dispute(ranked):
 
 
 def _asks_weekday(focus):
-    """只为单月的一个星期几问开闭时保留一般规则，具体日期、几点、跨月和特殊活动仍需当期证据。"""
-    return (focus.kind == "开闭" and not focus.cue and len(focus.period.months) == 1
+    """只为常规星期或单月的一个星期几保留一般规则。具体日期、季节、几点及特殊活动仍需当期证据。"""
+    return (focus.kind == "开闭" and not focus.cue and not focus.visit_season
+            and (not focus.period or len(focus.period.months) == 1)
             and len(focus.period.years) <= 1 and not focus.period.days and len(focus.qualifiers["星期"]) == 1
-            and len(focus.topic) >= 3 and not re.search("展览|专题|临时|活动|讲座|假期|节假日", focus.topic))
+            and len(focus.topic) >= 3 and not re.search("展览|专题|临时|活动|讲座|假期|节假日|上周|下周|本周|这周", focus.topic))
+
+
+def _regular_week(focus, annual, excerpt):
+    """仅由同一机构紧邻的全年开放与唯一固定休息日推出平时安排，不把未提到的日期当作开放日。"""
+    if (not can_relay(annual) or not can_relay(annual + excerpt) or period(annual)
+            or not re.search(r"(?:馆|博物院|公园|景区|动物园|植物园)$", focus.topic)):
+        return ""
+    line = _fold(annual)
+    name = re.escape(focus.topic)
+    if (not re.match(rf"{name}全年(?:对外)?开放[,。！!]", line) or not line.endswith(("。", "！", "!"))
+            or _CLOSED.search(line) or re.search(r"不|仅|限|除|周|休|暂停|停止|取消|拟|曾|原定|部分|特展|试行|预约|凭证", line)):
+        return ""
+    closure = re.fullmatch(
+        rf"(?:除法定节假日外, *)?{name}(?:全年)?(?:实行)?(?:每|固定|逢)?(周[一二三四五六日])"
+        r"(?:全天)?(?:闭馆|闭园|休馆)(?:的措施)?(?:[,(]法定节假日除外\)?)?。", _fold(excerpt))
+    day = next(iter(focus.qualifiers["星期"]))
+    if not closure or closure[1] == day or not re.search(r"全年|每|固定|逢", excerpt):
+        return ""
+    return f"按全年常规安排，{day}通常开放。{excerpt}临时调整以场馆公告为准。"
 
 
 def opening_rule_answer(query, rule):
@@ -1324,15 +1519,20 @@ def opening_rule_answer(query, rule):
             or focus.topic not in _fold(title) or list(_sentences(excerpt)) != [excerpt]):
         return ""
     line = _fold(excerpt)
-    if (not line.endswith(_FINISHED) or period(line) or not _scope(focus, line, _facets(_fold(title)))
-            or focus.qualifiers["星期"] != _facets(line)["星期"]
-            or not re.search(r"每周|逢周|全年.{0,5}周|例行|固定周", line)
-            or re.search(r"如遇|如果|若逢|优惠|半价|临时|暂停|延长|延迟|恢复|取消|变更|调整|曾经|过去|原定|拟|可能|建议", line)
-            or not (focus.topic in line or re.search(r"本[馆院园]|我[馆院园]", line))
-            or not _answer(focus, line, _fold(title))[0]):
-        return ""
-    when = next(iter(focus.period.months))
-    answer = f"常规安排是，{excerpt}{when}月有没有临时调整还没查到。"
+    if not focus.period:
+        if period(title) or _EVENT_DATE.search(title) or _RESTRICTED_TICKET.search(title.replace(focus.topic, "")):
+            return ""
+        answer = _regular_week(focus, rule.get("annual"), excerpt)
+    else:
+        if (not line.endswith(_FINISHED) or period(line) or not _scope(focus, line, _facets(_fold(title)))
+                or focus.qualifiers["星期"] != _facets(line)["星期"]
+                or not re.search(r"每周|逢周|全年.{0,5}周|例行|固定周", line)
+                or re.search(r"如遇|如果|若逢|优惠|半价|临时|暂停|延长|延迟|恢复|取消|变更|调整|曾经|过去|原定|拟|可能|建议", line)
+                or not (focus.topic in line or re.search(r"本[馆院园]|我[馆院园]", line))
+                or not _answer(focus, line, _fold(title))[0]):
+            return ""
+        when = next(iter(focus.period.months))
+        answer = f"常规安排是，{excerpt}{when}月有没有临时调整还没查到。"
     if (can_relay(answer) and receipt("partial", answer, public=True).cloud == spoken_units(answer)
             and rule.get("answer", answer) == answer):
         return answer
@@ -1352,10 +1552,23 @@ def _opening_rules(query, focus, item):
     except SearchError:
         return
     article = raw.removeprefix(title + " ")
+    if not focus.period:
+        # 先检查整段有无第二个周休或临时闭馆，再取相邻原句。不能把同页不同场馆或不同通告拼起来。
+        if item.get("url") != url:
+            return
+        closures = re.findall(r"(?:周|星期|礼拜)[一二三四五六日天][^。！？]{0,24}?(?:闭馆|闭园|休馆|暂停开放|不开放|休息)", article)
+        if len(closures) != 1 or article.count("全年开放") + article.count("全年对外开放") != 1:
+            return
     for excerpt in _sentences(article, clipped=bool(page.get("truncated") or len(raw) >= 3500)):
         if not re.search(r"周|星期|礼拜|週", excerpt):
             continue
         rule = dict(query=query, title=title, host=host, url=url, excerpt=excerpt, retrieved_at=page.get("retrieved_at"))
+        if not focus.period:
+            prefix, found, _ = article.partition(excerpt)
+            heading = re.search(rf"(?:^|[。！？\n]|开放时间 +) *({re.escape(focus.topic)}全年(?:对外)?开放.{{1,130}})$", prefix)
+            if not found or not heading:
+                continue
+            rule["annual"] = heading[1]
         if answer := opening_rule_answer(query, rule):
             yield dict(rule, answer=answer)
 

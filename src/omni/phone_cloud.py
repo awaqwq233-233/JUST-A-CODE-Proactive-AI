@@ -97,10 +97,10 @@ _BOUNDARY = r"(?:^|(?<=[。!?,.;:、]))"
 _REQUEST = r"(?:还)?(?:要不要|需不需要|是否需要|要|需要)(?:我)?"
 _CONTINUE = r"(?:继续|接着)"
 _ENDING = r"(?:吗|呢|\?)[。?!.]*$"
-_CONTENT = r"(?:刚才|之前)的(?:内容|讲解|话题|故事|介绍|说明|解释)"
+_CONTENT = r"(?:(?:刚才|之前)(?:的|那一?[个段篇])|[这那]一?[个段篇])(?:内容|讲解|话题|故事|介绍|说明|解释)"
 _SPEAK = r"(?:说|讲解|讲|念|读|介绍|解释)"
 _REPLY_QUESTION = re.compile(
-    rf"{_BOUNDARY}(?:{_REQUEST}{_CONTINUE}(?:{_SPEAK}(?:下去|{_CONTENT})?|{_CONTENT}(?:{_CONTINUE}?{_SPEAK})?)"
+    rf"{_BOUNDARY}(?:[你您]?{_REQUEST}{_CONTINUE}(?:{_SPEAK}(?:下去|{_CONTENT}|故事)?|{_CONTENT}(?:{_CONTINUE}?{_SPEAK})?)?"
     rf"|{_CONTENT}{_REQUEST}{_CONTINUE}{_SPEAK}?){_ENDING}"
 )
 _SEARCH_QUESTION = re.compile(
@@ -640,31 +640,37 @@ class CloudReply:
             self._discard_primary()
         self.deliver_notice(*notice)
 
-    def without_offer(self, text):
-        """主回复已口头询问同一断点时识别句尾，避免第二次提问。保留前缀供算式严格核验。"""
+    def _offer_parts(self, text):
+        """只拆出主回复末尾明确指向同一断点的续问，正文和问句采用同一条校验规则。"""
         question = _RESUME_QUESTIONS.get(self.resume_topic)
         if not question:
-            return text
+            return text, ""
         value = "".join(unicodedata.normalize("NFKC", text).translate(_RESUME_CHARS).split())
         match = question.search(value)
         if not match:
-            return text
+            return text, ""
         if self.resume_topic == "count" and (
                 match["start"] or match["end"] or match["direction"] in ("倒", "往回", "往上")):
             if not self.resume_sequence:
-                return text
+                return text, ""
             sequence = self.resume_sequence.rstrip("。").split("、")
             start, end = sequence[0], sequence[-1]
             expected = number_answer(f"从{match['start'] or start}数到{match['end'] or end}")
             if (expected != self.resume_sequence
                     or (match["direction"] in ("倒", "往回") and int(start) <= int(end))
                     or (match["direction"] == "往上" and int(start) >= int(end))):
-                return text
-        return value[:match.start()]
+                return text, ""
+        return value[:match.start()], match[0]
+
+    def without_offer(self, text):
+        """供算式、型号与物品观察核验的正文不包含已确认的续问。"""
+        return self._offer_parts(text)[0]
 
     def asked_to_resume(self):
-        """只有当前断点对应的语音字幕能免除辅助请求，不采用单独的文字通道。"""
-        return self.audible and not self.voice_invalid and self.without_offer(self.resume_tail) != self.resume_tail
+        """有声且实际字幕可信才登记这一句续问。回声核对不保存前面的答案。"""
+        self.guard.inline_cue = (self._offer_parts(self.resume_tail)[1]
+                                 if self.audible and not self.voice_invalid else "")
+        return bool(self.guard.inline_cue)
 
     def _calculation_ready(self):
         """接纳完整的核算结果，可带同一断点的确认问句，绝不能夹带续数或其他断言。"""

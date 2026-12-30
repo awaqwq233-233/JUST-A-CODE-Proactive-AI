@@ -13,7 +13,7 @@ from urllib.parse import unquote_plus, urlencode, urlsplit
 from src.omni.phone_receipt import _COMMON_NAMES
 
 from . import phone_camera_specs
-from .phone_research import can_relay, safe_query
+from .phone_research import TICKET_TYPE, admission_table, can_relay, opening_words, safe_query
 from .search_query import normalized_query, weather_query
 from .web_search import (PageText, SearchCancelled, SearchError, WebSearchClient, check_search_cancelled,
                          page_passages, public_url, relevant_passages, resolve_public)
@@ -82,8 +82,8 @@ _WORDS = frozenset("""
 _LEXICON = re.compile("|".join(sorted(_TOPICS | _DIMENSIONS | _WORDS, key=len, reverse=True)))
 _INSTITUTION = re.compile(r"(?:北京(?:市)?的?)?故宫(?:博物院)?|紫禁城")
 _VISITOR = re.compile(
-    r"开(?:放|馆|门)|闭(?:馆|门)|关门|休馆|休息|参观|入馆|进馆|入院|门票|票价|购票|预约|售票|检票|营业|交通|路线|"
-    r"地铁|公交|停车|入口|出口")
+    TICKET_TYPE + r"|开(?:放|馆|门)|闭(?:馆|门)|关门|休馆|休息|参观|入馆|进馆|入院|门票|票价|购票|预约|售票|检票|营业|交通|路线|"
+    r"地铁|公交|停车|入口|出口|开始入[场馆]|入场")
 _DATE = re.compile(
     r"(?:19|20)\d{2}年|(?:1[0-2]|0?[1-9])月|(?:3[01]|[12]\d|0?[1-9])[日号]|"
     r"(?:星期|周|礼拜)[一二三四五六天日]|本月|这个月|下月|本周|这周|下周|今天|明天|后天|平时|节假日|工作日|周末|"
@@ -169,7 +169,7 @@ def _plan(query):
     if not re.fullmatch(r"[\u4e00-\u9fff0-9]{2,60}", value):
         return None
     if _INSTITUTION.search(value):
-        other = _DATE.sub("", _INSTITUTION.sub("", value, count=1))
+        other = _DATE.sub("", _INSTITUTION.sub("", opening_words(value), count=1))
         if _VISITOR.search(other) and not _VISIT_WORD.sub("", _VISITOR.sub("", other)):
             return _Plan("visit", _VISIT, "故宫博物院")
         return None
@@ -421,10 +421,14 @@ async def public_sources(client, query, *, authorized=False, should_stop=None, t
         if not _matches(plan, heading, page):
             continue
         content = " ".join(page.parts)
-        excerpt = content[:3500]
         title = " ".join(page.title_parts)
+        table = admission_table(query, title, content) if plan.source == "visit" else ""
+        excerpt = table or content[:3500]
         body = dict(status="read", url=url, title=title, text=excerpt, truncated=len(content) > 3500,
                     passages=page_passages(page, excerpt), date_metadata=page.metadata, retrieved_at=stamp)
+        if table:
+            # 正文确有截断，但这个连续字段已在完整可见文本中核对了上下界。
+            body["field_ranges"] = [(0, len(table), [])]
         body["passages"] = relevant_passages(query, body)
         if body["passages"]:
             results.append(dict(id=len(results) + 1, title=title, url=url, index_url=plan.entry, snippet="", page=body))

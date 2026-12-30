@@ -405,6 +405,9 @@ class GatewayClient(VoiceClient):
             return
         if self.phone_usb and not guard.bind_validity(lambda: self._view_current(devices)):
             return
+        if self.phone_usb and getattr(visual, "explaining", False):
+            self._offer_caption(identifier + ":talk", caption, devices, guard)
+            return
         if (self.phone_usb and visual.request_jpeg and self._phone_check is None and self._remaining_inputs >= 10):
             if visual.kind == "brand" and (caption in {"看不清品牌。", "这一帧没有取得清楚的描述。"}
                     or self.consent_brand_search and guard.brand_requested and self._needs_brand(caption)):
@@ -1030,12 +1033,17 @@ class GatewayClient(VoiceClient):
                     accurate = await asyncio.to_thread(self._verify_count, *review) if review else True
                     job = self._speech.event(event, accurate=accurate)
                     if job:
-                        samples = np.concatenate(job.pcm)
-                        self._deliver_output("audio", samples, devices, job.cancellation, complete=True)
+                        samples = np.concatenate(job.pcm) if job.pcm else None
+                        if samples is not None:
+                            self._deliver_output("audio", samples, devices, job.cancellation, complete=True)
                         if self.phone_usb:
-                            job.cancellation.generating = False
+                            if (getattr(job, "streamed", 0) and not job.remaining_lines
+                                    and hasattr(devices, "release_prebuffer")):
+                                # 短回答已经收齐，不必再等长段连续播放所需的预缓冲时间。
+                                devices.release_prebuffer(job.cancellation)
+                            job.cancellation.generating = bool(getattr(job, "remaining_lines", ()))
                             clip = getattr(job.cancellation, "answer_copy", None)
-                            if clip is not None:
+                            if clip is not None and samples is not None:
                                 clip.append(samples)
                                 self._pipeline.remember_playback(job.cancellation, job.text)
                 continue
@@ -1053,7 +1061,8 @@ class GatewayClient(VoiceClient):
                     if not visual.retry_empty and not gate.notified:
                         gate.notified = True
                         self.callbacks.on_task_event('visual_unclear', {})
-                        fallback = '这一帧没有取得清楚的描述。'
+                        fallback = ('刚才这句我没能讲完整。' if getattr(visual, 'explaining', False)
+                                    else '这一帧没有取得清楚的描述。')
                         if self.phone_usb:
                             gate.responded = True
                             self._phone_caption(event["id"], visual, getattr(visual, "partial", "") or fallback, devices)
@@ -1110,6 +1119,26 @@ class GatewayClient(VoiceClient):
             key = event.get("input_id") or event.get("response_id") or metrics.get("chunk_index")
             if isinstance(cost, (int, float)) and np.isfinite(cost) and cost > 0 and key is not None:
                 costs[str(key)] = max(float(cost), costs.get(str(key), 0))
+
+    async def _finish_receiving(self, receiver, devices):
+        """自然轮换时接完仍在推进的最后一组原声。停止、断线和卡住均不能延长等待。"""
+        if not self.phone_usb or self._speech is None or not self.drain_seconds:
+            await asyncio.wait({receiver}, timeout=self.drain_seconds)
+            return
+        now = start = time.monotonic()
+        normal = start + self.drain_seconds
+        limit = start + 20
+        progress, changed = None, start
+        while not receiver.done() and now < limit:
+            if self._stop.is_set() or getattr(devices, "disconnected", False):
+                break
+            current = self._speech.closing_conversation()
+            if current != progress:
+                progress, changed = current, now
+            if now >= normal and (not current or now - changed >= 3):
+                break
+            await asyncio.wait({receiver}, timeout=min(.25, (normal if now < normal else limit) - now))
+            now = time.monotonic()
 
     def _playback_drain_seconds(self):
         """仅给已入队的长数列尾音预留排空时间，未入队、已撤回或挂起的任务不延长轮换。"""
@@ -1171,7 +1200,8 @@ class GatewayClient(VoiceClient):
                     from .visual_reply import VisualReply
                     gate = ResponseGate(self._pipeline, self.callbacks, request_listen=self._listen_requested.set)
                     focus = (created.get("capabilities") or {}).get("visual_focus") == 1
-                    visual = (VisualReply(self._pipeline, focus=focus) if self.device_kwargs["video_enabled"] and self._speech is not None and
+                    explain = self.phone_usb and protocol.phone_explain_supported(created)
+                    visual = (VisualReply(self._pipeline, focus=focus, explain=explain) if self.device_kwargs["video_enabled"] and self._speech is not None and
                               (created.get("capabilities") or {}).get("visual_reply") == 1 else None)
                     if (self.device_kwargs['video_enabled'] and self._speech is not None and (visual is None or not focus)
                             and not self._visual_upgrade_notified):
@@ -1263,7 +1293,7 @@ class GatewayClient(VoiceClient):
                     self.callbacks.on_state("reconnecting", {"capture_paused": True})
                     await asyncio.to_thread(devices.finish_input)
                     if not receiver.done():
-                        await asyncio.wait({receiver}, timeout=self.drain_seconds)
+                        await self._finish_receiving(receiver, devices)
                     if receiver.done():
                         if await receiver != "timeout":
                             raise RuntimeError("Gateway 在主动关闭前意外结束")

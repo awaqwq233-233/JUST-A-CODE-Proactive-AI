@@ -15,8 +15,8 @@ from .dialogue import (focused_question, greeting_answer, noise_transcript,
                        normalize_transcript, playback_stop, visual_key, visual_question_key)
 from .phone_address import not_addressed, request_text
 from .phone_context import resolve_view, view_aspect, view_question
-from .phone_dialogue import (PhoneGuard, corroborated_count, count_review_key, directed_turn, followup_request,
-                             label_fields, number_answer, number_key,
+from .phone_dialogue import (PhoneGuard, corroborated_count, count_review_key, directed_turn, fact_followup,
+                             fact_relation, followup_request, label_fields, number_answer, number_key,
                              scene_question, spoken_question, visual_turn)
 from .phone_interrupt import PhoneInterruption, RESUME_CUES, control_hint
 from .phone_playback_history import HeardReply, PlaybackHistory
@@ -467,7 +467,12 @@ class TaskPipeline:
             if not isinstance(guard, PhoneGuard) or not (
                     guard.recoverable() or self._phone_playing or self._phone_candidates
                     or self._phone_questions or self.interruption.saved or self.response_policy == "pending"):
-                return self._response_started()
+                # 已经完整交付的上一答会在换轮时被撤销，先只保留其仍有效的知识关系。
+                prior = guard.heard_relation(self.interruption.clock()) if isinstance(guard, PhoneGuard) else None
+                token = self._response_started()
+                if prior:
+                    self.response_guard.prior_relation = prior
+                return token
             guard.reviewing = True
             self._candidate_serial -= 1
             opening = self._opening_frame()
@@ -735,7 +740,7 @@ class TaskPipeline:
                 return sequence, report.local, guard
             return None
 
-    def _activate_phone(self, text, *, resumed="", plan=None, dialogue_only=False):
+    def _activate_phone(self, text, *, resumed="", plan=None, dialogue_only=False, related=""):
         """只有本次单独授权的手机服务能获得已确认的任务原话。"""
         sequence, guard = self.response_sequence, self.response_guard
         self._phone_text = text
@@ -748,7 +753,7 @@ class TaskPipeline:
         if dialogue_only:
             if answer := number_answer(text):
                 return self._activate_number(answer, guard, sequence)
-            return self._activate_spoken(text, guard, sequence)
+            return self._activate_spoken(related or text, guard, sequence)
         from .phone_brand import BrandFocus, brand_focus
         prior_brand = resumed if isinstance(resumed, BrandFocus) else None
         old, receipt = (None, None) if guard.manual or plan or resumed else self.playback_history.resolve(text)
@@ -849,7 +854,8 @@ class TaskPipeline:
             else:
                 self._ready_work(guard, "")
                 return
-        self._activate_spoken(text, guard, sequence)
+        # 省略问句只补给普通知识回答。上面的任务规划、图片用途和授权始终只看原句。
+        self._activate_spoken(related if related and guard.work_plan is None else text, guard, sequence)
 
     def _activate_number(self, answer, guard, sequence):
         """固定数列和算式用本次语音原声，领取音频前也允许下一次插话。"""
@@ -870,6 +876,8 @@ class TaskPipeline:
             if question and not (is_system_request(text) or is_local_request(text) or is_online_request(text)):
                 self.visual_intent = (sequence, "question", False)
                 self.visual_subject = question
+                if not guard.manual and guard.work_plan is None:
+                    guard.relation = fact_relation(text)
                 self.counters["phone_spoken_questions"] += 1
                 guard.protect(seconds=30)
                 guard.interruptible = True
@@ -945,6 +953,7 @@ class TaskPipeline:
         stop = playback_stop(text, interrupting=candidate and utterance.overlap, mobile=True)
         changed, retire = followup_request(text, suspended=bool(self.interruption.saved))
         stale = time.monotonic() - utterance.ended_at > 15
+        related = ""
         if candidate:
             active = "" if stale else self.interruption.playback_action(utterance.response_sequence, text)
             if active == "pause":
@@ -980,7 +989,13 @@ class TaskPipeline:
                 self.counters["transcriptions"] += 1
                 self._phone_control(action)
                 return
-            addressed = (stop or directed_turn(text) or recall_request(text) or self.playback_history.find(text) is not None
+            guard = self.response_guard
+            if (not (stale or stop or changed or self._phone_questions) and len(self._phone_candidates) == 1
+                    and isinstance(guard, PhoneGuard) and (guard is self.interruption.answer
+                    or guard in self.interruption.reviews.get(utterance.response_sequence, ()))):
+                now = self.interruption.clock()
+                related = fact_followup(text, guard.heard_relation(now), now)
+            addressed = (stop or related or directed_turn(text) or recall_request(text) or self.playback_history.find(text) is not None
                          or self.playback_history.brand_reference(text)
                          or self.playback_history.products.follows(text))
             if not addressed and self.phone_work and text and not stale:
@@ -993,12 +1008,14 @@ class TaskPipeline:
             opening = self._resolve_candidate(utterance.response_sequence, True, question=not (stop or retire))
         else:
             opening = _OpeningFrame(self.turn_jpeg, self.response_guard.frame_permissions)
+            if not (stale or stop or changed):
+                related = fact_followup(text, self.response_guard.prior_relation, self.interruption.clock())
         residual = utterance.overlap and not stop and not candidate and text and not stale
         feedback = residual and _tail_feedback(text)
         overlapped = residual and (feedback or not visual_turn(text))
         # 旧声在 VAD 达到开口时已经完整送达，既没有需要恢复的任务，也不能让短暂回采吞掉一整句。
         tail = (overlapped and utterance.clean_tail and not feedback and not retire and not changed
-                and _tail_question(text))
+                and (related or _tail_question(text)))
         if stale or not text or (overlapped and not tail):
             self._response_decided(utterance, "block")
             if stale:
@@ -1032,7 +1049,7 @@ class TaskPipeline:
         self._last_recognition_notice = float("-inf")
         if tail:
             self.counters["phone_playback_tail_questions"] += 1
-            self._activate_phone(text, dialogue_only=True)
+            self._activate_phone(text, dialogue_only=True, related=related)
             return
         question = changed or text
         guard = self.response_guard
@@ -1055,7 +1072,7 @@ class TaskPipeline:
         if candidate or changed:
             self._response_started(candidate_frame=opening)
             self.counters["phone_followups_queued"] += 1
-        self._activate_phone(question)
+        self._activate_phone(question, related=related)
         if (not changed and self.visual_intent and self.visual_intent[1] == "brand" and self.turn_jpeg
                 and not self.response_guard.manual and self.response_guard.work_plan is None):
             from .phone_brand import brand_question

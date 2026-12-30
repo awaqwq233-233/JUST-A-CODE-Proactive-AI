@@ -8,7 +8,7 @@ import re
 import subprocess
 import unicodedata
 
-from .phone_fallback import valid_brand_hint, valid_hint
+from .phone_fallback import line_brand_hint, valid_brand_hint, valid_hint
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = Path(__file__).with_name("PhoneLabels.swift")
@@ -309,6 +309,7 @@ def _brand_kind(value, *, require_brand=True):
 def _product_name(value):
     """依据同款目录和图搜图返回格式反向核对，不能只在句中找到一段看似有效的型号。"""
     from .phone_catalog import catalog_item
+    from .phone_equipment_titles import line_identity
     from .phone_identity import verified_name
     from .phone_search import _candidate
     if not value or value != value.strip() or len(value) > 64 or "或" in value:
@@ -319,6 +320,7 @@ def _product_name(value):
     if "，" in value:
         return False
     return bool(verified_name(f"搜到的相似款是{value}。") or catalog_item(value, infer=True).name == value
+                or line_identity(value).name == value
                 or value == "Xbox无线手柄" or _recognized_part(value, _code, require_brand=False)
                 or _candidate(value, series=False) == value)
 
@@ -350,7 +352,7 @@ def _similar_template(sentence):
             return brand.casefold() in BRANDS[0] and family in FAMILIES[0].values()
         return _series_name(name) and series_message(name) == sentence + "。"
     if note == "具体型号还不能确认":
-        return _brand_kind(value)
+        return _brand_kind(value) or bool(line_brand_hint(value))
     options = value.split("或")
     if len(options) != 2 or options[0].casefold() == options[1].casefold():
         return False

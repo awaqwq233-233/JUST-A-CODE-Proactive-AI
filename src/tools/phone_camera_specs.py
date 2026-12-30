@@ -62,10 +62,14 @@ def matching_title(url, title):
 _MASS = r"约?\s*[1-9][0-9]{1,3}(?:\.[0-9]{1,2})?\s*(?:g|克)\s*"
 _COLOR = rf"(?:[（(](?:白色|黑色|银色|灰色|红色|蓝色|金色){_MASS}[）)])?"
 _CELLS = rf"重量\s*[:：]?\s*(?:{_MASS}[（(]含电池、存储卡[）)]\s*[/、，]\s*)?{_MASS}[（(]仅(?:主机|机身)[）)]"
-_PAIR = (rf"包含电池、存储卡(?:在内)?，机身仅?重{_MASS}{_COLOR}；"
+_PAIR = (rf"包含电池、存储卡(?:在内)?，机身仅?重{_MASS}{_COLOR}[；，]"
          rf"不包含电池、存储卡，机身仅?重{_MASS}{_COLOR}")
 _FIELD = re.compile(rf"(?:{_CELLS}|{_PAIR})")
-_DIMENSION = re.compile(r"\d{1,3}(?:\.\d+)?(?:\s*[x×X]\s*\d{1,3}(?:\.\d+)?){2}\s*(?:mm|毫米)?\s+$")
+_AXIS = r"[0-9]{1,3}(?:\.[0-9]+)?"
+_DIMENSION = re.compile(rf"(?<![\d.]){_AXIS}\s*(?P<unit>mm|毫米)?"
+                        rf"\s*[x×X]\s*{_AXIS}\s*(?(unit)(?P=unit))"
+                        rf"\s*[x×X]\s*{_AXIS}\s*(?(unit)(?P=unit)|(?:mm|毫米)?)\s+$")
+_LENS_HEADING = re.compile(r"(?:与|和)(?:新款?)?套机镜头(?:搭配|配合)[\u4e00-\u9fff]{0,12}\s+")
 _NEXT = re.compile(r"\s+(?:操作温度|工作温度|工作环境|操作环境|使用环境|上市时间|备注|产品尺寸|外形尺寸)")
 _PROMO = re.compile(r"，是(?:目前)?[A-Za-z ]{0,20}系列(?:机型|相机)中最(?:轻|小)(?:的|的一款)。")
 _CORRECTION = re.compile(r"有误|误写|更正|已过时|作废|不适用|待核|错误示例|仅限|不含本款|其[他它]机型")
@@ -109,6 +113,16 @@ def windows(text, pattern, *, radius=96):
         yield match, text[max(0, match.start() - radius):match.start()], text[match.end():match.end() + radius]
 
 
+def _other_product(left, code, raw):
+    """区分前段的镜头搭配标题与真正的套机重量。后面须重新标出本机型并有独立的双口径句。"""
+    if raw.startswith("包含电池") and left.rstrip().endswith("。"):
+        heading = _LENS_HEADING.search(left)
+        model = _PRODUCT.match(left, heading.end()) if heading else None
+        if model and model[1].lower() == code:
+            left = left[:heading.start()] + left[heading.end():]
+    return bool(_OTHER.search(left))
+
+
 def locate(url, title, text, *, truncated=False):
     """定位完整机身称重字段。型号冲突、同页多值冲突、表格边界不清或读到半句均放弃。"""
     if not matching_title(url, title):
@@ -126,7 +140,7 @@ def locate(url, title, text, *, truncated=False):
             suffix = text[pending.end():pending.end() + 24].lstrip()
             current = "" if _OTHER.match(suffix) else pending[1].lower()
             pending = next(mentions, None)
-        if current != code or _OTHER.search(left) or _CORRECTION.search(left + right):
+        if current != code or _other_product(left, code, match[0]) or _CORRECTION.search(left + right):
             continue
         if left.startswith(title) and len(left) == match.start():
             left = left[len(title):]

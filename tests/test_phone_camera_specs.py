@@ -210,6 +210,57 @@ def test_long_page_reaches_read_receipt_with_all_qualifiers(channel, query, url,
     assert result.local == expected and result.cloud == spoken_units(expected) and valid_cloud_line(result.cloud)
 
 
+@pytest.mark.parametrize("dimensions", [
+    "约130.3mm x 79.7mm x 61.1mm ", "119 毫米 × 83 毫米 × 51 毫米 ",
+    "125 x 78 x 48 mm ", "119×79×51 ", "84毫米X90毫米X140毫米 ",
+])
+def test_dimension_units_may_repeat_across_three_axes(channel, dimensions):
+    """规格表会在每一轴标注单位，重量依旧只取之后的明确机身列。"""
+    channel[1][SONY] = html("重量 约456g(仅主机）", before="其他 外形尺寸 " + dimensions)
+    digest = lookup()
+    entry, = digest.entries
+    assert entry["source_excerpt"] == "重量 约456g(仅主机）"
+    assert entry["claim"] == "重量=456"
+    key, work = work_for(digest)
+    assert select_quote(work, [key])[0].endswith("克(仅主机）。")
+
+
+@pytest.mark.parametrize("before", [
+    "外形尺寸 120mm × 90 × 60mm ", "重 360g 深 60mm ", "120cm × 90mm × 60mm ",
+    "10650×80×40mm ", "70×50mm ", "套机外形尺寸 120mm x 90mm x 60mm ",
+])
+def test_broken_dimensions_and_kits_are_not_spec_boundaries(channel, before):
+    """疑似破损尺寸、混写单位、套机都不能让字段错归到裸机。"""
+    channel[1][SONY] = html(before=before)
+    assert not lookup().entries
+
+
+@pytest.mark.parametrize("comma", ["，", "；"])
+def test_kit_lens_heading_does_not_mask_a_new_body_paragraph(channel, comma):
+    """搭配镜头是上一个标题，另起的同机型段落明确给出两种称重条件时保留原文。"""
+    line = PAIR.replace("；", comma)
+    channel[1][CANON] = html(line, CANON_TITLE, before="和新款套机镜头配合出行便利 EOS R8握持轻巧。", after="。")
+    digest = lookup(EOS)
+    entry, = digest.entries
+    key, work = work_for(digest, EOS)
+    assert entry["source_excerpt"] == line and entry["claim"] == "重量=387,389"
+    assert select_quote(work, [key])[0] == line + "。"
+
+
+@pytest.mark.parametrize("prefix", [
+    "与新套机镜头搭配效果好 EOS R9机身便于携带。",
+    "与新套机镜头搭配效果好 机身便于携带。",
+    "与新套机镜头搭配效果好 EOS R8套机版便于携带。",
+    "与新套机镜头搭配效果好 EOS R8 仅限海外版。",
+    "与新套机镜头搭配效果好 EOS R8 Mark II 机身易携带。",
+    "对比其他套机，与套机镜头搭配出行轻便 EOS R8握持轻巧。",
+])
+def test_comparison_or_other_model_never_becomes_a_bare_body_claim(channel, prefix):
+    """重新出现的型号须完全一致，前后保留的版本限定和套装提示依然有效。"""
+    channel[1][CANON] = html(PAIR.replace("；", "，"), CANON_TITLE, before=prefix, after="。")
+    assert not lookup(EOS).entries
+
+
 @pytest.mark.parametrize("mode", ["skip", "query", "raw", "origin", "missing", "offset", "preview"])
 def test_eventual_narration_requires_a_full_untampered_read(channel, mode):
     """修改模型、起点、来源、原始字段，或少读末尾一个字，都不能签发旧规格。"""

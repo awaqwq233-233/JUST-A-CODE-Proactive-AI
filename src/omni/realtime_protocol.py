@@ -105,6 +105,19 @@ def require_task_speech(created: dict) -> None:
         raise ValueError("后端不支持原生任务播报，请更新锁定补丁并重新编译后端")
 
 
+def phone_explain_supported(created: dict) -> bool:
+    """只向明确声明支持当前版本的后端发送长回答请求。"""
+    capabilities = created.get("capabilities")
+    version = capabilities.get("phone_explain") if isinstance(capabilities, dict) else None
+    return type(version) is int and version == 1
+
+
+def require_phone_explain(created: dict) -> None:
+    """在建缓存及实测前发现仍在使用旧二进制的机器。"""
+    if not phone_explain_supported(created):
+        raise ValueError("后端未声明 phone_explain=1，请用 update_native_backend.py --build 重编并重启后端")
+
+
 def build_input(samples: np.ndarray, jpeg: bytes | None = None) -> dict:
     """组装恰好一秒音频和可选的一帧 JPEG，不包含旧协议字段。"""
     if len(samples) != SAMPLES_PER_CHUNK:

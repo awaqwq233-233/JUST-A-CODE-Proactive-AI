@@ -69,10 +69,12 @@ def scene_sample(jpeg):
 class VisualReply:
     """只在 Gateway 线程管理当前代次、请求编号和最近一次对照画面。"""
 
-    def __init__(self, pipeline, clock=time.monotonic, *, focus=True):
+    def __init__(self, pipeline, clock=time.monotonic, *, focus=True, explain=False):
         """绑定当前会话的视觉意图，默认不监看。"""
         self.pipeline, self.clock = pipeline, clock
         self.focus, self.kind, self.subject = focus, None, ""
+        self.explain_enabled = explain is True
+        self.explaining = False
         self.sequence = self.guard = self.pending = self.sample = None
         self.at = self.last_check = self.last_request = 0
         self.requests = 0
@@ -112,6 +114,9 @@ class VisualReply:
             self.last_caption = ''
             self.partial = ""
             self.view_answer = isinstance(guard, PhoneGuard) and guard.view_question
+            from .phone_explain import eligible
+            self.explaining = (self.explain_enabled and kind == "question" and not watch
+                               and isinstance(guard, PhoneGuard) and eligible(subject, guard))
             self.parts = getattr(guard, "visual_parts", ()) if self.view_answer and kind == "question" else ()
             if watch or not turn_jpeg or remaining < 12:
                 self.parts = ()
@@ -123,6 +128,11 @@ class VisualReply:
             jpeg = turn_jpeg
         if self.pending and now - self.last_request > 12:
             self.pending, self.owns = None, False
+        if (self.explaining and getattr(busy, 'conversation', False)
+                and busy.cancellation is not guard and busy.cancellation.suspended
+                and busy.transcript == busy.text and busy.streamed):
+            # 上一段已完成文字解码，剩下的是独立的 TTS 线程。插话可先问模型，不抢旧声音的编号。
+            busy = False
         if not jpeg or busy or remaining < 8:
             if not self.requests:
                 self._stage("closing" if remaining < 8 else "busy" if busy else "no_frame")
@@ -164,7 +174,9 @@ class VisualReply:
             guard.interruptible = True
         request = {'id': self.pending, 'kind': kind}
         if kind == "question":
-            if self.parts:
+            if self.explaining:
+                request.update(kind="explain", question=subject)
+            elif self.parts:
                 request["question"] = part_prompt(self.parts[int(self.retried)])
             else:
                 request["question"] = visual_prompt(subject, retry=bool(self.partial)) if self.view_answer else subject
@@ -208,6 +220,17 @@ class VisualReply:
                 return combine_parts(self.partial, "")
             return None
         text = event.get('text')
+        if self.explaining:
+            from .phone_explain import complete_answer
+            # 只接收这一话轮的文字。它不会进入物品复核、工具派发或后续的搜索词。
+            if sentence := complete_answer(text, self.subject):
+                self._stage("caption")
+                return sentence
+            if not self.retried and self.requests < 10:
+                self.retry_empty = True
+                return None
+            self._stage("no_caption")
+            return "刚才这句我没能讲完整。"
         if not isinstance(text, str) or not 1 <= len(text.strip()) <= 140 or re.search(r'[<>\x00-\x1f\x7f]', text):
             self.owns = False
             if self.parts and self.retried and self.partial:

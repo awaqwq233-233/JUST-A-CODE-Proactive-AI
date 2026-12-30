@@ -19,9 +19,24 @@ PATCH = ROOT / ENGINE["patch"]
 def test_native_reuse_upgrade_preserves_previous_supported_patch():
     """原声、工具和视觉已装版可直接升级，不把当前版误当作旧补丁。"""
     known = ENGINE["previous_patch_sha256"]
+    assert "faf5de407a5d889e59f27866454c69ff187ae4ca50f6f33d679bb48e2a80ad41" in known
+    assert hashlib.sha256(PATCH.read_text(encoding="utf-8").encode("utf-8")).hexdigest() == ENGINE["patch_sha256"]
     assert "6bf753611b336cf8caa6eb169d57640a1cef91eab7712285c1049f39d37d7ae9" in known
     assert len(known) == len(set(known))
     assert hashlib.sha256(PATCH.read_bytes().strip()).hexdigest() not in known
+
+
+@pytest.mark.parametrize("version", [0, True, 2, None, "1", 1.0])
+def test_native_explain_requires_exact_version(version):
+    """运行中的旧版可降级，建缓存和验证不能误把不匹配的握手当作新协议。"""
+    from src.omni import realtime_protocol as protocol
+
+    for capabilities in (None, [], {"phone_explain": version}):
+        created = {"capabilities": capabilities}
+        assert not protocol.phone_explain_supported(created)
+        with pytest.raises(ValueError, match="phone_explain=1"):
+            protocol.require_phone_explain(created)
+    protocol.require_phone_explain({"capabilities": {"phone_explain": 1}})
 
 
 @pytest.fixture(scope="module")

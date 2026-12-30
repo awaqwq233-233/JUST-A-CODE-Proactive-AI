@@ -28,8 +28,18 @@ def checkout(tmp_path, monkeypatch):
     source.write_text('old-approved\n')
     monkeypatch.setattr(updater, 'ROOT', tmp_path)
     lock = dict(repositories=dict(engine=dict(commit=revision, patch='new.patch',
+        patch_sha256=hashlib.sha256(new.encode('utf-8')).hexdigest(),
         previous_patch_sha256=[hashlib.sha256(old.strip().encode()).hexdigest()])))
     return repo, source, lock, patch
+
+
+def test_patch_mismatch_preserves_installed_engine(checkout):
+    """升级前验证新版补丁内容，文件和锁不配套时不反向移除旧版。"""
+    repo, source, lock, patch = checkout
+    patch.write_text(patch.read_text().replace("new-approved", "wrong-build"))
+    with pytest.raises(ValueError, match="SHA256"):
+        updater.update_engine(repo, lock)
+    assert source.read_text() == 'old-approved\n'
 
 
 def test_known_old_patch_updates_then_is_idempotent(checkout):

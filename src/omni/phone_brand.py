@@ -7,9 +7,10 @@ from .dialogue import request_body, spoken_clauses, visual_key
 from .phone_context import reported_speech
 from .phone_dialogue import _item_subject, label_fields
 from .phone_item_request import incomplete_item, item_request
-from .phone_fallback import competing_brand_hint, similar_brand
+from .phone_equipment_titles import equipment_family
+from .phone_fallback import competing_brand_hint, line_brand_hint, similar_brand
 from .phone_evidence import searchable
-from .phone_labels import LabelReading
+from .phone_labels import LabelReading, valid_evidence
 from .phone_products import BRANDS, TYPES, product_code
 
 _ASK = re.compile(r"(?:什么|啥|哪(?:种|家|一?个)?)(?:牌子|品牌|商标|牌(?=的|$))|"
@@ -115,13 +116,21 @@ def _shared_brand(value, kind):
     return result if result and result == similar_brand(second, kind=kind) else ""
 
 
-def _subject(evidence, kind):
+def _subject(evidence, kind, *, visual_hint_only=False):
     """只接收已有查图器签发的相似商品结果，不把无依据的识别、印字或推断当作联网证据。"""
     if evidence.search not in {"photo", "photo_brand", "photo_series", "photo_options", "model", "series", "appearance"}:
         return ""
     match = _SUBJECT.fullmatch(evidence.text)
     if not match:
         return ""
+    if evidence.search == "photo_brand" and (answer := line_brand_hint(match[1], kind=kind)):
+        return answer if valid_evidence(evidence.text) else ""
+    if any(equipment_family(part.removesuffix("系列")) for part in match[1].split("或")):
+        if not valid_evidence(evidence.text):
+            return ""
+        # 原生粗分类可能把鼠标认成手机。仅在没有点名或印字约束、已核实单一产品线时沿用其品类。
+        if visual_hint_only and evidence.search in {"photo", "photo_series"}:
+            kind = ""
     if evidence.search == "photo_options":
         return _shared_brand(match[1], kind)
     return similar_brand(match[1], kind=kind)
@@ -135,7 +144,8 @@ async def lookup_brand(jpeg, reading, *, enabled, count, cancelled, web=False, r
             or not isinstance(jpeg, bytes) or not 4 < len(jpeg) <= 512 * 1024 or not jpeg.startswith(b"\xff\xd8")
             or not jpeg.endswith(b"\xff\xd9") or not searchable(reading) or reading.brand or reading.product.brand):
         return ""
-    kinds = (kind, reading.category, getattr(reading.product, "kind", ""))
+    printed_kind = getattr(reading.product, "kind", "")
+    kinds = (kind, reading.category, printed_kind)
     if any(type(value) is not str for value in kinds):
         return ""
     observed = set(kinds) - {""}
@@ -163,7 +173,11 @@ async def lookup_brand(jpeg, reading, *, enabled, count, cancelled, web=False, r
             else:
                 from .phone_search import identify
                 result = await identify(("model",), jpeg, settings, count, cancelled, notify, reader=checked_frame)
-        if not cancelled() and (answer := _subject(result, next(iter(observed), ""))):
+        if cancelled():
+            return ""
+        visual_only = bool(reading.category and not (kind or printed_kind or reading.product.code)
+                           and result.labels is reading)
+        if answer := _subject(result, next(iter(observed), ""), visual_hint_only=visual_only):
             count(phone_brand_matches=1)
             return answer
         if not cancelled() and result.search in {"ambiguous", "conflict", "photo_options"}:

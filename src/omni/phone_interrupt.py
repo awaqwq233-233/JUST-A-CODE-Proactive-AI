@@ -68,6 +68,20 @@ _PROMPT_END = re.compile(
 _PROMPT_RESUME = re.compile(rf"再?(?:往下{_VERB}|把?{_REST}{_VERB}完|{_VERB}完{_REST}|"
                             rf"(?:把|将){_OLD_PART}(?:查|搜)完|我想(?:继续|接着)听你{_VERB}){_END}")
 
+# 指定接回故事、讲解时，宾语既可放在“讲完”前，也可跟在动词后。不能把“另一个故事”当成本段。
+_NARRATIVE = rf"(?:(?:{_PAST}的?)?(?:[这那]一?[个段篇])?|上(?:一)?[个段篇])(?:故事|讲解|解释|说明)"
+_NARRATE = r"(?:讲述|讲|说|念|读)"
+_RESUME_NARRATIVE = re.compile(
+    rf"(?:(?:{_BREAK})?{_CONTINUE}(?:往下)?{_NARRATE}完?{_NARRATIVE}|"
+    rf"(?:把|将)?{_NARRATIVE}(?:{_CONTINUE}(?:往下)?|往下){_NARRATE}(?:完|下去)?|"
+    rf"(?:{_CONTINUE})?(?:把|将)?{_NARRATIVE}{_NARRATE}(?:完|下去)|{_NARRATE}完{_NARRATIVE}){_END}"
+)
+_END_NARRATIVE = re.compile(
+    rf"(?:(?:停止|结束|取消)(?:{_NARRATE})?{_NARRATIVE}|"
+    rf"(?:把|将)?{_NARRATIVE}(?:就)?(?:{_NARRATE}到这[里儿]?(?:为止|就行|就好)?|停止|结束|取消)|"
+    rf"(?:不必|不用|不要|不需要|别|不)再?{_CONTINUE}?{_NARRATE}{_NARRATIVE})[了吧啦]?(?:谢谢你?)?"
+)
+
 # 临时停顿和放弃只用于前台。这里的对象不能是后台任务、查询、文档或任意应用。
 _VOICE = r"(?:数数?|报数(?:字)?|说|讲|念|读|朗读|播报|播放|播)"
 _SUBJECT = r"(?:数字|数列|数数?|报数|故事|讲解|内容|回答|朗读|播报)"
@@ -81,7 +95,7 @@ _AFTER_PAUSE = (rf"(?:(?:后边|后面|剩下的|我)?(?:待会儿?|稍后|之�
                 rf"(?:你|我)?再(?:继续|接着)?(?:{_VOICE}|听|继续|接着)|等我(?:说(?:继续|可以)?|通知你|叫你))")
 _PAUSE_ONLY = re.compile(
     rf"(?:把?(?:{_HERE}|{_PASSAGE})先?)?(?:先|暂时)?"
-    rf"(?:{_SHORT_PAUSE}(?:{_PASSAGE}|{_VOICE})?[吧啊啦]?{_AFTER_PAUSE}?|"
+    rf"(?:{_SHORT_PAUSE}(?:{_PASSAGE}|{_VOICE}|{_NARRATE}{_NARRATIVE})?[吧啊啦]?{_AFTER_PAUSE}?|"
     rf"(?:停一?下|停在这[儿里]?|打住){_AFTER_PAUSE})(?:吧|啊)?"
 )
 _FINISH = (rf"(?:(?:就|直接)?(?:结束|打住|停止|(?:{_VOICE})?到这[儿里]?"
@@ -108,7 +122,7 @@ def _matches_voice(topic, key):
     """显式限定了内容时只能操作该类播报，不能用别的数列终止故事或让搜索恢复读数。"""
     return not ("数" in key and topic != "count"
                 or re.search("查|搜|型号|同款", key) and topic != "search"
-                or re.search("故事|讲解", key) and topic != "reply")
+                or re.search("故事|讲解|解释|说明", key) and topic != "reply")
 
 
 def _resume_body(key):
@@ -159,7 +173,8 @@ def continuation(text, prompted=False):
         return ""
     # “好，那就不用了”中的“好”只在确认提示后当作应答语气。不能去掉“要”而把反问变成拒绝。
     refusal = re.sub(r"^(?:那就|算了)(?=.+)", "", _ACK.sub("", key) if prompted else key)
-    if any(_DECLINE.fullmatch(part) or _ABANDON_VOICE.fullmatch(part) or prompted and _PROMPT_END.fullmatch(part)
+    if any(_DECLINE.fullmatch(part) or _ABANDON_VOICE.fullmatch(part)
+           or _END_NARRATIVE.fullmatch(request_body(part)) or prompted and _PROMPT_END.fullmatch(part)
            for part in (key, refusal)):
         return "decline"
     parts = spoken_clauses(text)
@@ -170,7 +185,7 @@ def continuation(text, prompted=False):
     if prompted and len(parts) > 1 and any(_NO_RESTART.fullmatch(part) for part in parts):
         requested = "".join(part for part in parts if not _NO_RESTART.fullmatch(part)).translate(_COUNT_CHARS)
     body = _resume_body(requested)
-    if _RESUME.fullmatch(body) or prompted and _PROMPT_RESUME.fullmatch(body):
+    if _RESUME.fullmatch(body) or _RESUME_NARRATIVE.fullmatch(body) or prompted and _PROMPT_RESUME.fullmatch(body):
         return "resume"
     # 独立的“继续吗”可能是回声。必须有面向助手的请求表达，不能只认句末问号。
     if re.fullmatch(rf"你?(?:能不能|能|可以|可不可以|能否)再?{_CONTINUE}(?:往下)?(?:{_VERB}|查)(?:下去)?[吗么]", key):
@@ -308,7 +323,8 @@ class PhoneInterruption:
         """只忽略已经出声的当前续问整句。新的问题、显式决定或提到上一句的转述仍按原流程判断。"""
         if not self.saved or not self._prompt_delivered() or incomplete_transcript(text):
             return False
-        cue = RESUME_CUES.get(self.saved[0].topic)
+        # 云端把续问说在答案末尾时，只忽略那句已交付的原话，不能把普通问句一律当成回声。
+        cue = self.prompt.inline_cue or RESUME_CUES.get(self.saved[0].topic)
         return bool(cue and visual_key(text) == visual_key(cue))
 
     def playback_action(self, key, text):
@@ -323,12 +339,15 @@ class PhoneInterruption:
             return ""
         if _PAUSE_ONLY.fullmatch(body):
             return "pause"
-        return "decline" if _ABANDON_VOICE.fullmatch(body) else ""
+        # 省略对象的“取消”只在本次开口确实打断了正在出声的前台时生效。等待中的工作不受影响。
+        if body in ("取消", "取消吧", "算了", "算啦"):
+            return "decline" if active[0].submitted > active[0].consumed > 0 else ""
+        return "decline" if _ABANDON_VOICE.fullmatch(body) or _END_NARRATIVE.fullmatch(body) else ""
 
     def control(self, text):
         """把续播决定限定在当前断点。无断点时不吞掉正常对话中的肯定语。"""
         self.expire()
-        if not self.saved or incomplete_transcript(text) or not text:
+        if not self.saved or incomplete_transcript(text) or not text or self.echoes_offer(text):
             return ""
         original = self.saved[0]
         prompted = self._prompt_delivered()
@@ -340,7 +359,8 @@ class PhoneInterruption:
             return "resume"
         action = continuation(text, prompted)
         key = _decision_key(text)
-        if action == "decline" and _ABANDON_VOICE.fullmatch(key) and not _matches_voice(original.topic, key):
+        if (action == "decline" and (_ABANDON_VOICE.fullmatch(key) or re.search("故事|讲解|解释|说明", key))
+                and not _matches_voice(original.topic, key)):
             return ""
         if action == "resume":
             # “接着查”不能接回数列，反之也不可以。口头说“继续说”仍适用于当前的播报。

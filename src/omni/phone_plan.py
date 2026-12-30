@@ -67,6 +67,7 @@ _COMMAND = re.compile(
 )
 _LOOKUP = re.compile(r"联网|上网|网上|互联网|网页(?:上|搜|查)|搜索|搜一搜|搜一下|搜下|查阅.{0,8}(?:官网|资料)|查官网|调研|"
                      r"(?:查|搜)(?:一查|一下|下|查|询)?(?:怎么|如何)?(?:刚才|它|该|这[个款台种]|保养|养护|清洗|规格|使用说明|清洁|价格|参数|官方)")
+_BARE_CONNECTION = re.compile(r"^(?:上网|联网)(?:之后|后|然后|再|接着)?|(?:然后|再|顺便|并)?(?:上网|联网)[吧啊]?$")
 _MATERIAL = re.compile(r"文件|目录|工作簿|表格|电子表|附件|资料|表[中里]|[个张份]表|文档|微信|报告|截图|资料夹|数据|"
                        r"授权的(?:应用|网站|窗口)|当前窗口|"
                        r"工作表|选中|选好|选的|粘贴|excel|xlsx|word|docx|csv|pdf")
@@ -229,6 +230,15 @@ def _visual_part(text):
             return "画面中的物品是什么品牌", ()
         return "眼前画面有哪些主要物品", ()
     return "", ()
+
+
+def _unscoped_count_lookup(explicit):
+    """只用去掉联网前后缀的问句判别缺少搜索目标，不能把残句当成另一次取景授权。"""
+    from .phone_inventory import count_scope, inventory_question
+    observation = _BARE_CONNECTION.sub("", explicit)
+    if observation == explicit or re.search(r"查|搜|找|调研|官网|核对|核实|验证|比价|推荐|资料", observation):
+        return False
+    return bool(inventory_question(observation) or count_scope(observation))
 
 
 _WEATHER_JOIN = re.compile(
@@ -507,6 +517,8 @@ def plan_turn(text, prior=""):
             return clarification(text, str(error))
     produces = bool(deliver)
     lookup = bool(_LOOKUP.search(key) or _VISUAL.search(key) and re.search(r"查查|查一下|查一查|查下|查询", key))
+    if lookup and not produces and _unscoped_count_lookup(explicit):
+        return clarification(text, "清点只需要看眼前的实物。你想上网查什么？")
     if produces or lookup:
         # 历史的已答物品名称可以复用。用户索要旧照片的视觉细节时，不能移用当前帧。
         if re.search(r"(?:手机|电脑|硬盘|u盘|网盘|相册|相机|文件夹|图库)(?:里|上|中|内)"

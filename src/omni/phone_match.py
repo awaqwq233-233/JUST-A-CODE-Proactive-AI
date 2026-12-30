@@ -3,12 +3,13 @@
 from collections import defaultdict
 from dataclasses import dataclass
 from hashlib import sha256
+from itertools import combinations
 import math
 import re
 
 from src.tools.web_search import bing_thumbnail_id
 from .phone_catalog import catalog_item, model_family
-from .phone_equipment_titles import CatalogItem
+from .phone_equipment_titles import CatalogItem, equipment_family, line_identity
 from .phone_evidence import product_source
 from .phone_handset import pro_family
 from .phone_product_shapes import shape_query
@@ -320,6 +321,72 @@ def _series_from_views(pairs, sources, articles):
     return ""
 
 
+def _separate_versions(cells, count):
+    """不同版本必须能分别落在不同主域上。一篇集中盘点加几篇同款转载不算多方佐证。"""
+    if len({site for site, _ in cells}) < count:
+        return False
+    return any(len({site for site, _ in group}) == len({model for _, model in group}) == count
+               for group in combinations(cells, count))
+
+
+def _shared_line(photo, result, pairs, sources):
+    """多代近邻只补充已登记的产品线。只写厂商的图不能充当版本，裸码相同的前缀也不能推断系列。"""
+    value, status = result
+    if (status not in {"photo_brand", "miss", "ambiguous"} or not photo.kind or getattr(photo, "vector", None) is None
+            or sources.rows or sources.hint or sources.products or sources.suggestion.name):
+        return ""
+    near = _similar(pairs)
+    named = [(row, score) for row, score in near if row.model]
+    if len({row.model for row, _ in named}) < 3:
+        return ""
+    first = named[0][0]
+    line, maker = equipment_family(first.model), first.brand
+    if (not maker or not line.startswith(maker + " ") or value and value != maker + photo.kind
+            or sources.suggestion.brand not in {"", maker} or sources.suggestion.kind not in {"", photo.kind}
+            or any((brand, kind) != (maker, photo.kind) for brand, kind, _ in sources.categories)):
+        return ""
+    # 检索词不能证明产品线。若本机外形首先偏向另一厂商，不能仅因另一家图库收录更多就改报。
+    local = matches(BRANDS, photo.queries[0]) if photo.queries else set()
+    if local - {maker}:
+        return ""
+    articles, images, cells, sites = dict(sources.articles), {}, {}, set()
+    for row, score in near:
+        image = bing_thumbnail_id(row.url)
+        if not image or image in images or not row.site:
+            return ""
+        images[image] = row.brand
+        site = articles.setdefault(row.signature, row.site) if row.signature else row.site
+        if row.brand == maker:
+            sites.add(site)
+        if row.model:
+            if (row.brand != maker or equipment_family(row.model) != line
+                    or line_identity(row.model) != CatalogItem(row.model, maker, photo.kind)):
+                return ""
+            key = site, row.model
+            cells[key] = max(score, cells.get(key, 0))
+    # 有竞争检索词不代表真正拿到了另一家的图片。只比过同一厂商、同一条线时不新增系列。
+    compared = _similar(pairs, minimum=-1.001)
+    if len(sites) < 3 or not any(row.site and row.brand and row.brand != maker
+                                 and (key := bing_thumbnail_id(row.url)) and images.get(key) != maker
+                                 for row, _ in compared):
+        return ""
+    peak = max(cells.values())
+    if any(score + .07 >= peak and (
+            row.brand != maker or row.model and equipment_family(row.model) != line) for row, score in compared):
+        return ""
+    if status == "photo_brand" and peak >= .80:
+        # 反搜和独立图片均已核实品牌时，可由两站提供三种版本，第三站仍须有该品牌的图片。
+        confirmed = peak >= .84 and (sources.suggestion.brand, sources.suggestion.kind) == (maker, photo.kind)
+        return line if _separate_versions(cells, 2 if confirmed else 3) else ""
+    # 较弱近邻只有在多个版本几乎同分、三站一致且还检索了其他厂商或中性词时才保留系列。
+    alternatives = any(maker not in matches(BRANDS, word) for word in photo.queries[1:])
+    close = {pair for pair, score in cells.items() if score + .035 >= peak}
+    if (local == {maker} and alternatives and all(row.brand == maker for row, _ in near)
+            and len({model for _, model in close}) >= 4 and _separate_versions(close, 3)):
+        return line
+    return ""
+
+
 def spoken_model(photo, name, pairs, sources):
     """型号只有一串代号时，补上至少两个独立来源一致标注的品牌和物品类别。"""
     if not name or not photo.kind or photo.kind in {"手柄", "手机"} or model_family(name):
@@ -482,6 +549,8 @@ def reconcile(photo, value, status, pairs, sources):
         return _bar_match(photo.bar, valid, sources, status)
     if photo.kind not in {"手机", "手柄"} and (photo.kind or sources.products):
         result = _equipment_match(photo, value, status, valid, sources)
+        if line := _shared_line(photo, result, pairs, sources):
+            return line, "photo_series"
         if not result[0] and (maker := _competing_brands(photo, pairs, sources)):
             return maker, "photo_brand"
         return result

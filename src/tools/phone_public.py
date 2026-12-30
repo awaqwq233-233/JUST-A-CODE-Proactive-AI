@@ -32,7 +32,8 @@ _VISIT = (
 )
 _EVENT = r"(?:今年|明年)?(?:是否|有没有|有没|会不会|已经)?(?:改期|延期|推迟|取消|举办)|(?:今年|明年)?(?:举办|开始|结束)(?:时间|地点)|(?:几点|几号|何时|什么时候)(?:开始|结束|举办)"
 _SPEC = (
-    r"(?:官方|原厂)?(?:售价|价格|定价|多少钱|重量|有多重|净重|尺寸|厚度|长度|宽度|高度|屏幕尺寸|"
+    r"(?:官方|原厂)?(?:(?:机身|裸机)的?(?:净重|重量|有?多重|重多少克?|重几克)|"
+    r"售价|价格|定价|多少钱|重量|有多重|净重|尺寸|厚度|长度|宽度|高度|屏幕尺寸|"
     r"电池容量|容量|续航时间|续航|蓝牙版本|接口|快充功率|功率|材质|上市时间|发布时间|保修期)"
     r"(?:是?多少(?:克|毫米|元|钱|瓦|毫安时|小时)?|多长|多久|几代|是什么|怎么样)?"
 )
@@ -91,7 +92,7 @@ def _topic(query):
 
 def venue_query(text):
     """已授权手机任务中，直接问具名公共场馆的常规开放安排时可查询。避开私人地点、转述和连带操作。"""
-    if not isinstance(text, str) or len(text) > 46 or not re.search(r"开|闭馆|休馆|关门|营业", text):
+    if not isinstance(text, str) or len(text) > 46 or not re.search(r"开|闭馆|休馆|关门|营业|入馆|入场", text):
         return ""
     key = re.sub(r"^(?:请问|我想知道|麻烦问一下)", "", normalized_query(text))
     if (not re.fullmatch(r"[\u4e00-\u9fff]{5,32}", key)
@@ -144,6 +145,10 @@ def public_followup(recent, text):
         if not topic.accepts(kind) or detail["day"] and kind != "opening":
             return None
         suffix = (detail["day"] or (topic.day if kind == "opening" else "")) + detail[kind]
+        # 省略机身时仅同一重量维度续用部件名，换问售价、续航或明确要求裸机时不覆盖新条件。
+        component = re.search(r"机身|裸机", topic.facet)
+        if component and re.fullmatch(r"(?:重量|净重|有多重)(?:是?多少克?)?", suffix):
+            suffix = component[0] + suffix
     else:
         return None
     phrase = topic.name + (" " if topic.name[-1].isascii() else "") + suffix

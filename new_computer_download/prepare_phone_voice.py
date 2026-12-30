@@ -74,6 +74,7 @@ async def native_session(voice):
             created = await protocol.receive_until(ws, "session.created", 120, counts)
             protocol.require_voice_condition(created, init)
             protocol.require_task_speech(created)
+            protocol.require_phone_explain(created)
             for _ in range(4):
                 await ws.send(silent_input(force_listen=True))
                 async with asyncio.timeout(8):
