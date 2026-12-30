@@ -250,3 +250,61 @@ def test_unclaimed_search_waits_for_a_second_opening(monkeypatch, later, asked):
 
     monkeypatch.setattr(phone_web, "identify_local", identify)
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["during_offer", "resuming", "resumed"])
+@pytest.mark.parametrize("last", [THIRD, "他说不用了", "停一下"])
+def test_answer_inherits_openings_before_its_first_sample(session, mode, last):
+    """算式和新开口同时待转写时，临时答不能抢声卡。背景释放它，换问跳过它，停词清余音。"""
+    async def run():
+        """同一消费游标跨过确认、一次实际续播、三次候选和一条旁白，核对每一段声卡内容。"""
+        await session.first()
+        cursor = 1251
+        if mode == "resumed":
+            await session.say("go", "继续数")
+            session.hear(session.audio[COUNT][cursor:2137])
+            cursor = 2137
+        if mode == "resuming":
+            await session.open("go")
+        await session.open("second")
+        await session.open("noise")
+        await session.open("last")
+        if mode == "resuming":
+            await session.finish("go", "继续数")
+            session.hear(np.zeros(1200))
+        await session.finish("second", SECOND)
+        session.hear(np.zeros(1757))
+        await session.finish("noise", "小王你看看")
+        session.hear(np.zeros(1793))
+        await session.finish("last", last)
+        if last == "停一下":
+            session.hear(np.zeros(41000))
+        else:
+            answer = THIRD if last == THIRD else SECOND
+            session.hear(np.r_[session.audio[answer], session.offer, np.zeros(903)])
+            await session.say("confirm", "接着数")
+            session.hear(np.r_[session.audio[COUNT][cursor:], np.zeros(727)])
+        assert not session.pipe.interruption.reviews and not session.pipe.interruption.saved
+
+    asyncio.run(run())
+
+
+def test_out_of_order_cloud_transcript_cannot_pause_the_newer_turn(monkeypatch):
+    """百炼后开的句子先完成时不能反过来等旧转写。旧句晚到也不能插到新答前。"""
+    async def run():
+        """使用非排序项号和模拟的服务端事件，确认只对未决的后开口生效。"""
+        monkeypatch.setattr(bailian_client, "open_socket", forbidden)
+        monkeypatch.setattr(bailian_client, "selected_voice", forbidden)
+        device = _Session(True)
+        try:
+            await device.first()
+            await device.open("zzz")
+            await device.open("aaa")
+            await device.finish("aaa", THIRD)
+            device.hear(device.audio[THIRD][:2461])
+            await device.finish("zzz", SECOND)
+            device.hear(np.r_[device.audio[THIRD][2461:], device.offer, np.zeros(917)])
+        finally:
+            device.pipe._cancel_turns()
+
+    asyncio.run(run())

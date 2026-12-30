@@ -134,6 +134,8 @@ def _combined(topic, report):
     basic, detail = topic.removesuffix("各如何").split("和")
     if basic == "天气":
         head = report.sky
+    elif basic == "风向":
+        head = _metric(extra_field(topic), report.samples) or "缺少完整的风向预报"
     elif basic == "气温":
         head = basic + _temperature(report.low, report.high)
     else:
@@ -189,6 +191,64 @@ def _day_rain(slots, report, readings):
     return "，".join(data)
 
 
+def _hour_list(hours):
+    """把相邻的整点合并，清楚区分最后一个样本和连续时段的结束边界。"""
+    spans = []
+    for hour in hours:
+        if spans and spans[-1][1] + 1 == hour:
+            spans[-1][1] = hour
+        else:
+            spans.append([hour, hour])
+    return "、".join(f"{start}点" if start == end else f"{start}点至{end}点" for start, end in spans)
+
+
+def _aggregate(slots, readings, partial):
+    """只对本次经核对的整点聚合。缺列和截至目前的部分时段都不能充当整段肯定答案。"""
+    topic = slots.topic
+    if slots.comparison:
+        if len(readings) != 1:
+            return ""
+        row = next(iter(readings.values()))
+        value = row.extra
+        if type(value) not in (int, float) or not -140 <= value <= 100:
+            # 备用来源可能只有气温和风速。保留可用信息，但不把气温代进体感的判断式。
+            available = "预报气温" + _precise_temperature(row.temp)
+            if row.wind is not None:
+                available += f"，风速约每小时{round(row.wind)}公里"
+            return available + "，缺少该时刻的体感温度，无法判断是否符合要求"
+        reached = _COMPARE[slots.comparison](value, slots.value)
+        predicate = _PREDICATE[slots.comparison][reached]
+        if slots.when == "现在":
+            predicate = predicate.replace("会", "").replace("能达到", "达到")
+        return f"体感温度{_precise_temperature(value)}，{predicate}{_precise_temperature(slots.value)}"
+    if topic == "降水量多少毫米":
+        values = [r.water for r in readings.values()]
+        if any(type(v) not in (int, float) or not 0 <= v <= 600 for v in values):
+            return "缺少完整的逐时降水量"
+        amount = sum(values)
+        return "预计累计降水" + ("不足0.1" if 0 < amount < .1 else f"{round(amount, 1):g}") + "毫米"
+    if topic.startswith("几点气温"):
+        temps = {h: round(r.temp, 1) for h, r in readings.items()}
+        peak = (max if topic.endswith("最高") else min)(temps.values())
+        hits = _hour_list(h for h, value in temps.items() if value == peak)
+        return f"逐时预报气温{topic[-2:]}为{_precise_temperature(peak)}，对应整点是{hits}"
+    sky = next((s for s in ("有雨", "有雪", "有雾", "晴天", "阴天") if s in topic), "")
+    if not sky or any(not r.sky for r in readings.values()):
+        return ""
+    if sky == "晴天":
+        hits = [h for h, r in readings.items() if r.sky in {"晴", "大部晴"}]
+        sky = "晴或大部晴"
+    else:
+        marker = sky.removeprefix("有").removesuffix("天")
+        hits = [h for h, r in readings.items() if marker in r.sky]
+    if not hits:
+        return "逐时预报未见" + sky.removeprefix("有")
+    if len(hits) == len(readings):
+        return ("剩余时段" if partial else "") + "各整点预报都" + ("" if sky.startswith("有") else "是") + sky
+    prefix = "并非每个小时，" if topic.startswith("每个小时") else ""
+    return prefix + sky + "对应的整点是" + _hour_list(hits)
+
+
 def _sampled(slots, report):
     """在正式服务已验证单位的逐时行上再检查时刻、范围和列完整性。不能用泛天气覆盖缺失指标。"""
     from .phone_weather import _label, _temperature, _wind as wind, slot_bounds
@@ -216,6 +276,9 @@ def _sampled(slots, report):
             return ""
     base = _label(report)
     readings = {hour: row for hour, (_, row) in zip(hours, rows)}
+    if slots.calculation == "aggregate":
+        detail = _aggregate(slots, readings, report.period.endswith("接下来"))
+        return base + "，" + detail + "。" if detail else ""
     if slots.topic.endswith("各如何"):
         return base + "，" + _combined(slots.topic, report) + "。"
     if slots.topic == "天气怎么变":
@@ -254,7 +317,7 @@ def measured_answer(slots, reports):
 
     if slots.calculation == "sky":
         return _sky(slots, reports)
-    if slots.calculation == "samples":
+    if slots.calculation in {"samples", "aggregate"}:
         return _sampled(slots, reports[0])
     if slots.calculation == "difference":
         return _difference(slots, reports)

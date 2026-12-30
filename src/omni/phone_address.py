@@ -215,6 +215,9 @@ def not_addressed(text):
     """只拦下明确的非当前发令，疑似普通发言交给现有的整句判断。"""
     if not isinstance(text, str) or not 2 <= len(text) <= 360:
         return False
+    from .phone_task_language import draft_query
+    if draft_query(text):
+        return False
     key = visual_key(text)
     declined = _NOT_YOU.search(key)
     # 判断整句的收尾。若明确改问另一个问题，不能因为前一个问题已解决而丢掉后半句。

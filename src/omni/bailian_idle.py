@@ -32,6 +32,7 @@ class PhoneIdle:
         self._epoch = 0
         self.reply = self.quiet_since = None
         self._unheard = None
+        self._local_hold = None
 
     def queue_view(self, session, kind):
         """按键时只取一次已有的新鲜 JPEG 引用，不同步等待网络、摄像头或事件循环。"""
@@ -61,6 +62,7 @@ class PhoneIdle:
         """开口让出声卡。尚未交付的结果等空闲再说，已出声、明确停播和退出的结果均不可复活。"""
         self._epoch += 1
         self.quiet_since = None
+        self._local_hold = None
         turn, self.reply = self.reply, None
         pending = self._unheard
         if pending and (not keep_unheard or pending.owner.guard.consumed):
@@ -77,6 +79,35 @@ class PhoneIdle:
             self._click.get_nowait()
         except queue.Empty:
             pass
+
+    def opening(self):
+        """已出声的通知先冻住声卡游标，真正的提问才丢弃余音。没出声的仍沿用一次性延期。"""
+        self._local_hold = None
+        pending = self._unheard
+        if pending and self.reply and pending.owner is self.reply:
+            guard = self.reply.guard
+            guard.paused = True
+            if not guard.is_set() and 0 < guard.consumed < guard.submitted:
+                self.quiet_since = None
+                pending.pcm = None
+                return guard
+        self.cancel(keep_unheard=True)
+        return None
+
+    def _release_noise(self, session):
+        """云端没有给本地起音配对时，等短暂静音后释放原游标。已配对的起音由终稿裁决。"""
+        if not self._local_hold:
+            return
+        guard, until = self._local_hold
+        if not self.reply or self.reply.guard is not guard or guard.is_set():
+            self._local_hold = None
+        elif any(guard in group for group in session.interruption.reviews.values()):
+            self._local_hold = None
+        elif session.local_speech:
+            self._local_hold = guard, time.monotonic() + 1
+        elif time.monotonic() >= until:
+            self._local_hold = None
+            guard.paused = False
 
     def disconnect(self, session):
         """短断或轮换仅退还本次授权内未交付的文字。已提交的语音、画面和播放队列始终销毁。"""
@@ -148,8 +179,11 @@ class PhoneIdle:
                 self.reply = None
             owner.close()
         if onset is not None:
-            self.cancel(keep_unheard=True)
+            guard = self.opening()
+            if guard and not any(guard in group for group in session.interruption.reviews.values()):
+                self._local_hold = guard, time.monotonic() + 1
             return
+        self._release_noise(session)
         if self.reply:
             if self._unheard and self._unheard.owner is self.reply:
                 guard = self.reply.guard

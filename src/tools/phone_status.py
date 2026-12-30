@@ -282,18 +282,27 @@ def _clock_answer(clock, rule):
     return stamp + ("，在" if within else "，不在") + f"{point}{period}{_time_of_day(end)}的时段内"
 
 
-def _memory_bound(raw, bound):
-    """估算可用量按原始显示精度保留半个末位误差，临界处不承诺一定能分配指定字节数。"""
+def _memory_bound(raw, bound, *, used):
+    """用同一份页统计比较字节数。已用量为总量减空闲，两个读数的末位舍入误差都要保留。"""
     pages = _PAGES.search(raw)
     amount, label = disk_amount(bound.value, bound.unit)
-    scale = 1024 ** (3 if pages[3] == "G" else 2)
-    value = float(pages[2]) * scale
-    error = 0.5 * scale * 10 ** -len(pages[2].partition(".")[2])
+    digits, size = (pages[4], pages[5]) if used else (pages[2], pages[3])
+    scale = 1024 ** (3 if size == "G" else 2)
+    value = float(digits) * scale
+    error = 0.5 * scale * 10 ** -len(digits.partition(".")[2])
+    title = "估算可用内存"
+    if used:
+        title = "含缓存的内存已用量"
+        value = float(pages[1]) * 1024**3 - value
+        error += 0.05 * 1024**3  # 总量固定显示一位小数，单位 GiB。
     if abs(value - amount) <= error:
-        return f"估算可用内存接近{label}，实际能分配多少可能有出入"
+        note = "按当前精度难以分出高低" if used else "实际能分配多少可能有出入"
+        return f"{title}接近{label}，{note}"
     direction = "高于" if value > amount else "低于"
     unit = label.removeprefix(str(bound.value))
-    return f"估算可用内存约{value * bound.value / amount:.2f}{unit}，{direction}{label}"
+    measured = value * bound.value / amount
+    spoken = "不到0.01" if 0 < measured < 0.01 else f"约{measured:.2f}"
+    return f"{title}{spoken}{unit}，{direction}{label}"
 
 
 def _summary(field, raw, question):
@@ -374,7 +383,8 @@ def _disk_answer(question, bound=None):
     if reading.status != "completed" or not values:
         return reading
     total, used, free = values
-    if bound and bound.unit != "%" and bound.op != "ge":
+    requirement = disk_requirement(question)
+    if bound and bound.unit != "%" and not requirement:
         # 先比较完整字节数，再按原单位播报近似量。“超过”不含“刚好等于”。
         needed, label = disk_amount(bound.value, bound.unit)
         unit = label.removeprefix(str(bound.value))
@@ -382,7 +392,7 @@ def _disk_answer(question, bound=None):
         approx = round(free * bound.value / needed, 2)
         amount = f"约{approx:g}{unit}，" if approx != bound.value else "略" if free != needed else ""
         message = f"{title}可用空间{amount}{direction}{label}。"
-    elif requirement := disk_requirement(question):
+    elif requirement:
         needed, label = requirement
         fit = "正好够" if free == needed else "够" if free > needed else "不够"
         message = f"{title}可用{_spoken_size(free / 1024**3)}，只按文件大小算，{label}{fit}。"
@@ -487,7 +497,7 @@ def read_status(field, question="", *, local_process=False):
             summary = _summary(name, raw, question)
             if (name == "memory" and request and request.bound and request.bound.unit != "%"
                     and _memory_estimate(raw)):
-                summary = _memory_bound(raw, request.bound)
+                summary = _memory_bound(raw, request.bound, used="内存已用量" in question)
             if summary:
                 parts.append(summary)
             else:
@@ -507,7 +517,8 @@ def read_status(field, question="", *, local_process=False):
             parts.append("系统没有说明是否正在充电")
             status = "partial"
     if (field == "memory" and parts and not _memory_estimate(raw)
-            and (_AVAILABLE.search(question) or _RATE.search(question) or "内存总量" in question)):
+            and (_AVAILABLE.search(question) or _RATE.search(question) or "内存总量" in question
+                 or request and request.bound)):
         status = "partial"
     if field == "cpu" and parts and _cpu_idle(raw) is None and re.search("占|空闲|使用率|百分之|几成", question):
         status = "partial"

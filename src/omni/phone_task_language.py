@@ -59,7 +59,7 @@ _FILTERS = {
 }
 _STATE = re.compile(r"(?:已经|已|正)?(?:" + "|".join(
     f"(?P<{name}>{pattern})" for name, pattern in _FILTERS.items()) + r")(?:了)?")
-_RECENT = re.compile(r"刚才?|最近|上一?[个项份]|最后一[个项份]|这一?[件个项份张]")
+_RECENT = re.compile(r"刚才?|最近|上一?[个项份]|最后一[个项份]|这一?[件个项份张次]")
 _HISTORY = re.compile(r"之前|上次|上回|先前|以前|前面|此前|原来|那一?[件个项份张次]")
 _CURRENT = re.compile(r"当前|目前|现在|这会儿?")
 _CONTROL = {
@@ -128,6 +128,9 @@ def report_request(text):
 def _subject(prefix, match, action):
     """逐段消费全部指代。未认识的时间、范围或另一条指令不能静默丢掉。"""
     noun = match["name"] or match[0]
+    if noun.endswith("查询"):
+        # 口语中的“一条查询”和“一项查询”指同一类委托，不借此推断“上一条”是哪种工作。
+        prefix = re.sub(r"([那这上]一?|最后一)[条笔]$", r"\1项", prefix)
     if match["description"]:
         noun = match["product"] or ("表格" if match["sheet"] else "天气查询")
         # 在“正在写报告的工作”“让你制表的任务”里，动作已归入整个任务的描述。
@@ -199,10 +202,29 @@ def _command(body):
     return None
 
 
+_DRAFT = re.compile(
+    r"(?:我(?:刚才|刚刚)?(?:说|问|讲|报)错了[,， ]*(?:你)?先?(?:别|不用|不要)再?查了|"
+    r"(?:(?:刚才|刚刚)的?(?:那一?[条项个笔次]|(?=(?:天气(?:预报)?)?查询))|上一?[条笔项]|这(?:一?[条笔项]|次))"
+    r"(?P<weather>天气(?:预报)?)?(?:查询)?[,， ]*(?:你)?先?(?:不用|别|不要)再?查了|"
+    r"你先?(?:别|不用|不要)再?查(?P<place>[\u4e00-\u9fff]{2,8}?)的天气(?:预报)?了)"
+    r"[吧啊啦]?[。.!！]?"
+)
+
+
+def draft_query(text):
+    """只有完整改口才能收回未交付的查询。停播、问句、引语和单独的‘别查了’保留原路径。"""
+    if isinstance(text, str) and 6 <= len(text) <= 48 and "查" in text:
+        return _DRAFT.fullmatch(text.strip())
+    return None
+
+
 def task_request(text):
     """保留问号作额外保护。缺标点时仍通过谓语、否定和语气词区分已发生的事与直接指令。"""
     if not isinstance(text, str):
         return _NONE
+    if change := draft_query(text):
+        topic = "天气查询" if change["weather"] or change["place"] else "查询"
+        return TaskRequest("withdraw", topic, reference="draft")
     if (report := report_request(text)).action:
         return report
     translated = _ENGLISH.sub(lambda match: _WORDS[match[0].lower()], text)

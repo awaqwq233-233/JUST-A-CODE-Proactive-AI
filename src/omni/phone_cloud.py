@@ -22,6 +22,7 @@ from .phone_receipt import _PRIVATE, _sensitive, failure, observation, receipt, 
 from .phone_recall import NO_RECALL
 from .phone_search import identify
 from .phone_target import target_frame, target_position
+from .phone_task_language import draft_query
 
 
 # 长回复备足 1.28 秒可提前起播，慢包沿用声卡的 150 ms 起播上限。
@@ -388,12 +389,18 @@ class CloudReply:
         self.client.count(phone_local_view_only=1, phone_local_limit_after_send=int(self.frame is not None))
         return True
 
-    def plan_task(self, text):
+    def plan_task(self, text, *, uncertain_order=False):
         """只给共享服务输入确认的人声文字。同步部分仅分类，不读文件、不联网、不分派。"""
         # 引用上一件物品制件时只允许原句交给共享规划器，是否有可用观察仍由该连接的工作会话核实。
-        if self.limit_view(text) or reported_speech(text) and not quoted_product_request(text):
+        if self.limit_view(text) or reported_speech(text) and not (draft_query(text) or quoted_product_request(text)):
             return
         try:
+            if uncertain_order:
+                # 上一条转写还没到，或本项已有更晚的开口。不能拿工作台上最近入库的另一项猜目标。
+                clarify = getattr(self.work, "clarify_pending", None)
+                if callable(clarify) and (plan := clarify(text)) is not None:
+                    self.plan = plan
+                    return
             self.plan = self.work.plan(text)
         except Exception:
             self.plan_failed = True

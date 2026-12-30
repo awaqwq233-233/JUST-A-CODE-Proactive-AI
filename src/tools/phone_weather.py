@@ -552,12 +552,17 @@ def _composed_request(text):
 
 def _parse(text):
     """优先保留旧的查询契约。并列询问天气和一个附加项时，防止把天气当成泛指而漏答。"""
+    # “预报告诉我”是转述的开头，不能把其中的“告诉我”重新解释为当前指令。
+    if isinstance(text, str) and re.match(r"\s*(?:刚才|刚刚)?(?:天气|气象)?预报(?:里)?(?:告诉我|提到|显示)", text):
+        return None
     request = _existing_request(text) or _composed_request(text)
     if not request:
         return phone_weather_current.contextual_request(text)
-    if "天气" in text and "天气" not in request.topic and re.search("体感|风速|概率|几率", text):
+    if ("天气" in text and "天气" not in request.topic and re.search("体感|风速|概率|几率", text)
+            or "体感" in text and len(re.findall(r"几度|多少度", text)) == 2
+            or "至多0度" in request.topic and re.search("[零0]度以下", text)):
         combined = phone_weather_current.contextual_request(text)
-        if (combined and combined.topic.startswith("天气和")
+        if (combined and combined.topic.startswith(("天气和", "气温和体感温度", "最低温低于0度"))
                 and (combined.place, combined.when, combined.slot) == (request.place, request.when, request.slot)):
             return combined
     return request
@@ -587,6 +592,15 @@ def spoken_weather_suggestion(text, proposal=None):
         return current_weather(text, proposal) if FORECAST_SUFFIX.search(text) else ""
     verified = ("web", request.query)
     return request.query if weather_request(text) == weather_request(request.query) == verified else ""
+
+
+def weather_place(text: str) -> str:
+    """只从已核准的预报问题中复核明示地点。无地点、附近、跨城市问题均不能凭地名撤回。"""
+    request = _parse(text)
+    if (not request or not isinstance(request.place, str) or request.place in _NEAR
+            or len(_names(request.place)) != 1):
+        return ""
+    return request.place
 
 
 def weather_request(text: str) -> tuple[str, ...] | None:
@@ -1131,7 +1145,7 @@ def forecast(query: str, should_stop=lambda: False) -> WeatherReply | None:
         return forecast_failure(new_day=True)
     if not reports:
         return forecast_failure()
-    if request.calculation and request.calculation.calculation == "samples":
+    if request.calculation and request.calculation.calculation in {"samples", "aggregate"}:
         # 只读同一城市和当地日期的这一份回执。不能从不同来源拼出两次采样。
         if len(reports) != 1 or jobs != [(reports[0].city, (reports[0].day,))]:
             return forecast_failure()

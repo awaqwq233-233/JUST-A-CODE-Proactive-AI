@@ -205,13 +205,12 @@ class _Conversation:
         item = event.get("item_id")
         if (self.speaking or not isinstance(item, str) or not 0 < len(item) <= 256 or item in self._items):
             return
-        if self.idle:
-            self.idle.cancel(keep_unheard=True)
+        report = self.idle.opening() if self.idle else None
         self._drop_image()
         self._items.append(item)
         self.item_id, self.speaking = item, True
         self.playing = [guard for guard in self.playing if guard.recoverable()]
-        protected = bool(self.playing or self.turns or self.interruption.saved)
+        protected = bool(report or self.playing or self.turns or self.interruption.saved)
         if len(self.turns) >= MAX_TURNS:
             # 过载时先丢最早未确认的候选，保持已有声音连续，始终给新的停词留位置。
             stale = next((t for t in self.turns if t.waiting), self.turns[-1])
@@ -221,6 +220,8 @@ class _Conversation:
             self.client.count(phone_turn_overflow=1)
         if self.client.phone_usb:
             guards = self.playing + [t.guard for t in self.turns if not t.waiting]
+            if report:
+                guards.append(report)
             self.interruption.begin(item, guards)
         prior = self.turn.guard.heard_relation(self.interruption.clock()) if self.turn and self.client.phone_usb else None
         self.turn = CloudReply(self.client, self.devices, self.turn, item, protected, work=self.work)
@@ -668,7 +669,10 @@ class _Conversation:
                 turn.recall_missing = recall_request(text)
         if not (turn.guard.is_set() or stop or failed or numeric or turn.handles_task or turn.guard.product_followup
                 or turn.recalling) and self.work is not None:
-            turn.plan_task(switch or text)
+            unknown = turn is not self.turn or any(t.waiting and not t.superseded for t in self.turns)
+            turn.plan_task(switch or text, uncertain_order=unknown)
+            if getattr(turn.plan, "kind", None) == "control":
+                self._drop_withdrawn(turn)
         if turn.handles_task:
             turn.guard.bind_validity(self._task_connected)
         # 检索资格只取完整的原始语句。不能把否定、转述或工具尾句切掉，再拿局部问句发图。
@@ -682,7 +686,11 @@ class _Conversation:
             related = fact_followup(text, turn.guard.prior_relation, self.interruption.clock())
         # 分类后普通视觉问答会释放开口图。仅在同一完整输入项确实需要读数时才继续保留。
         opening = turn.frame
-        if not stop and (turn.guard.is_set() or turn.handles_task and turn is not self.turn
+        # 后一句开口不意味着撤回前一句。已被完整新问取代的草稿有 superseded 标记。
+        # 只有已绑定、无图且无需引用旧物的普通查询允许等候后一句判定。实际提交仍须 _may_start。
+        queued_query = (bound and not turn.superseded and getattr(turn.plan, "kind", None) == "web"
+                        and not (turn.plan.view or turn.plan.fields or turn.plan.prior or turn.plan.local_read))
+        if not stop and (turn.guard.is_set() or turn.handles_task and turn is not self.turn and not queued_query
                          or not self._classify(turn, switch or related or text)
                          or (failed and self.client.phone_usb)
                          or (turn.response_cancelled and not turn.handles_task and not turn.recalling
@@ -712,7 +720,11 @@ class _Conversation:
                 self.client.count(phone_followups_accepted=1)
             if self.client.phone_usb:
                 self._supersede_before(turn)
+                # 回包次序不代表开口次序。在移除本项之前取得仍未判定的后句，旧输入不能暂停新答。
+                following = self.interruption.following(turn.item_id)
                 self.interruption.resolve(turn.item_id, question=True)
+                if following:
+                    self.interruption.hold_resume(turn.guard, following)
                 # 最终转写可能乱序，只有按开口次序最后一条前台答复可以附带确认提示。
                 latest = next((t for t in reversed(self.turns) if not t.waiting
                                and not t.guard.suspended and not t.guard.is_set()), turn)
@@ -780,6 +792,17 @@ class _Conversation:
         if not task.cancelled() and task.exception() is not None:
             self.client.count(phone_check_failures=1)
             self.devices.error = "手机回答交付失败"
+
+    def _drop_withdrawn(self, decision):
+        """在确认新插话前清走明确撤销的待办。已受理任务、普通话题和其它开口不受影响。"""
+        withdrawn = getattr(self.work, "withdrawn", None)
+        if not callable(withdrawn):
+            return
+        for turn in tuple(self.turns):
+            if turn is decision:
+                break
+            if turn.plan is not None and withdrawn(turn.plan):
+                self._discard(turn)
 
     def _response_created(self, response):
         """按提交顺序绑定自动响应，已静默的输入只消耗自己的名额。"""

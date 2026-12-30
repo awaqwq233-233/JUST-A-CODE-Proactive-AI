@@ -5,37 +5,38 @@ import re
 import unicodedata
 
 from . import phone_weather as w
+from .phone_weather_fields import spoken_fields
 from .phone_weather_slots import Slots
 
 
-_TRIGGER = re.compile(r"天气|天况|气温|温度|温差|体感|湿度|最高|最低|度|降水|风|云|雨|雪|雾|太阳|晴|冷|热|凉|暖|紫外线")
+_TRIGGER = re.compile(r"天气|天况|气温|温度|温差|体感|湿度|最高|最低|度|降水|风|云|雨|雪|雾|太阳|晴|阴天|冷|热|凉|暖|紫外线|能见度|零[上下]")
 _BLOCK = re.compile(
     r"取消|算了|作废|收回|撤回|停下|停一|我自己查|忘了|当我|先放|用不着|不要|不想|不查|不必|不用|(?<!分)别|禁止|拒绝|"
     r"不需要|不许|不准|没有让|问过|刚说|听说|转述|翻译|假如|例如|如果|复述|朗读|演示|台词|念一遍|"
-    r"他说|她说|我说|我问了|有人问|问我|问他|问她|让你|叫你|谁说|同事说|朋友说|人家|你猜|为什么|"
+    r"他说|她说|我说|我是说|我问了|有人问|问我|问他|问她|让你|叫你|谁说|同事说|朋友说|人家|你猜|为什么|"
     r"画面|照片|图上|截屏|截图|屏幕|拍照|识别|读图|型号|地址|号码|查收|邮件|日程|预约|提醒|发送|下载|上传|"
     r"账号|密码|指令|命令|打开|关闭|执行|记录|付款|下单|网购|储存|归档|处理|顺便|然后|代查|分享|转给")
 _Q = r"(?:[1-9]?[0-9]|[一二三四五六七八九]?十[一二三四五六七八九]?|[零一二两三四五六七八九])"
-_P = r"(?:一大早|一早|入夜以后|入夜之后|清早|清晨|早晨|凌晨|早上|上午|中午|下午|傍晚|晚上|夜里|夜间|白天|午后)"
+_P = r"(?:一大早|一早|起早|入夜以后|入夜之后|清早|清晨|早晨|凌晨|早上|上午|中午|下午|傍晚|晚上|夜里|夜间|白天|午后)"
 _DAY = (rf"(?:今天|今日|今儿个?|明天|明日|明儿个?|大后天|后天|现在|眼下|目前|当前|此时|此刻|这会儿?|今[晚早夜]|明[晚早夜]|"
         rf"(?:这|本|下)?(?:星期|周|礼拜)[一二三四五六日天末]|(?:未来|接下来){_Q}个?(?:小时|钟头|天))")
 _H = rf"(?:(?:{_P}|早|晚)?{_Q}(?:点钟?|时)(?!候))"
 _TIME = re.compile(rf"(?P<day>{_DAY})|(?P<clock>{_H}(?:[到至](?:次日)?{_H})?)|(?P<part>{_P})")
-_EQUIV = {"一大早": "早晨", "一早": "早晨", "清早": "早晨", "清晨": "早晨", "入夜以后": "日落以后",
+_EQUIV = {"一大早": "早晨", "一早": "早晨", "起早": "早上", "清早": "早晨", "清晨": "早晨", "入夜以后": "日落以后",
           "入夜之后": "日落以后", "午后": "下午", "夜间": "晚上"}
 _POS = re.compile(
     r"(?:麻烦|劳驾|请|能不能|能|可以|替我|给我|帮我|帮忙|你给|你|就|先|只|我){0,4}"
     r"(?:查一查|查一下|查查看|查一眼|查查|查下|查询|看看|看一眼|看一下|看下|确认一下|帮忙查|报一下|报报|报下|说下|"
-    r"讲一讲|讲一下|讲下|说说|算一下|算算|问问|问一下|想知道|想听听|想问问|想问下|想了解(?:一下)?|"
+    r"讲一讲|讲一下|讲下|说说|说一下|算一下|算算|问问|问一下|想知道|想听听|听一下|想问问|想问下|想问|想了解(?:一下)?|"
     r"查|(?<![预气])报(?!的是)个?|先说|告诉我)")
 _LIFE = (
-    r"(?:打球|骑(?:自行)?车|骑行|赶集|散步|跑步|运动|出门|出发|赶车|下班|过江|打车|上班|返程|登山|登机|"
+    r"(?:打(?:羽毛|网|篮)?球|放风筝|逛公园|晨练|骑(?:自行)?车|骑行|赶集|散步|跑步|运动|出门|出发|赶车|下班|过江|打车|上班|返程|登山|登机|"
     r"晾(?:晒)?(?:衣服|被子|床单|鞋)|晒(?:鞋|被子|衣服)|拿行李|取行李|摆(?:花|水果)?摊|买菜|逛(?:早市|菜场)|"
     r"走走|转转|玩(?:一会儿?|半天|一天)?|出差|旅游|旅行|通勤|晨跑|夜跑|回家|爬山|开会|送孩子|取车|看球|遛狗|"
     r"洗车|洗衣服|逛街|赶路|开车|出游|去机场|去车站|接孩子|见客户|上课|放学|换乘|"
     r"(?:看看|看|看望|探望|见)(?:家人|朋友|家里人|亲戚|爸妈|同学|长辈|同事))")
 _PERSON = r"(?:我|我们|家里人|咱们|小朋友|孩子|爸妈)"
-_PLAN = r"(?:本来|就|准备|打算|计划|决定|考虑|还要|刚|要|刚刚|想|得|会|想要|带娃|带孩子|带家人|要去|要在)"
+_PLAN = r"(?:本来|就|准备|打算|计划|决定|考虑|还要|刚|要|刚刚|想|得|会|想要|带娃|带孩子|带家人|要去|要在|需要|这趟|这次|正好)"
 _ACT = (rf"(?:(?:有人|朋友|家里人|同事)约我?|想换个点|去|想去|准备去|准备|出去|外出|在家|(?:正?在)?(?:外[边头面]|户外|室外|路上)|"
         rf"{_PERSON}?想?趁(?:天|天气)?(?:放晴|转晴|好)(?:去|再去)?|挑一天|选一天)?"
         rf"{_LIFE}(?:前|时|之前|之前先|的时候|那阵儿?|那会儿?|路上|呢|了)?")
@@ -58,12 +59,12 @@ _SCENE = re.compile(
     r"(?:衣服|穿什么|衣裳|行程)我自己(?:选|定|挑)|问个(?:现成的|简单的)?(?:天气|气象)(?:消息|问题)|"
     r"(?:我)?想赶(?:第一拨|最早一拨|头一拨)(?:卖菜|卖花|买菜|买票|排队|入场)的|(?:外面|天上|天色)(?:灰蒙蒙|阴沉沉|黑压压)的|"
     r"(?:我)?(?:这趟|周末|春节|中秋|端午|假期)去哪儿?我?还没想好)")
-_AFTER = re.compile(rf"(?:我|我们)(?:打算|计划|想|准备|正要|要)(?:去|到|在)?(?:河边|海边|湖边|户外|公园|郊外|外面)?{_LIFE}$")
-_ASK = re.compile(r"!|多少|几[成级度点]|几小时|还是|多[大高低冷热]|怎么|怎样|如何|什么|哪[几段个一天]|大不大|会不会|下不下|有没|没[有雪]|"
-                  r"(?:[雨雪雾]|太阳)[不没]|一比|比一下|差不差|[吗么]$")
+_AFTER = re.compile(rf"(?:我|我们)(?:打算|计划|想|准备|正要|要|得)(?:去|到|在)?(?:河边|海边|湖边|户外|公园|郊外|外面)?{_LIFE}$")
+_ASK = re.compile(r"!|多少|几[成级度点]|几(?:小时|公里|毫米)|百分之几|还是|多[大高低冷热]|怎么|怎样|如何|什么|哪[几段个一天些]|大不大|强不强|会不会|下不下|有没|没[有雪]|"
+                  r"(?:[雨雪雾]|太阳|零[上下])[不没]|一比|比一下|差不差|[吗么](?=在|就|我|@|$)")
 _PHRASE = re.compile(
     r"(?:我问的是|那边|那时候|那个点儿?|那阵儿?|那会儿?|那个时候|当天|那天|市区|海边|海滨|外头|外面|室外|稍微|"
-    r"预计|预报里|预报(?!说)|大概|大约|约莫|左右|前后|实况|的|就好|就行|吧|呀|啊|哈|呢)")
+    r"预计|预报里|预报(?!说)|大概|大约|约莫|左右|前后|实况|的|就好|就行|吧|呀|啊|哈|呢|呗)")
 _DAY_RELATION = r"D@?的?(?:气温|温度)?(?:会|能)?比D"
 _JOINED = re.compile(rf"{_DAY_RELATION}|D(?:跟|和|与|及)?D|H(?:和|跟|与|及|比)H|P(?:和|跟|与|及|比)P")
 
@@ -85,13 +86,16 @@ def _clean(text):
             or re.search(r"[,。!?、]{2}|^[,。!?、]|[,、]$|[0-9][ ,。!?、]+[0-9]", compact)):
         return ""
     compact = re.sub(r"[ ,。!?、]", "", compact)
-    if (_BLOCK.search(compact)
-            or re.search(r"(?<![帮替给])我(?:会|刚才|自己|正在|要自己|来|先|刚|打算|在)?(?:查|报|看一下|看看|确认|讲|说|算)", compact)
-            or not (_POS.search(compact) or _ASK.search(compact))):
+    if (_BLOCK.search(compact) or re.match(r"(?:天气|气象)?预报说", compact)
+            or re.search(r"(?<![帮替给])我(?:会|刚才|自己|正在|要自己|来|先|刚|打算|在)?(?:查|报|看一下|看看|瞧|瞅|确认|讲|说|算)", compact)):
+        return ""
+    compact = re.sub(r"瞧瞧|瞅瞅", "看看", compact)
+    compact = re.sub(r"[瞅瞧](?=一?[眼下])", "看", compact).replace("帮着", "帮忙")
+    if not (_POS.search(compact) or _ASK.search(compact)):
         return ""
     # 只去掉礼貌口头词和末尾复问，剥离后仍要存在一个独立、完整的询问。
-    compact = re.sub(r"^(?:呃|嗯|啊|那个){1,2}", "", compact)
-    return re.sub(r"(?:天气|气象)?预报(?:里)?怎么(?:说|看)(?:的)?[啊呀呢]?$", "", compact)
+    compact = re.sub(r"^(?:呃|嗯|啊|那个|你好){1,2}", "", compact)
+    return re.sub(r"(?:天气|气象)?预报(?:里|给的)?是?(?:怎么(?:说|看|讲)的?|什么说法)[啊呀呢]?$", "", compact)
 
 
 def _time(raw, dates, periods, clocks):
@@ -101,7 +105,7 @@ def _time(raw, dates, periods, clocks):
         periods.append(_EQUIV.get(word, word))
         return "P"
     if raw.lastgroup == "clock":
-        clocks.append(re.sub(r"([早晚])(?=[零一二三四五六七八九十两0-9])", r"\1上", word))
+        clocks.append(re.sub(r"(?<![一大起清])([早晚])(?=[零一二三四五六七八九十两0-9])", r"\1上", word))
         return "H"
     if re.fullmatch(r"[今明][早晚夜]", word):
         dates.append(word[0] + "天")
@@ -133,6 +137,13 @@ def _abstract(text, original):
     if "市区" in text:
         key = key.replace("@区", "@市区")
     key = _AFTER.sub("", key)
+    # 仅说明自己随后要作比较，不把车内或室温也当成所查城市的气温。
+    key = re.sub(r"(?<=[度吗])我们?想(?:跟|和)(?:车里|室内|屋里|家里)的?温度比(?:一比|较一下)$", "", key)
+    key = key.replace("过两天", "后天").replace("明后两天", "明天和后天").replace("这一天", "今天")
+    key = re.sub(r"([明今])晚上", r"\1天晚上", key)
+    key = re.sub(r"([明今])([早晚])(?=[0-9一二三四五六七八九十两])", r"\1天\2上", key)
+    key = re.sub(r"(?<=[长高冷热大小和低暖])一点儿?", "一些", key)
+    key = re.sub(r"(?<=点)整", "", key)
     # “这两天”可作今明两天的重复说明，但不覆盖其他显式日期或居住背景。
     if re.search(r"今明两[天日]|今天[和跟]明天", key):
         key = re.sub(r"这两[天日]", "", key)
@@ -154,7 +165,17 @@ def _abstract(text, original):
         days.pop()
         periods.clear()
         key = re.sub(r"从?DP[到至]DP", "DH", key)
-    key = re.sub(r"就(?=D$)", "", key)
+    key = re.sub(r"就(?=[DPH]+(?:那会儿?)?$)", "", key)
+    key = re.sub(r"(?:地点是?|在)(?=@$)", "", key)
+    key = re.sub(r"(?:我在)?@(问的?是)(?=[DPH]+$)", "@", key)
+    key = re.sub(rf"我们?([DPH]{{1,2}})(?:要|打算|准备)(?:去)?{_LIFE}$", r"\1", key)
+    key = re.sub(r"就(?=@[DPH]*$)", "", key)
+    key = re.sub(r"^我问(?=@)", "", key)
+    key = re.sub(r"^问下(?!周|星期|礼拜)", "!", key)
+    key = re.sub(r"^([DPH]*)(?:我们?)?(?:约了|跟|和)(?:同事|朋友|家人|爸妈)(?:一起)?(?=[DPH]*(?:要|准备)?去@)", r"\1", key)
+    key = re.sub(r"^我们?是([DPH]{1,3})到@(?:飞机落地|火车到站|出站|下车)?", r"\1@", key)
+    if re.search("哪(?:个|一天|天)", key):
+        key = re.sub(r"(D|P)(?=\1)", r"\1和", key)
     if len(days) == 2 and days[0] == "现在" and re.match(r"^(?:我们?)?D(?:住)?在@", key):
         # “现在在某地”仅说明所在地；仍需独立的第二个日期，不能抹去“现在多少度”的时态。
         days.pop(0)
@@ -165,6 +186,7 @@ def _abstract(text, original):
             break
         prefix += re.sub("[^DPH@]", "", hit[0])
         key = key[hit.end():]
+    key = re.sub(r"^(?:比较怕|担心)([雾雨雪])(?=@.*\1)", "", key)
     return _POS.sub("!", prefix + key), cities, days, periods, clocks
 
 
@@ -197,6 +219,8 @@ def _intervals(days, periods, clocks, joint):
     """不连续时段绝不并作连续大段。按整句限定的早晚绑定整点，范围直接重用正式解析器。"""
     days = tuple(dict.fromkeys(days))
     periods = tuple(dict.fromkeys(periods))
+    if set(periods) == {"早上", "早晨"} and not joint:
+        periods = periods[-1:]
     if (not days or len(days) > 2 or len(clocks) > 2 or len(periods) > 2
             or "现在" in days and (periods or clocks or len(days) > 1)
             or any(d.startswith("未来") for d in days) and (len(days) > 1 or periods or clocks)):
@@ -334,7 +358,7 @@ def _topic(key, dates, slots, pair):
         if re.fullmatch(r"哪几?天(?:能见太阳|是晴|会放晴|是晴天)", key):
             return "哪几天是晴"
         return ""
-    limit = re.fullmatch(rf"(?:最热(?:时候)?|最高温|最高气温)(?:有没有|会不会到|能不能到|有没有到|能到|是否达到|至少)({_Q})度(?:最高温|最高气温|吗)?", key)
+    limit = re.fullmatch(rf"(?:最热(?:时候)?|最高温|最高气温)(?:有没有|会不会到|能不能到|有没有到|能到|能有|是否达到|至少)({_Q})度(?:最高温|最高气温|吗)?", key)
     if limit:
         n = int(w._calendar_number(re.fullmatch(_Q, limit[1])).replace("零", "0"))
         return f"最高温至少{n}度吗" if n <= 60 else ""
@@ -397,19 +421,40 @@ def _decode(clean, original):
     """每个槽只来自原句。单次采样运算还需用已有日期语法逐个验证时段。"""
     key, cities, days, parts, clocks = _abstract(clean, original)
     pair = len(cities) == 2
+    # “当天最高温和早晨最低温”不能把后半句的时段套给第一项，即使两项地点重名。
+    measurements = list(re.finditer(r"最高|最低|体感|风速|气温|温度|降水概率", key))
+    if len(measurements) > 1 and re.search(r"[PH]", key[measurements[0].end():measurements[-1].start()]):
+        return None
     field, joint = _question(key, days, pair)
     dates, slots = _intervals(days, parts, clocks, joint)
     area = bool(re.search("市区|海边|海滨", clean))
-    if len(days) == len(dates) == 2 and not (slots or pair or area or re.search("大概|大约|左右|约莫", clean)):
+    if (len(days) == len(dates) == 2 and key.count("@") == 1
+            and not (slots or pair or area or re.search("大概|大约|左右|约莫", clean))):
         if diff := _difference(key, field, dates, cities[0]):
             return diff
     topic = _topic(field, dates, slots, pair)
+    comparison, value = "", 0
+    if not topic and not pair and key.count("@") == 1:
+        # 体感阈值只按明确的当前值或单个整点比较。不能偷偷替换成气温或挑时段最高值。
+        limit = re.fullmatch(rf"体感(?:温度|气温)?(?:会)?(能有|能到|至少|达到|超过|低于)({_Q})度[吗么]?", field)
+        if limit:
+            if (dates != ("现在",) and not (len(slots) == 1 and re.fullmatch(r"\d+点", slots[0]))
+                    or re.search("大概|大约|左右|约莫", clean)):
+                return None
+            comparison = limit[1] if limit[1] in {"超过", "低于"} else "至少"
+            value = int(w._calendar_number(re.fullmatch(_Q, limit[2])).replace("零", "0"))
+            if not 0 <= value <= 60:
+                return None
+            topic = f"体感温度{comparison}{value}度吗"
+        else:
+            topic = spoken_fields(field, dates, slots)
     if (not topic or pair and area or len(dates) == 2 and len(slots) == 2
-            or "温" in topic and not re.search("温|度|更[冷热]|最热|体感", clean)):
+            or "温" in topic and not re.search("温|度|更[冷热]|最热|体感|零[上下]", clean)):
         return None
     place = "和".join(cities) + ("市区" if area else "")
     when, slot = "和".join(dates), "和".join(slots)
-    if len(slots) < 2 and topic not in _EXTRAS and not topic.endswith("各如何"):
+    aggregate = bool(comparison) or topic.startswith(("每个小时", "哪些小时", "几点气温", "降水量多少毫米"))
+    if not aggregate and len(slots) < 2 and topic not in _EXTRAS and not topic.endswith("各如何"):
         return Slots(place, when, slot, topic)
     if (pair or len(dates) != 1 or when.startswith("未来") or when.endswith("末") or slot in w.SOLAR_SLOTS
             or when == "现在" and topic == "晴和阴各几小时"):
@@ -418,6 +463,11 @@ def _decode(clean, original):
         if (w._period(when + part) != ("", when, part)
                 or topic != "天气怎么变" and w.slot_bounds(part)[1] > 24):
             return None
+    if aggregate:
+        if len(slots) > 1 or when == "现在" and not comparison:
+            return None
+        window = slot if when == "现在" or slot else "0点到24点"
+        return Slots(place, when, slot, topic, "aggregate", comparison, value, window)
     return Slots(place, when, slot, topic, "samples", window=_window(topic, slots))
 
 
@@ -438,7 +488,7 @@ def contextual_request(text):
         query = slots.query
         place = slots.place.removesuffix("市区")
         existing = w._existing_request(query) or w._composed_request(query)
-        if slots.calculation in {"samples", "difference"}:
+        if slots.calculation in {"samples", "difference", "aggregate"}:
             if not existing and _decode(query, query) == slots:
                 return w._Request(query, place, slots.when, slots.slot, slots.topic, slots)
         elif existing and (existing.query, existing.place, existing.when, existing.slot, existing.topic) == (

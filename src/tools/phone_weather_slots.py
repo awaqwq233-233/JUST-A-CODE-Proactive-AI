@@ -370,6 +370,10 @@ def parse_slots(text):
     if "怎么说" in text and (not FORECAST_SUFFIX.search(text) or text.count("怎么说") != 1):
         return None
     tokens = _terms(_context(_tokens(text)))
+    # 只有一个局部时段夹在两项极值之间时，两项并不必然共享该时段。
+    extremes = [i for i, (k, _) in enumerate(tokens) if k in {"high", "low"}]
+    if len(extremes) > 1 and any(k in {"part", "clock"} for k, _ in tokens[extremes[0]:extremes[-1]]):
+        return None
     values = defaultdict(list)
     for kind, value in tokens:
         values[kind].append(value)

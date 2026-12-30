@@ -17,6 +17,8 @@ from src.brain.agent.boundary import AgentRefused
 from .phone_plan import clarification, control_filters, immediate_reading, plan_turn, selected_material
 from .phone_receipt import (SEARCH_QUEUED, WORK_QUEUED, CloudLine, Receipt, failure, observation, public_observation,
                             receipt)
+from .phone_work_claims import Control, Submission, WorkClaims
+from .phone_task_language import draft_query
 
 
 class _MissingSelection(AgentRefused):
@@ -263,6 +265,7 @@ class PhoneDesk:
         self.removed = OrderedDict()
         self.versions = {}
         self.topics = {}
+        self.claims = WorkClaims()
         self.playback = _ReportPlayback()
 
     def open(self):
@@ -281,6 +284,7 @@ class PhoneDesk:
             self.removed.clear()
             self.versions.clear()
             self.topics.clear()
+            self.claims.latest.clear()
             self.playback.version = None
 
     def _withdraw(self, identifier):
@@ -305,16 +309,22 @@ class PhoneDesk:
             self.topics.pop(expired, None)
             self._withdraw(expired)
 
-    def accepted(self, identifier, plan=None):
+    def accepted(self, identifier, plan=None, *, submission=None):
         """处理 submit 返回之前回执已经到达的竞态，不能把已完成覆盖为已排队。"""
         topics = _topics(plan) if plan is not None else None
         with self.lock:
             if self.closed.is_set() or not identifier or identifier in self.removed:
+                if submission:
+                    submission.finish(identifier)
+                return
+            if submission is None and identifier in self.topics:
+                # 重复到达的接单事件不能把较早的一项又写成最近交办的工作。
                 return
             if identifier not in self.states:
                 self._track(identifier, "queued")
             if identifier in self.states and topics is not None:
                 self.topics[identifier] = topics
+            self.claims.accepted(identifier, plan, topics or (), submission)
 
     def event(self, state, detail):
         """调度线程只投递本次手机会话的终态，工具日志、重启恢复和 UI 任务不入队。"""
@@ -432,31 +442,10 @@ class PhoneDesk:
         return receipt("completed", line, public=True)
 
     def target(self, plan):
-        """先按会话内已认可的类别和状态限定，不以能否操作来猜测用户说的历史任务。"""
-        from .phone_task_language import task_request
-        request = task_request(plan.text)
-        if request.action != plan.scope[1] or request.action == "repeat_report":
-            return None
+        """只读查询当前可匹配的已受理编号，不能仅因查看目标就撤销待发布的请求。"""
         with self.lock:
-            matches = [key for key, state in self.states.items()
-                       if (not request.state or request.state == state)
-                       and (not request.topic or request.topic in self.topics.get(key, ()))]
-            if not matches or self.closed.is_set():
-                return None
-            if request.reference == "latest" or len(matches) == 1:
-                return matches[-1]
-            if request.reference == "history":
-                return None
-            if request.action == "status":
-                if request.reference == "current" and not request.state:
-                    live = [key for key in matches if self.states[key] in {"running", "publishing", "queued"}]
-                    if live:
-                        return live[0] if len(live) == 1 else None
-                return None if request.topic or request.state else matches[-1]
-            candidates = {"pause": {"queued", "running"}, "resume": {"paused"},
-                          "cancel": {"queued", "running", "paused", "needs_input"}}
-            valid = [key for key in matches if self.states[key] in candidates[request.action]]
-            return valid[0] if len(valid) == 1 else None
+            if not self.closed.is_set():
+                return self.claims.capture(plan, self.states, self.topics).identifier
 
     def version(self, identifier):
         """取这项任务当前的事件标记。同名、同内容的其他任务不影响主动查询。"""
@@ -487,6 +476,9 @@ class PhoneWork:
         self.closed = threading.Event()
         self.lock = threading.Lock()
         self.plans = OrderedDict()
+        self._owner = object()
+        self._bindings = {}
+        self._withdrawn = OrderedDict()
         self.table_reads = {}
         self.prior = self.website = None
         self._prior_access = ()
@@ -496,9 +488,11 @@ class PhoneWork:
         self.turn = 0
 
     def _alive(self):
-        """切换模型后旧授权不能沿用到另一大脑。"""
-        return (not self.closed.is_set() and not self.desk.closed.is_set()
-                and self.host.brain_model == self.desk.model and self.desk.model in (*LOCAL_MODELS, *CLOUD_MODELS))
+        """一旦见到大脑切换，旧连接的未消费票不能随设置调回而复活。新连接独立授权。"""
+        if self.host.brain_model != self.desk.model:
+            self._owner = None
+        return (self._owner is not None and not self.closed.is_set() and not self.desk.closed.is_set()
+                and self.desk.model in (*LOCAL_MODELS, *CLOUD_MODELS))
 
     def local_vision_permitted(self):
         """快速复核本机模型许可，只读会话标记，不访问任务表或触发新的网络与磁盘操作。"""
@@ -527,7 +521,8 @@ class PhoneWork:
 
         def cancelled():
             """操作撤回、中断及模型切换均中止额外复核。"""
-            return guard.is_set() or guard.paused or guard.suspended or guard.manual or not self._alive()
+            return (guard.is_set() or guard.paused or guard.suspended or guard.manual
+                    or not self._alive() or self.withdrawn(plan))
 
         if cancelled():
             return ""
@@ -558,6 +553,8 @@ class PhoneWork:
         self.closed.set()
         with self.lock:
             self.plans.clear()
+            self._bindings.clear()
+            self._withdrawn.clear()
             self.table_reads.clear()
             self.prior = self.website = self.pending_city = self.recent = None
             self._prior_access = ()
@@ -665,6 +662,9 @@ class PhoneWork:
         """只允许从用户最终原句领取计划，模型回复、OCR 和网页不能调用这里。"""
         if not self._alive():
             return None
+        if draft_query(text):
+            self.retract()
+            return self._issue(plan_turn(text), time.monotonic())
         if isinstance(text, str) and re.search(r"算了|当我没说|别查|不用查|不要查|别打开|不要打开|不用打开|取消选择|不查了", text):
             self.retract()
             # “外置盘就不算了”只排除一个读数范围，整句仍须独立签出同一个即时读数。
@@ -699,16 +699,53 @@ class PhoneWork:
         message = "要操作后台查询，请明确说后台查询。这次没有更改任务。"
         return self._issue(clarification(text, message), time.monotonic())
 
+    def clarify_pending(self, text):
+        """前一句尚未识别时只澄清完整任务控制，不推定目标，也不改变先前的签发或指代。"""
+        if not self._alive():
+            return None
+        plan = plan_turn(text)
+        if not plan or plan.kind != "control" or plan.scope[1] not in {"pause", "cancel", "resume", "withdraw"}:
+            return None
+        message = "前一句还没听清。这次没有更改后台任务，请在任务列表里指定。"
+        return self._issue(clarification(text, message), time.monotonic())
+
+    def withdrawn(self, plan):
+        """仅对同连接中被明确收回、尚未入库的原计划返回真，供播放层清理断点。"""
+        with self.lock:
+            item = self._withdrawn.get(id(plan))
+            return bool(item and item.source() is plan and item.withdrawn and not item.identifier)
+
+    def _bind_order(self, plan, topics):
+        """按开口的先后签发待办与控制。只在内存里定位，持锁期间不访问调度器。"""
+        with self.desk.lock:
+            if plan.background:
+                return self.desk.claims.offer(self._owner, plan, topics)
+            control = self.desk.claims.capture(plan, self.desk.states, self.desk.topics, self._owner)
+        item = control.pending
+        if item and item.withdrawn and (prior := item.source()) is not None:
+            key = id(prior)
+            self.plans.pop(key, None)
+            self.table_reads.pop(key, None)
+            self._bindings.pop(key, None)
+            self._withdrawn[key] = item
+            while len(self._withdrawn) > 32:
+                self._withdrawn.popitem(last=False)
+        return control
+
     def _issue(self, plan, now, turn=None, follow=None):
         """一次性签发计划或只读提示。撤销连接或切换模型后不可签发。"""
         if plan is not None:
+            topics = _topics(plan) if plan.background else ()
             with self.lock:
                 if not self._alive():
                     return None
+                if plan.background or plan.kind == "control" and plan.scope[1] not in {"overview", "repeat_report"}:
+                    self._bindings[id(plan)] = self._bind_order(plan, topics)
                 self.plans[id(plan)] = (plan, now, self.turn if turn is None else turn, follow)
                 while len(self.plans) > 32:
                     expired, _ = self.plans.popitem(last=False)
                     self.table_reads.pop(expired, None)
+                    self._bindings.pop(expired, None)
         return plan
 
     def next_report(self):
@@ -755,6 +792,7 @@ class PhoneWork:
         from src.brain.agent.task_manager import BudgetSpent, QueueFull
         with self.lock:
             token = self.plans.pop(id(plan), None)
+            binding = self._bindings.pop(id(plan), None)
             table = self.table_reads.pop(id(plan), None)
             access = ()
             if token and token[0] is plan and plan.prior and plan.verified_prior:
@@ -771,19 +809,22 @@ class PhoneWork:
         if access and (not callable(bind) or not all(bind(check) is True for check in access)):
             return failure()
 
+        submission = binding if isinstance(binding, Submission) else None
         abandoned = threading.Event()
+
         def stopped(*, wait=True):
             """工作线程在锁外等候开口判定，入库与控制持锁时仅复核当前许可。"""
             limit = time.monotonic() + 5
             while (wait and plan.background and getattr(guard, "paused", False)
                    and not getattr(guard, "suspended", False) and not guard.is_set() and self._alive()):
-                if time.monotonic() >= limit or abandoned.wait(.02):
+                if submission and submission.withdrawn or time.monotonic() >= limit or abandoned.wait(.02):
                     return True
             now = time.monotonic()
             if now - token[1] > 90 or (token[3] and (self.turn != token[2]
                                       or not self._current(token[3].recent, now, blocking=wait))):
                 return True
-            return (abandoned.is_set() or not self._alive() or active is not None and not active()
+            return (abandoned.is_set() or submission is not None and submission.withdrawn
+                    or not self._alive() or active is not None and not active()
                     or guard.is_set() or getattr(guard, "paused", False)
                     or getattr(guard, "suspended", False))
 
@@ -796,7 +837,8 @@ class PhoneWork:
                     return failure()
             else:
                 verified = table is not None and table[0] is guard and type(evidence) is str and table[1] == evidence
-                result = await asyncio.to_thread(self._execute, plan, evidence, stopped, *token[1:], verified_table=verified)
+                result = await asyncio.to_thread(self._execute, plan, evidence, stopped, *token[1:],
+                                                 verified_table=verified, binding=binding)
         except asyncio.CancelledError:
             # asyncio 取消等待并不会停止 to_thread 中的工作，受理前还要通知它放弃计划。
             abandoned.set()
@@ -810,9 +852,17 @@ class PhoneWork:
         except Exception as error:
             self._event("failed", {"code": "phone_task_error", "reason": type(error).__name__})
             return failure()
+        finally:
+            if submission:
+                with self.desk.lock:
+                    # 已交给调度器的调用可能比取消等待的协程晚返回，只有发布方能确认该编号。
+                    if not submission.publishing and not submission.settled.is_set():
+                        submission.finish()
+        if submission and submission.withdrawn:
+            return failure()
         return result if self._alive() and not guard.is_set() else failure()
 
-    def _execute(self, plan, evidence, stopped, when, turn, follow, *, verified_table=False):
+    def _execute(self, plan, evidence, stopped, when, turn, follow, *, verified_table=False, binding=None):
         """明确区分前台即时回执、可控后台任务和本次会话的任务控制。"""
         if stopped():
             return failure()
@@ -821,7 +871,7 @@ class PhoneWork:
                 self._remember(turn, pending=(when, plan.text))
             return receipt("needs_input", plan.prompt, public=True)
         if plan.kind == "control":
-            return self._control(plan, stopped)
+            return self._control(plan, stopped, binding)
         if plan.kind in {"local", "website", "memory"} and self.desk.model not in LOCAL_MODELS:
             return receipt("needs_input", "这项操作需要切到本地任务大脑。", public=True)
         if plan.kind == "memory":
@@ -829,7 +879,8 @@ class PhoneWork:
         if plan.kind in {"local", "website"}:
             return self._action(plan, stopped, when)
         if plan.background:
-            queued = self._queue(plan, evidence, stopped, when, turn, follow, verified_table=verified_table)
+            queued = self._queue(plan, evidence, stopped, when, turn, follow, verified_table=verified_table,
+                                 submission=binding)
             if plan.local_read and queued.status == "queued" and not stopped():
                 # 仅把公开子句提交给独立调度器。设备读数留在前台，失败或插话均不影响已受理的查询。
                 from src.tools.phone_status import read_requested
@@ -872,7 +923,7 @@ class PhoneWork:
             return receipt(reading.status, answer, public=not private_process)
         return failure()
 
-    def _queue(self, plan, evidence, stopped, when, turn, follow, *, verified_table=False):
+    def _queue(self, plan, evidence, stopped, when, turn, follow, *, verified_table=False, submission=None):
         """只提交用户指令和必要资料，明确分离可公开观察与私有数据，绝不传 JPEG。"""
         from src.brain.agent.task_manager import TaskManager
         from src.brain.agent.task_store import check_brain_inputs
@@ -943,10 +994,24 @@ class PhoneWork:
                 raise AgentRefused("接单前会话已结束")
             # 原有同步接收器没有发布锁协议。区分后只提交一次，不能在异常时改参数重投。
             checks = {"should_stop": stopped} if isinstance(manager, TaskManager) else {}
-            identifier = manager.submit(plan.text, inputs=inputs, source=source, **checks)
-            if not identifier:
-                raise AgentRefused("调度器没有受理任务")
-        self.desk.accepted(identifier, plan)
+            with self.desk.lock:
+                if (not isinstance(submission, Submission) or submission.owner is not self._owner
+                        or submission.withdrawn or submission.settled.is_set() or not self._alive()):
+                    raise AgentRefused("接单前本次委托已失效")
+                submission.publishing = True
+            identifier = None
+            try:
+                identifier = manager.submit(plan.text, inputs=inputs, source=source, **checks)
+                if not identifier:
+                    raise AgentRefused("调度器没有受理任务")
+            except AgentRefused:
+                raise
+            except Exception:
+                # 异常发生在持久化之后也有可能，不能把没有收到编号说成肯定未提交。
+                submission.uncertain = True
+                raise
+            finally:
+                self.desk.accepted(identifier, plan, submission=submission)
         if plan.kind == "web":
             from src.tools.phone_followups import weather_context
             from src.tools.phone_public import public_context
@@ -981,13 +1046,29 @@ class PhoneWork:
             return None
         return checked
 
-    def _control(self, plan, stopped):
+    def _control(self, plan, stopped, binding):
         """目标、会话和状态在修改之前再次校验，拒绝将普通‘停’解释成撤回任务。"""
         from src.brain.agent.task_manager import TaskManager
         if plan.scope[1] == "overview":
             return self.desk.overview()
-        target = self.desk.target(plan)
-        if not target:
+        if plan.scope[1] == "withdraw":
+            # 此动作绝不传给后台调度器。只反馈签发时已原子撤回的待提交查询。
+            if isinstance(binding, Control) and binding.pending and binding.pending.withdrawn:
+                return receipt("cancelled", "刚才那条查询还没提交，我撤回了。", public=True)
+            return receipt("needs_input", "没有匹配的待提交查询。要停后台任务，可以说取消刚才的查询。", public=True)
+        target = binding.identifier if isinstance(binding, Control) else None
+        if isinstance(binding, Control) and (pending := binding.pending):
+            # 不等用户重新开口，也不持有本机工作锁。只等已经进入发布区的那次调用确认最终编号。
+            if pending.publishing and not pending.settled.wait(5) or pending.uncertain:
+                return receipt("needs_input", "这次提交还没确认，请在任务列表里核对。", public=True)
+            target = pending.identifier
+            if not target:
+                message = ("这次委托还没提交，我先不提交了。" if pending.withdrawn
+                           else "这次委托还没有确认受理，其他任务没有改动。")
+                return receipt("needs_input", message, public=True)
+        if stopped():
+            return failure()
+        if not target or self.desk.version(target) is None:
             return receipt("needs_input", "没有唯一对应的任务，请在任务列表里指定。", public=True)
         manager = self.host.start_tasks()
         _, wanted = control_filters(plan.text)

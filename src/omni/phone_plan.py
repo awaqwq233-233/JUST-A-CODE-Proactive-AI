@@ -10,6 +10,7 @@ from .dialogue import greeting_answer, incomplete_transcript, playback_stop, vis
 from .phone_address import corrected_query, not_addressed, request_text
 from .phone_context import is_printed_question, quoted_product_request, reported_speech, view_question
 from .phone_dialogue import label_fields, number_answer, visual_turn
+from .phone_task_language import draft_query
 from .phone_request import (
     ambiguous_open, correction, explicit_site, local_command, memory_directive, remote_window, scheduling, web_terms, withheld,
 )
@@ -442,6 +443,8 @@ def plan_turn(text, prior=""):
         return None
     if not_addressed(text):
         return None
+    if draft_query(text):
+        return Plan("control", text, ("control", "withdraw"))
     transcription = text
     original = request_text(text)
     text = unicodedata.normalize("NFKC", original.strip())

@@ -247,7 +247,7 @@ class PhoneInterruption:
             if not isinstance(guard, PhoneGuard) or guard.is_set() or guard.suspended:
                 continue
             remaining = guard.submitted - guard.consumed
-            if (remaining >= MIN_TAIL or (remaining > 0 and guard.topic == "count")
+            if (remaining >= MIN_TAIL or (remaining > 0 and (guard.topic == "count" or guard.receipt_only))
                     or (guard.interruptible and guard.preparing())):
                 targets.append(guard)
                 guard.paused = True
@@ -380,7 +380,7 @@ class PhoneInterruption:
         return pending[pending.index(key) + 1:] if key in self.reviews else ()
 
     def hold_resume(self, guard, following):
-        """后一句开口时原声仍挂起。交还断点时补记其冻结权，不重取画面或延长听写期限。"""
+        """后一句先于本答生成或恢复时开口，补记它的暂停权。保留原期限与原来的开口图。"""
         paused = False
         for key in following:
             if key in self.reviews:
@@ -389,6 +389,8 @@ class PhoneInterruption:
                     self.reviews[key] = (*targets, guard)
                 paused = True
         guard.paused = paused
+        if guard.progress:
+            guard.progress.paused = paused
 
     def awaiting_resume(self, guard):
         """确认后仍有同一批后开口在核对时，尚未领取的原图不能先行送去检索。"""

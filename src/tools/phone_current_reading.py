@@ -3,11 +3,13 @@
 import re
 import unicodedata
 
+from . import phone_reading_terms as terms
 from .phone_measures import _DIGITS, _VALUE, _WORDS, _amount, measure_tokens, spoken_integer
 from .phone_readings import read_fields
 
 # 输入必须是同一个已确认的完整语音项。否定别的事只采用有明确宾语、边界和作用范围的形式。
 _HOST_NAME = re.compile(r"本机|电脑|笔记本|计算机|主机|mac(?!os)|机器|机子")
+_FILE_ACTIVITY = re.compile(r"^(?:编辑|整理|压缩)(文件|照片|视频|资料)(?:之前|前)(?=先|只|就|请|替我|帮我|麻烦|直接)")
 _EXCLUSION = re.compile(
     r"(?:不用|不要|不需要|别)(?:帮我|替我|代我)?(?:导入?|复制|拷贝|操作|讲原理|解释原理|列出?名字|念名字)"
     r"(?=了|先|就|请|只|直接|你|$)|(?:这次|这回)?先?不(?:查|测)(?:网速|气温|天气)了|"
@@ -19,6 +21,9 @@ _NEGATED_STATES = re.compile(
     r"不超过|不高于|不低于|不到|是不是|能不能|够不够|高不高|低不低|多不多|小不小|大不大|忙不忙|"
     r"在不在|可不可以|不太|不一定|看不清|听不清|不方便|不确定|不翻|(?<=下)不$")
 _UNDIRECTED = re.compile(
+    r"我没(?:有)?(?:想|打算|说|问|请|叫|让)|(?:跟|对)我?自己说|我在(?:读|学|模仿)|看到|抄录|随口|标题|台词|原话|写下来|抄下|记录下来|"
+    r"我(?:(?:想|要)?自己(?:正在?|在)?|(?:才|正|刚刚?|已经?|刚才)在?(?:自己)?|在)(?:读|查|确认|核实|看|念|问)|"
+    r"我(?:查|看)的是|以后再|听说|"
     r"无需|(?<!分)别(?!的)|撤回|算[了啦]|取消|改天|等等|停一?下|回头|当我没|谁知道|没让|没叫|没说|"
     r"如果|要是|假设|假如|例如|譬如|比如|范例|举例|我说(?!的是)|转述|提到|(?<!请)问我|问你|问自己|听[到见]|"
     r"说过|说了|问过|问了|问的|你说的|我在念|只是(?:在|说|读|念|随口|重复|提)|无意|自言自语|谁的|原样|这句话|这个词|"
@@ -32,6 +37,9 @@ _SCOPE_RISK = re.compile(
     r"聊天|微信|邮件|消息|联系人|序列号|密码|账号|账户|用户|地址|剪贴|密钥|验证码|路径|历史记录|账单|"
     r"通讯录|设备名|云端|命令|脚本|代码|指令|网址|链接|联网|上网|网页|搜索|查找|任务|后台|报告")
 _OPERATION = re.compile(
+    r"(?:启动|重启|开机)(?:我|这|本机)(?![天分钟小时])|^(?:编辑|整理|压缩)(?:文件|照片|视频|资料|系统|电脑)|装上|升级|拔掉|清缓存|导出|"
+    r"(?:帮我|你|请|先|再|去|替我|给我|能不能|能否|可以)(?:接入|接上|插电|接电|插上|连接(?!着|了))|"
+    r"(?:接上电源|插电|接电|接入|连上)(?:后|之后|再)|^(?:接上|插上|接入|连上|插电|接电)(?!.*(?:了吗|了没|着没))|"
     r"发[给到出送]|上传|转发|共享|分享|同步到|调用|执行|控制|自动|帮我把|关机|清空|清理|删|登录|登陆|"
     r"调[到整小大低高节]|安装到|下载|关掉|关闭|开[启通]|重置|重装|断开|接通|定位|打开|按下|更改|设(?:为|成|置为|置成)|"
     r"提交|生成|保存|创建|写入|结束|停止|杀掉|播放|录制|付款|下单|购买|买个|下个单|然后|再去|"
@@ -69,7 +77,7 @@ _FACETS = {
     "battery": "电池余量 电池供电 电源 外部电源 外接电源 适配器 供电 充电 充上电 外部供电 插着电 充电器 充着电 吃电池的电 几格电",
     "boot": "启动 重启 一直运行 重新开机 重新启动 连续开了 开了",
     "time": "日历 钟 几分 几秒",
-    "timezone": "时区",
+    "timezone": "时区", "pressure": "内存压力", "external_display": "外接显示器",
     "chip": "芯片 处理器型号 cpu型号",
     "cpu_cores": "核心 物理核心 逻辑核心 核心数 核 物理核心数 逻辑核心数",
     "os_version": "系统版本号 系统版本 操作系统 macos 版本号 版本 小版本 几版",
@@ -95,7 +103,7 @@ _OTHER = {
     "used": "占 已用了 已经用了 已占 已占用 忙碌 忙到 忙了 忙",
     "total": "总大小 一共 总共 共",
     "rate": "百分数 余量比例 已用比例 可用比例",
-    "state": "还在接 接着 接入 插着 开着没 开没开 关着 已连接 连着 连上了 连接着 连着没 在用 用 供电信息 处于",
+    "state": "接了 还在接 接着 接入 插着 开着没 开没开 关着 已连接 连着 连上了 连接着 连着没 在用 用 供电信息 处于",
     "timeunit": "几天 几小时 天 小时 分钟 分 秒 精确到秒 精确到分 到分",
     "elapsed": "跑了 一直 这次 起",
     "fits": "可不可以放下 可不可以装下 够不够 能不能装得下 能不能放得下 能放得下 能装得下 腾得出 腾得出来",
@@ -107,11 +115,13 @@ _OTHER = {
 }
 _LEX = {word: tag for group in (_WORDS, _FACETS, _OTHER) for tag, names in group.items() for word in names.split()}
 _WORD = re.compile("|".join(map(re.escape, sorted(_LEX, key=len, reverse=True))))
+_TERM = terms.words(_LEX)
 _ALLOWED = re.compile(r"[a-z0-9%\u4e00-\u9fff，。！？、；,.!?;\-]+")
 _BACKGROUND_HOST = re.compile(r"(?:我|这台)的?(?:电脑|机器|mac|笔记本)(?:运行)?(?:有点|很|突然|特别)?(?:卡|热|慢|发热|卡顿)了?")
 _IMPLIED_SIZE = re.compile(r"我(?:准备|打算|想|要)(?:临时|先)?(?:复制|拷贝?|放|存)(?:一?个|一?份)?")
 _FILE_KIND = re.compile(r"的?(?:文件|视频|照片|压缩包|数据文件)")
 _FIXED = {
+    "pressure": "内存压力", "external_display": "是否接了外接显示器",
     "chip": "芯片型号", "os_version": "系统版本", "timezone": "当前时区", "volume": "音量是多少",
     "muted": "是否静音", "bluetooth": "蓝牙开着吗", "wifi": "已连接WiFi吗", "swap": "交换空间用了多少",
     "process_count": "进程总数", "battery_health": "电池最大容量", "battery_cycles": "电池循环次数",
@@ -164,6 +174,15 @@ def _tokens(key):
     return (*result, *tail) if tail or offset == len(key) else ()
 
 
+def _deferred_file(key):
+    """活动前只问读数、句尾又明确搁置同一对象时，保留中间全句再次核验。"""
+    if match := _FILE_ACTIVITY.match(key):
+        later = match[1] + "先放着"
+        if key.endswith(later):
+            return key[match.end():-len(later)]
+    return key
+
+
 def _clean(text):
     """先核验整句归属与极性，标点和空格不得合并小数或相邻数字。"""
     if not isinstance(text, str) or not 4 <= len(text) <= 100:
@@ -176,7 +195,8 @@ def _clean(text):
     key = re.sub(r"\s+", "", key)
     if not _ALLOWED.fullmatch(key):
         return ""
-    key = _PREFACE.sub("", _EXCLUSION.sub("", re.sub("[,，。!?;、]", "", key)))
+    key = _deferred_file(re.sub("[,，。!?;、]", "", key))
+    key = _PREFACE.sub("", _EXCLUSION.sub("", key))
     if _UNDIRECTED.search(key) or _SCOPE_RISK.search(key) or _OPERATION.search(key):
         return ""
     if re.search("不|没(?:有)?(?:说|叫|打算|计划|要求|提问|让|问|必要)", _NEGATED_STATES.sub("", key)):
@@ -300,6 +320,8 @@ def _metric(tokens, field):
         return ""
     if names & {"名称", "型号"} and field != "chip":
         return ""
+    if field in {"pressure", "external_display"} and names & {"哪个", "什么", "型号", "时间", "使用", "装"}:
+        return ""
     if field == "wifi":
         # 只允许已连接这一状态。网络身份、选哪一个、请连接等不在本机读数授权内。
         if names & {"连", "哪个", "什么", "哪款", "哪一款", "几个", "多少"}:
@@ -309,7 +331,8 @@ def _metric(tokens, field):
     rate = "rate" in tags or "百分之" in bound
     free = "free" in tags or bool(names & {"还有", "空闲率", "可用比例", "余量比例"})
     used = "used" in tags or bool(names & {"已用比例", "使用率", "占用率"})
-    total = bool(names & {"总量", "总容量", "总大小", "总空间", "多大", "大小"}) or ("total" in tags or "容量" in names) and not free
+    total = bool(names & {"总量", "总容量", "总大小", "总空间"}) or (
+        "total" in tags or bool(names & {"容量", "多大", "大小"})) and not free
     if rate and ("size" in tags or field not in {"cpu", "battery", "disk", "memory", "volume", "battery_health"}):
         return ""
     if field not in {"cpu", "battery", "disk", "memory", "swap"} and (free or used):
@@ -323,7 +346,7 @@ def _metric(tokens, field):
         if bound and not rate:
             if not free and "fits" not in tags or used:
                 return ""
-            if bound.startswith("是否达到"):
+            if "fits" in tags and bound.startswith("是否达到"):
                 return volume + "放得下" + bound.removeprefix("是否达到") + "的文件吗"
             return volume + "可用空间" + bound
         if rate:
@@ -334,6 +357,8 @@ def _metric(tokens, field):
             return volume + ("已用空间" if used else "可用空间")
         return ""
     if field == "cpu":
+        if free and "占" in names and not names & {"使用率", "占用率", "忙碌", "忙", "已用"}:
+            used = False
         if not (used or free or rate or tags & {"busy", "state"} or names & {"多少", "多高", "怎么样", "如何"}):
             return ""
         if free and used:
@@ -343,6 +368,8 @@ def _metric(tokens, field):
         if free and (rate or used):
             return ""
         if bound and not rate:
+            if used:
+                return "内存已用量" + bound
             return "可用内存" + bound if free and not names & {"空闲", "空着", "还空着"} else ""
         if rate:
             return "内存占用率" + bound
@@ -375,7 +402,7 @@ def _metric(tokens, field):
         power = bool(names & {"供电", "充电器", "适配器", "插着电", "电池供电", "外接电源", "电源", "外部电源", "吃电池的电",
                               "接着电源", "插着电源", "连着电源", "接上电源了"})
         charging = bool(names & {"在充电", "充电", "充电中", "充上电", "正在充电", "充着电"})
-        if power and charging or (power or charging) and bound:
+        if (power and charging and not {"还是", "电池供电"} <= names) or bound and (power or charging):
             return ""
         return "接着电源吗" if power else "正在充电吗" if charging else "电量" + bound
     if field == "cpu_cores":
@@ -455,12 +482,32 @@ def _scope(tokens):
     return ((first, _metric(left, first)), (second, _metric(right, second)))
 
 
-def current_reading(text, proposal=None) -> tuple[str, tuple[str, ...]] | None:
-    """核对原问和规范读数的指标、顺序、口径与条件。模型只能提示话题，不提供任何指标和参数。"""
-    key = _clean(text)
-    if not key or proposal is not None and getattr(proposal, "source", None) != text:
-        return None
-    spec = _scope(_request(key))
+def _spoken(text):
+    """复用完整请求的守卫和口径。对表缘由只能附在问钟的句子中，不得提升为其他权限。"""
+    key, clock = terms.surface(text)
+    key = _deferred_file(key)
+    if not key:
+        return ()
+    guard = (key.replace("那部分", "这部分").replace("给我说", "给我讲").replace("跟我说", "跟我讲")
+             .replace("识别出", "检测到").replace("系统时钟", "本机时钟").replace("这台本", "本机").replace("这部本", "本机"))
+    if guard.endswith("不"):
+        # 句末紧邻问法的“不”可以是语气词。“查一下，不”这种停顿不能视作授权。
+        if re.search(r"[，,。；;、！？?!]\s*不\s*[。！？?!]*\s*$", text):
+            return ()
+        guard = guard[:-1] + "吗"
+    if not _clean(guard):
+        return ()
+    tokens = terms.tokenize(key, _LEX, _TERM, _MOMENT, _moment)
+    if not tokens:
+        return ()
+    spec = _scope(terms.bind(key, tokens, _ASK))
+    if (clock or not any(t.kind == "host" for t in tokens)) and not all(f == "time" for f, _ in spec):
+        return ()
+    return spec
+
+
+def _signed(spec):
+    """逐个复核规范词元和读数清单，任何口径改变都作废。"""
     if not spec or not all(q for _, q in spec):
         return None
     canonical = "查一下本机" + "和".join(q for _, q in spec)
@@ -468,3 +515,12 @@ def current_reading(text, proposal=None) -> tuple[str, tuple[str, ...]] | None:
     if _scope(_tokens(canonical.lower())) == spec and read_fields(canonical) == fields:
         return canonical, fields
     return None
+
+
+def current_reading(text, proposal=None) -> tuple[str, tuple[str, ...]] | None:
+    """完整原句优先，模型只可提示原话，指标、顺序、口径和数值均由读数器复核。"""
+    if not isinstance(text, str) or not 4 <= len(text) <= 100:
+        return None
+    if proposal is not None and getattr(proposal, "source", None) != text:
+        return None
+    return _signed(_scope(_request(_clean(text)))) or _signed(_spoken(text))

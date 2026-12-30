@@ -759,6 +759,11 @@ class TaskPipeline:
             plan = None
             self.counters["phone_local_view_only"] += 1
         self._phone_text = text
+        # 本机终稿串行裁决。开口时本答可能还不存在，后续所有待判定的开口都必须先占住声卡。
+        # 只确认转述或噪声时由 resolve 释放同一游标，停播或换问按原来的打断规则处理。
+        if self._phone_candidates and not guard.manual:
+            self.interruption.hold_resume(guard, tuple(self._phone_candidates))
+            guard.reviewing = True
         self.interruption.bind(guard)
         fields, greeting = (() if private_view else label_fields(text)), greeting_answer(text)
         # 未领取的查图问题被插话挂起时，恢复要按同一原话再做整句裁决。只保留已采用的本轮建议。
@@ -826,6 +831,13 @@ class TaskPipeline:
             if plan is None and not resumed and not prior_brand:
                 plan = self.phone_work.plan(text)
             if plan is not None:
+                if self._shelved_question and getattr(plan, "kind", None) == "control":
+                    old = self._shelved_question[0]
+                    withdrawn = getattr(self.phone_work, "withdrawn", None)
+                    if old.work_plan is not None and callable(withdrawn) and withdrawn(old.work_plan):
+                        # 原图和旧计划一起失效。不能让接下来的“好”重新提交已明确作废的委托。
+                        self._shelved_question = None
+                        self.interruption.discard_saved_before((old,))
                 guard.work_plan = plan
                 if not plan.view:
                     self._ready_work(guard, "")

@@ -297,7 +297,7 @@ ZONE_CLAUSE = "本机当前时区"
 CPU_PAIR_CLAUSE = "本机CPU占用率和空闲率"
 _VOLUME_UNIT = r"(?:[gmt](?:ib|b)?|兆|吉)"
 _CAPACITY_LIMIT = re.compile(
-    rf"查一下本机((?:系统盘|数据盘)可用空间|可用内存)是否(超过|不超过|低于|达到)([1-9][0-9]{{0,4}})({_VOLUME_UNIT})")
+    rf"查一下本机((?:系统盘|数据盘)可用空间|可用内存|内存已用量)是否(超过|不超过|低于|达到)([1-9][0-9]{{0,4}})({_VOLUME_UNIT})")
 _CLOCK_POINT = r"((?:[01][0-9]|2[0-3])点[0-5][0-9]分)"
 _CLOCK_RULES = {
     "until": re.compile(rf"本机时间离{_CLOCK_POINT}还有多久"),
@@ -361,9 +361,7 @@ def _current_clause(text):
     if clock_rule(clause):
         return SpokenReading(("time",), (clause,))
     if match := _CAPACITY_LIMIT.fullmatch(text.lower()):
-        field = "memory" if match[1] == "可用内存" else "disk"
-        if field == "disk" and match[2] == "达到":
-            return None
+        field = "memory" if match[1] in {"可用内存", "内存已用量"} else "disk"
         op = {"超过": "gt", "不超过": "le", "低于": "lt", "达到": "ge"}[match[2]]
         bound = Limit(op, int(match[3]), match[4])
         return SpokenReading((field,), (clause,), bound)
