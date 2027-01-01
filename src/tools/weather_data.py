@@ -120,7 +120,11 @@ def _url(city, model, extended, field="", *, solar=False):
             # https://open-meteo.com/en/docs 日表按指定时区分日，时间戳仍是 UTC 秒。
             daily = {"daily": "sunrise,sunset", "timezone": city.zone}
         fields += ",precipitation_probability"
-        if field in FIELDS:
+        if field == "liquid_rain":
+            fields += ",rain,showers"
+        elif field == "shortwave_radiation":
+            fields += ",shortwave_radiation"
+        elif field in FIELDS:
             fields += "," + field
             current += "," + field
     return _OPEN + model + "?" + urlencode({

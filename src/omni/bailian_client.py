@@ -729,9 +729,9 @@ class _Conversation:
                 # 一次性的状态查询或控制没有可恢复的执行断点。查库返回前被插问也不能让用户续它。
                 turn.guard.receipt_only = True
                 if self.idle:
-                    voice = self.client.voice
+                    voice, settings = self.client.voice, self.client.settings
                     turn.guard.report_authorized = lambda *, reconnect=False: (
-                        self.idle._authorized(self) and self.client.voice == voice)
+                        self.idle._authorized(self) and self.client.voice == voice and self.client.settings is settings)
         # 检索资格只取完整的原始语句。不能把否定、转述或工具尾句切掉，再拿局部问句发图。
         if bound and turn is self.turn and not (failed or stop or switch or numeric or turn.handles_task or turn.recalling):
             turn.confirm_brand(text)
@@ -1264,6 +1264,21 @@ class BailianClient(VoiceClient):
                 or getattr(cancelled, "readout_owner", None) is not None):
             # 首次通过后立即消费本轮生成资格，不让并发重放重复计费。挂起后恢复会单独创建新门。
             cancelled.catalog_claimed = True
+        if (type(cancelled) is bailian_prompt.NarrationGuard
+                and getattr(getattr(cancelled.playback, "report_claim", None), "predecessor", None) is not None):
+            session = self._phone_session
+            if session and session.idle:
+                pcm = session.idle.take_unheard_report(session, cancelled.playback, text)
+                if pcm is not None:
+                    self.count(phone_work_query_reused=1)
+                    return pcm
+        if (type(cancelled) is bailian_prompt.NarrationGuard
+                and getattr(cancelled.playback, "report_repeat", None) is not None):
+            from .phone_report_audio import replay_report
+            pcm = replay_report(self._devices, cancelled.playback, text, cloud=True)
+            if pcm is not None:
+                self.count(phone_work_repeat_reused=1)
+                return pcm
         key = self.voice, text
         if key in self._prompt_cache:
             self.count(cloud_prompt_cache_hits=1)

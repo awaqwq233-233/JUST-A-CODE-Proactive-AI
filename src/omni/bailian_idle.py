@@ -67,6 +67,19 @@ class PhoneIdle:
             return False
         return True
 
+    def take_unheard_report(self, session, guard, line):
+        """前台查到同版同句，先从旧播报中移交，再由新话轮决定何时实际出声。"""
+        from .phone_report_audio import take_unheard
+        pending = self._unheard
+        if (not pending or pending.voice != session.client.voice or pending.line != line
+                or not self._authorized(session)):
+            return None
+        pcm = take_unheard(guard, pending, line, cloud=True)
+        if pcm is not None and self._unheard is pending and not guard.is_set():
+            self._unheard = None
+            return pcm
+        return None
+
     def keep_checked(self, session, guard, notice):
         """同连接的主动查询若还没出声，借用唯一未听栏保留已核验单句，不重申请语音。"""
         line, pcm, kind = notice
@@ -109,6 +122,12 @@ class PhoneIdle:
         pending = self._unheard
         if pending and self.reply and pending.owner is self.reply:
             guard = self.reply.guard
+            if (guard.report_proof and guard.played_report and guard.consumed == guard.submitted
+                    and self.reply.check.done() and not guard.is_set()):
+                # 末块和新起音落在同一次轮询前。按自然播放完成释放暂存，不把完整声音误标成中断。
+                self._unheard = self.reply = None
+                self.cancel(keep_unheard=True)
+                return None
             guard.paused = True
             if not guard.is_set() and guard.played_report and guard.consumed < guard.submitted:
                 self.quiet_since = None
@@ -244,9 +263,9 @@ class PhoneIdle:
         self.reply = CloudReply(session.client, session.devices, None, None, False)
         if kind == "report":
             self.reply.guard.receipt_only = True
-            voice = session.client.voice
+            voice, settings = session.client.voice, session.client.settings
             self.reply.guard.report_authorized = lambda *, reconnect=False: (
-                self._authorized(session) and session.client.voice == voice)
+                self._authorized(session) and session.client.voice == voice and session.client.settings is settings)
             payload.owner, payload.foreground = self.reply, None
             bind = getattr(session.work, "bind_report", None)
             if callable(bind) and bind(payload.line, self.reply.guard) is False:

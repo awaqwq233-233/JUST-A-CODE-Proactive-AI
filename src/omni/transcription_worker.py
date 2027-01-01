@@ -18,6 +18,8 @@ PHONE_VOCABULARY = "物品 牌子 品牌 型号 配色 全景 眼前 颜色 手�
 PHONE_PLAYBACK_VOCABULARY = "继续 播报 暂停 停止"
 PHONE_NUMBER_VOCABULARY = "数学 算术 加减乘除 等于几 多少 继续 停止 数数 从 数到"
 PHONE_PRODUCT_VOCABULARY = "这是什么 型号 品牌 机型 手柄 手机 什么 哪个"
+PHONE_DEVICE_VOCABULARY = "本机 电脑 计算机 笔记本 电量 电池 内存 磁盘 CPU 占用率 处理器 系统版本 报告 本季度"
+PHONE_QUERY_VOCABULARY = PHONE_DEVICE_VOCABULARY + " 查一下 读取 查看 插一下 拔一下"
 PHONE_CONTROL_VOCABULARY = "继续 暂停 停止 数数 继续数 接着数到 不用继续了 不用了 不要 不行 可以 好的"
 
 
@@ -57,12 +59,14 @@ def verify_resources(model_dir):
 
 
 def decode_segments(model, samples, *, mobile=False, playback_review=False, number_review=False,
-                    product_review=False, control_review=False):
+                    product_review=False, control_review=False, device_review=False, query_review=False):
     """复听只切换到相互竞争的固定词表，不注入目标型号或沿用首轮文字。"""
     words = PHONE_VOCABULARY if mobile else TRANSCRIPTION_VOCABULARY
     reviews = [vocabulary for enabled, vocabulary in (
         (playback_review, PHONE_PLAYBACK_VOCABULARY), (number_review, PHONE_NUMBER_VOCABULARY),
         (product_review, PHONE_PRODUCT_VOCABULARY), (control_review, PHONE_CONTROL_VOCABULARY),
+        (device_review, PHONE_DEVICE_VOCABULARY),
+        (query_review, PHONE_QUERY_VOCABULARY),
     ) if enabled]
     if reviews:
         if not mobile:
@@ -84,6 +88,22 @@ def worker_threads(mobile):
     cores = (os.cpu_count() or 0) if mobile else 0
     return max((tier["threads"] for tier in runtime["mobile_thread_tiers"] if cores >= tier["min_cpus"]),
                default=runtime["cpu_threads"])
+
+
+def _read_question(short, samples):
+    """只回传完整高置信度 CTC 观测。不能用词表或首遍候选补字，更不能凭它发起查询。"""
+    if not short:
+        return ""
+    try:
+        text, scores = short.readback(samples)
+        if (type(text) is str and 9 <= len(text) == len(scores) <= 32 and text.startswith("查一下")
+                and all(.85 <= score <= 1. for score in scores) and scores[0] >= .97
+                and sum(scores) >= .94 * len(scores)):
+            return text
+    except Exception:
+        # 旁路不可用不影响常规转写。禁止退回单路猜测。
+        pass
+    return ""
 
 
 def worker_main(directory, *, mobile=False):
@@ -128,14 +148,24 @@ def worker_main(directory, *, mobile=False):
                 if text:
                     print(json.dumps({"phone_short": text}, ensure_ascii=False), flush=True)
                     continue
+            query = mobile and request.get("query_review") is True
+            independent = _read_question(short, samples) if query else ""
+            if query and not independent:
+                print(json.dumps({"segments": []}), flush=True)
+                continue
             result = decode_segments(model, samples, mobile=mobile,
                                      playback_review=request.get("playback_review") is True,
                                      number_review=request.get("number_review") is True,
                                      product_review=request.get("product_review") is True,
-                                     control_review=request.get("control_review") is True)
+                                     control_review=request.get("control_review") is True,
+                                     device_review=request.get("device_review") is True,
+                                     query_review=query)
             if hint and len(result) == 1:
                 result[0]["phone_hint"] = hint
-            print(json.dumps({"segments": result}, ensure_ascii=False), flush=True)
+            reply = {"segments": result}
+            if independent:
+                reply["question"] = independent
+            print(json.dumps(reply, ensure_ascii=False), flush=True)
     except Exception as error:
         print(json.dumps({"error": type(error).__name__}), flush=True)
 
@@ -219,10 +249,11 @@ class WhisperProcess:
         return self._receive(30)
 
     def transcribe(self, samples, *, playback_review=False, number_review=False, product_review=False,
-                   control_review=False):
+                   control_review=False, device_review=False):
         """普通转写及停词复核始终使用 Whisper 原始质量指标。"""
         return self._decode(samples, playback_review=playback_review, number_review=number_review,
-                            product_review=product_review, control_review=control_review)["segments"]
+                            product_review=product_review, control_review=control_review,
+                            device_review=device_review)["segments"]
 
     def phone_turn(self, samples, *, controls):
         """手机优先返回通过双端语法检查的短句，其他内容保留独立 Whisper 质量回执。"""
@@ -232,6 +263,13 @@ class WhisperProcess:
         if text and allowed_short(text, controls):
             return text, []
         return None, result.get("segments", [])
+
+    def check_question(self, samples):
+        """对原声用两种解码器复听，候选值与用途留在父进程。"""
+        if not self.mobile or not self.phone_short:
+            return "", []
+        result = self._decode(samples, query_review=True)
+        return result.get("question", ""), result.get("segments", [])
 
     def stop(self):
         """只回收自己拥有的子进程，不等待原生推理自然结束。"""

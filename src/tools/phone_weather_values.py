@@ -1,6 +1,7 @@
 """把经过约束的天气运算应用于原预报服务的数值回执，不拼接远端自然语言。"""
 
 from operator import ge, gt, le, lt
+import re
 
 from .phone_weather_detail import _metric, _morning_evening, _precise_temperature, extra_field
 
@@ -96,16 +97,22 @@ def _compare(slots, readings):
     return result + "，" + names[index] + slots.topic[-1] + gap
 
 
+def _sample_clock(hour):
+    """只格式化核验后的当地整点或半点。跨午夜样本必须带上次日。"""
+    return ("次日" if hour >= 24 else "") + f"{int(hour) % 24}点" + ("半" if hour % 1 else "")
+
+
 def _curve(readings):
     """按时间顺序覆盖首尾两点。较长区间概括方向和极值，不用无序温差猜测升降。"""
     values = [round(r.temp, 1) for r in readings.values()]
     hours = list(readings)
     if len(values) <= 6:
-        return "预报气温，" + "，".join(f"{h}点{_precise_temperature(v)}" for h, v in zip(hours, values))
+        return "预报气温，" + "，".join(_sample_clock(h) + _precise_temperature(v) for h, v in zip(hours, values))
     up = any(a < b for a, b in zip(values, values[1:]))
     down = any(a > b for a, b in zip(values, values[1:]))
     trend = "有升有降" if up and down else "逐步升高" if up else "逐步降低" if down else "保持不变"
-    return (f"{hours[0]}点预报气温{_precise_temperature(values[0])}，到{hours[-1]}点是{_precise_temperature(values[-1])}"
+    return (f"{_sample_clock(hours[0])}预报气温{_precise_temperature(values[0])}"
+            f"，到{_sample_clock(hours[-1])}是{_precise_temperature(values[-1])}"
             f"，期间{trend}，最低{_precise_temperature(min(values))}，最高{_precise_temperature(max(values))}")
 
 
@@ -192,23 +199,92 @@ def _day_rain(slots, report, readings):
 
 
 def _hour_list(hours):
-    """把相邻的整点合并，清楚区分最后一个样本和连续时段的结束边界。"""
-    def clock(hour):
-        """次日钟点不能读成二十四点以后的数字。"""
-        return ("次日" if hour >= 24 else "") + f"{hour % 24}点"
-
+    """把相邻的逐时样本合并，区分最后一个样本和连续时段的结束边界。"""
     spans = []
     for hour in hours:
         if spans and spans[-1][1] + 1 == hour:
             spans[-1][1] = hour
         else:
             spans.append([hour, hour])
-    return "、".join(clock(start) if start == end else clock(start) + "至" + clock(end) for start, end in spans)
+    return "、".join(_sample_clock(a) if a == b else _sample_clock(a) + "至" + _sample_clock(b) for a, b in spans)
+
+
+def _rain_amount(readings, *, liquid):
+    """总降水与雨量分开。只有每小时两类液态水分量齐全且未超过降水总量，才报雨量。"""
+    def unit(amount):
+        """正的小数不念成零毫米。"""
+        return ("不足0.1" if 0 < amount < .1 else f"{round(amount, 1):g}") + "毫米"
+
+    rows = readings.values()
+    if any(type(r.water) not in (int, float) or not 0 <= r.water <= 600 for r in rows):
+        return "缺少完整的逐时降水量"
+    total = "预计累计降水" + unit(sum(r.water for r in rows))
+    if not liquid:
+        return total
+    if any(type(r.extra) not in (int, float) or not 0 <= r.extra <= r.water for r in rows):
+        return total + "，没有完整的雨量分项，不能将总量都算作雨"
+    amount = "预计累计雨量" + unit(sum(r.extra for r in rows))
+    if any("雪" in r.sky for r in rows):
+        amount += "，另有雪的预报"
+    return amount
+
+
+def _weather_choice(topic, readings):
+    """区分有无、概率和出行参考。分时雨雪不能拼成雨夹雪，也不能把降水概率当成下雪概率。"""
+    rows = readings.values()
+    if any(not r.sky for r in rows):
+        return "这段逐时天气现象不完整"
+    chances = [r.chance for r in rows]
+    missing = any(type(v) not in (int, float) or not 0 <= v <= 100 for v in chances)
+    probability = "降水概率不完整" if missing else f"逐时最高降水概率{max(chances):g}%"
+    if topic == "降雪概率多少":
+        snow = next((h for h, r in readings.items() if "雪" in r.sky), None)
+        seen = "没有标出雪" if snow is None else _hour_list([snow]) + "前后有雪的预报"
+        return seen + "，" + probability + "，没有单独的降雪概率"
+    water_missing = any(type(r.water) not in (int, float) or not 0 <= r.water <= 600 for r in rows)
+    if topic == "降水是雨还是雪":
+        events = {}
+        for hour, row in readings.items():
+            for label in ("雨夹雪", "雪", "雨", "冰雹"):
+                if label in row.sky:
+                    events.setdefault(label, hour)
+                    break
+        if events:
+            return "逐时预报" + "，".join(f"{_hour_list([h])}有{sky}" for sky, h in events.items())
+        if water_missing or any(r.water for r in rows):
+            return "没有标出雨雪类型，" + probability
+        return "当前逐时预报未见雨雪，" + probability
+    warning = next((h for h, r in readings.items() if r.wet()), None)
+    laundry = topic == "收衣防雨吗"
+    if warning is not None:
+        advice = "建议先把衣物收好" if laundry else "户外活动建议避开这段或备好雨具"
+        return f"{_hour_list([warning])}前后有降水可能，{probability}，{advice}"
+    if water_missing or missing:
+        return "天气预报没有标出雨雪，部分降水数据缺失，" + ("可先收好衣物" if laundry else "外出可备雨具")
+    return f"逐时预报未见明显降水，{probability}，" + ("单看降水不急着收衣" if laundry else "单看降水，户外活动淋雨可能较低")
+
+
+def _sunlight(topic, readings):
+    """水平面逐小时短波辐照度只作日照参考，晴夜、缺测或高云量不能独自证明太阳出现。"""
+    rows = readings.values()
+    if any(type(r.extra) not in (int, float) or not 0 <= r.extra <= 2000 for r in rows):
+        skies = tuple(dict.fromkeys(r.sky for r in rows if r.sky))
+        sky = ("预报有" + "、".join(skies[:2]) + ("等天气" if len(skies) > 2 else "") + "，") if skies else ""
+        return sky + "缺少完整的太阳辐照度预报"
+    peak = max(r.extra for r in rows)
+    if not peak:
+        return "这段预报的地面太阳辐照度为零"
+    first = next((h for h, r in readings.items() if r.extra > 0 and r.sky in {"晴", "大部晴"}), None)
+    sky = ("未见晴或大部晴的日照时段" if first is None else _hour_list([first]) + "前后有望见到太阳")
+    if topic == "能见到太阳吗":
+        return sky
+    return sky + f"，水平面逐时平均太阳辐照度最高约{peak:g}瓦每平方米"
 
 
 def _aggregate(slots, readings, partial):
     """只对本次经核对的整点聚合。缺列和截至目前的部分时段都不能充当整段肯定答案。"""
     topic = slots.topic
+    tick = "时刻" if next(iter(readings)) % 1 else "整点"
     if slots.comparison:
         if len(readings) != 1:
             return ""
@@ -225,17 +301,35 @@ def _aggregate(slots, readings, partial):
         if slots.when == "现在":
             predicate = predicate.replace("会", "").replace("能达到", "达到")
         return f"体感温度{_precise_temperature(value)}，{predicate}{_precise_temperature(slots.value)}"
-    if topic == "降水量多少毫米":
-        values = [r.water for r in readings.values()]
-        if any(type(v) not in (int, float) or not 0 <= v <= 600 for v in values):
-            return "缺少完整的逐时降水量"
-        amount = sum(values)
-        return "预计累计降水" + ("不足0.1" if 0 < amount < .1 else f"{round(amount, 1):g}") + "毫米"
+    if topic in {"降水量多少毫米", "降雨量多少毫米"}:
+        return _rain_amount(readings, liquid=topic == "降雨量多少毫米")
+    if topic in {"降雪概率多少", "降水是雨还是雪", "收衣防雨吗", "出门容易淋雨吗"}:
+        return _weather_choice(topic, readings)
+    if topic in {"太阳辐照强度如何", "能见到太阳吗"}:
+        return _sunlight(topic, readings)
+    if topic in {"气温起伏大不大", "气温走势如何"}:
+        values = [row.temp for row in readings.values()]
+        if len(values) < 2:
+            return f"只有一个{tick}，预报气温" + _precise_temperature(values[0]) + "，还不能比较变化"
+        span = _precise_temperature(max(values) - min(values))
+        if topic == "气温走势如何":
+            return _curve(readings) + "，温差" + span
+        return (f"最低{_precise_temperature(min(values))}，最高{_precise_temperature(max(values))}，温差{span}")
+    if hit := re.fullmatch(r"几点气温(至少|至多|超过|低于)(零下)?(\d{1,2})度", topic):
+        threshold = int(hit[3]) * (-1 if hit[2] else 1)
+        test = _COMPARE[hit[1]]
+        first = next((h for h, r in readings.items() if test(r.temp, threshold)), None)
+        target = hit[1] + _precise_temperature(threshold)
+        if first is None:
+            bound = min if hit[1] in {"低于", "至多"} else max
+            name = "最低" if bound is min else "最高"
+            return f"没有气温{target}的{tick}，{name}{_precise_temperature(bound(r.temp for r in readings.values()))}"
+        return f"首个气温{target}的预报{tick}是{_hour_list([first])}，约{_precise_temperature(readings[first].temp)}"
     if topic.startswith("几点气温"):
         temps = {h: round(r.temp, 1) for h, r in readings.items()}
         peak = (max if topic.endswith("最高") else min)(temps.values())
         hits = _hour_list(h for h, value in temps.items() if value == peak)
-        return f"逐时预报气温{topic[-2:]}为{_precise_temperature(peak)}，对应整点是{hits}"
+        return f"逐时预报气温{topic[-2:]}为{_precise_temperature(peak)}，对应{tick}是{hits}"
     sky = next((s for s in ("有雨", "有雪", "有雾", "晴天", "阴天") if s in topic), "")
     if not sky or any(not r.sky for r in readings.values()):
         return ""
@@ -248,9 +342,42 @@ def _aggregate(slots, readings, partial):
     if not hits:
         return "逐时预报未见" + sky.removeprefix("有")
     if len(hits) == len(readings):
-        return ("剩余时段" if partial else "") + "各整点预报都" + ("" if sky.startswith("有") else "是") + sky
+        return ("剩余时段" if partial else "") + f"各{tick}预报都" + ("" if sky.startswith("有") else "是") + sky
     prefix = "并非每个小时，" if topic.startswith("每个小时") else ""
-    return prefix + sky + "对应的整点是" + _hour_list(hits)
+    return prefix + sky + f"对应的{tick}是" + _hour_list(hits)
+
+
+def _half_hour_reply(slots, report, hours):
+    """只用 UTC 整点对应当地半点的原始预报，不插值。相邻小时仅可标为参考，不混入跨日累计。"""
+    from .phone_weather import _label
+
+    if (slots.calculation != "aggregate" and slots.topic != "逐时气温怎么变") or slots.comparison:
+        return ""
+    if any(t.minute != 30 or getattr(t.tzinfo, "key", None) != report.city.zone
+           or t.timestamp() % 3600 for t, _ in report.samples):
+        return ""
+    reads = {h + .5: row for h, (_, row) in zip(hours, report.samples)}
+    partial = report.period.endswith("接下来")
+    # 参照 https://open-meteo.com/en/docs 。气温取瞬时值，雨、雪、辐照等按整小时累计或平均。
+    instant = "气温" in slots.topic or "有雾" in slots.topic
+    nearby = not instant and len(reads) == 1
+    if not nearby and (not instant or slots.slot and slots.window != slots.slot):
+        # 区间量的最后一行跨过末尾半小时，闭区间温度查询还会多取一个越界样本。
+        reads.popitem()
+    base = _label(report).removesuffix(report.period)
+    if not reads:
+        return base + slots.slot + "，预报按当地半点划分，这个时段没有完整的一小时可供统计。"
+    start, end = min(reads), max(reads) if instant else max(reads) + 1
+    period = _sample_clock(start) + ("到" + _sample_clock(end) if end > start else "")
+    if slots.topic == "逐时气温怎么变":
+        detail = _curve(reads) + ("，只有一次读数，不能比较变化" if len(reads) == 1 else "")
+    else:
+        detail = _aggregate(slots, reads, partial)
+    if nearby:
+        period = f"没有单独的整点分项，仅参考邻近的{period}"
+    elif not instant:
+        period += "，首尾各半小时未计入"
+    return f"{base}{period}，{detail}。" if detail else ""
 
 
 def _sampled(slots, report):
@@ -276,11 +403,17 @@ def _sampled(slots, report):
         elif report.period != slots.window:
             return ""
         if (hours != list(range(start, end))
-                or any(t.minute or t.second or t.microsecond for t, _ in rows)):
+                or any(t.second or t.microsecond for t, _ in rows)):
             return ""
+        if any(t.minute for t, _ in rows):
+            return _half_hour_reply(slots, report, hours)
     base = _label(report)
     readings = {hour: row for hour, (_, row) in zip(hours, rows)}
     if slots.calculation == "aggregate":
+        if slots.slot and slots.window != slots.slot:
+            if report.period != slots.window:
+                return base + "，缺少完整的起止时刻预报。"
+            base = base.removesuffix(report.period) + slots.slot
         detail = _aggregate(slots, readings, report.period.endswith("接下来"))
         return base + "，" + detail + "。" if detail else ""
     if slots.topic.endswith("各如何"):

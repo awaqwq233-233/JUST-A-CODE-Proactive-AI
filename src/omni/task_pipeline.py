@@ -544,9 +544,14 @@ class TaskPipeline:
             self._label_request = self._prepared_reply = None
             self._phone_dispatch = None
             self.response_sequence += 1
+            preceding = None
             if self.perception_only and isinstance(self.response_guard, PhoneGuard) and self.response_guard.recoverable():
                 self._phone_playing.append(self.response_guard)
             else:
+                old = self.response_guard
+                if (self.perception_only and isinstance(old, PhoneGuard) and old.report_proof
+                        and not old.is_set() and old.played_report and old.consumed == old.submitted):
+                    preceding = old.report_proof
                 self.response_guard.set()
             self.response_guard = PhoneGuard() if self.perception_only else threading.Event()
             self.response_policy = "pending"
@@ -555,6 +560,7 @@ class TaskPipeline:
                        else self._opening_frame(candidate_frame))
             self.turn_jpeg = opening.jpeg
             if isinstance(self.response_guard, PhoneGuard):
+                self.response_guard.preceding_report = preceding
                 self.response_guard.frame_permissions = opening.permissions
                 self.response_guard.catalog_at_opening = opening.catalog
             if candidate_frame is not ...:
@@ -700,9 +706,22 @@ class TaskPipeline:
                     or guard.is_set() or not pending.current(self.phone_work)):
                 return None
             if complete and pending.pcm is None:
-                pending.pcm = samples.copy()
+                # 已逐字核对、封存的整段可以直接交给唯一未听栏，其余来件仍隔离调用方的写入。
+                frozen = guard.report_proof and samples.flags.owndata and not samples.flags.writeable
+                pending.pcm = samples if frozen else samples.copy()
                 pending.pcm.flags.writeable = False
             return pending.pcm
+
+    def take_unheard_report(self, guard, text):
+        """只从原连接的未听栏接手已换签的回执，逐字和样本检查不占用采集锁。"""
+        from .phone_report_audio import take_unheard
+        packet = self._pending_report
+        if not packet or packet.work is not self.phone_work or guard is not self.response_guard:
+            return None
+        pcm = take_unheard(guard, packet, text, cloud=False)
+        if packet is self._pending_report and guard is self.response_guard and not guard.is_set():
+            return pcm
+        return None
 
     def side_turn(self, *, kind=None, jpeg=None):
         """仅空闲时接入固定调试请求或已完成任务的简答。不得用调试按钮模拟任意转写。"""
@@ -1314,11 +1333,30 @@ class TaskPipeline:
             return self.response_sequence, policy, self.response_guard
 
     def _verify_homophone(self, utterance, text):
-        """在原 PCM 上复核短停词和含混的文档格式，只有重解码明确听出目标才采纳。"""
+        """在原 PCM 上复核短停词、文档格式和设备名近音，只有重解码明确听出目标才采纳。"""
         key = normalize_transcript(text)
         stop_candidate = re.fullmatch("听{2,4}", key)
         word_candidate = '味的' in key and '文档' in key and not utterance.overlap
-        if not (stop_candidate or word_candidate) or len(utterance.samples) > 187200:
+        if not (stop_candidate or word_candidate):
+            if (self.perception_only and self.phone_work is not None
+                    and isinstance(self.decoder, WhisperProcess) and self.decoder.mobile
+                    and 4800 <= len(utterance.samples) <= 144000):
+                from .phone_hearing import confirms_reading, proposed_reading, quantity_question, same_quantity_question
+                if candidate := proposed_reading(text, overlap=utterance.overlap):
+                    # 只送原声和词表开关。不把候选句、数值、文件或用户信息送进第二次识别。
+                    second = confirmed_text(self.decoder.transcribe(utterance.samples, device_review=True))
+                    if confirms_reading(candidate, second):
+                        self.counters["phone_device_review_confirmed"] += 1
+                        return second
+                elif (not utterance.overlap and self.decoder.phone_short
+                      and (question := quantity_question(text))):
+                    independent, segments = self.decoder.check_question(utterance.samples)
+                    second = confirmed_text(segments)
+                    if same_quantity_question(question, independent, second):
+                        self.counters["phone_device_question_confirmed"] += 1
+                        return second
+            return text
+        if len(utterance.samples) > 187200:
             return text
         padded = np.concatenate((np.zeros(4800, dtype='float32'), utterance.samples))
         second = confirmed_text(self.decoder.transcribe(padded))

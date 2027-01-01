@@ -78,6 +78,9 @@ _DEVICE = re.compile(r"电脑|笔记本|这台(?:设备|机器)|系统|本机|�
 _ACTIVE = re.compile(r"现在|此时|此刻|目前|当前|眼下|当下|这会儿?|正在|刚才|刚刚|最近|上次|本机|机器|这台|电脑上|"
                      r"登录的?|在用|连着|接入的|连接的|正连|还剩|还空|剩余|还可用|实际用了|已经占|速率|用到百分之")
 _PRIVATE = re.compile(
+    r"(?:其他人|他人|别人|同事|朋友|对方|他|她)的?(?:查一?下|看一?下)?(?:这台|那台)?"
+    r"(?:电脑|笔记本|苹果本|mac(?:book)?|主机|机器).{0,16}"
+    r"(?:电池|电量|构建号|开机|内存|系统版本|亮度|音量|默认|无线网|wi-?fi|设备|序列号|主机名)|"
     r"(?:后台|前台|正在运行|运行中|所有|全部|每个|各个).{0,8}(?:进程|程序|应用).{0,6}"
     r"(?:列表|清单|名字|名单|名称|路径|位置|参数|命令行|有哪些|叫什么|分别是谁)|"
     r"(?:列出|显示|导出|打印|念出|读出)(?:系统|本地|电脑)?的?(?:全部|所有)?(?:后台|前台|活跃)?(?:进程|应用程序)$|"
@@ -105,6 +108,11 @@ _PROCESSOR_NAME = r"(?:cpu|芯片|处理器|中央处理器)"
 _DISPLAY = r"(?:(?:外置|外接|外部|额外)(?:的)?(?:显示器|屏幕|屏)|第二块屏幕)"
 _CORES = r"(?:(?:物理|逻辑)?(?:cpu|处理器)?(?:物理|逻辑)?(?:核心|核)(?:数量|数目|数)?)"
 _DETAILS = {
+    "os_build": re.compile(r"(?:系统|macos)(?:的)?构建号"),
+    "screen_pixels": re.compile(r"内建屏当前模式像素尺寸"),
+    "builtin_input": re.compile(r"默认声音输入是否内建"),
+    "builtin_output": re.compile(r"默认声音输出是否内建"),
+    "battery_full": re.compile(r"电池是否充满"),
     "wifi_power": re.compile(r"(?:wi-?fi|无线网(?:络)?|无线局域网)的?(?:电源)?开关的?状态"),
     "model_family": re.compile(r"通用机型名称"),
     "chip": re.compile(
@@ -139,6 +147,7 @@ _DETAILS = {
         r"(?:(?:装|安装|运行|用)的?是)?(?:什么|哪个|哪一?个)(?:版本的?)?(?:操作系统|系统|macos)|"
         r"(?:操作系统|系统|macos)(?:现在|目前|当前)?(?:用的|装的|安装的|运行的)?是?(?:哪个|什么|啥|几)版本"),
     "battery_cycles": re.compile(
+        r"电池循环次数是否达到[1-9][0-9]{0,4}次|"
         r"电池(?:的|已经)?(?:充放电|充电)?循环(?:的)?(?:次数|计数|数)(?:是|有|到)?(?:多少|几次|多少次)?|"
         r"电池(?:已(?:经)?)?(?:充放电|充电)?循环(?:充电)?了?(?:多少|几)(?:次|回)"),
     "swap": re.compile(
@@ -167,8 +176,9 @@ _DETAILS = {
 }
 DEVICE_FIELDS = frozenset(_DETAILS) | frozenset(EXTRA) | {"process_cpu"}
 PROCESS_FIELDS = frozenset({"process_cpu", "process_memory"})
+SCALAR_FIELDS = frozenset({"os_build", "screen_pixels", "builtin_input", "builtin_output", "battery_full"})
 _HOST_ONLY = frozenset({"chip", "cpu_cores", "muted", "external_display", "battery_health", "process_count",
-                        "wifi_power", "model_family"}) | frozenset(EXTRA)
+                        "wifi_power", "model_family"}) | SCALAR_FIELDS | frozenset(EXTRA)
 _BATTERY_SOURCE = r"(?:正在|在)?(?:使用|用|靠)?电池(?:供电)?"
 _EXTERNAL_SOURCE = r"(?:在|靠|用)?(?:接着|接了|接的?|接上了?|插着|连着)?(?:外接)?(?:充电器|电源)(?:供电)?"
 _POWER_CHOICE = re.compile(
@@ -334,6 +344,8 @@ def _one(key):
     """不允许网络或模型选择设备。显式本机状态与当前时间均可直接读取。"""
     if not 2 <= len(key) <= 72:
         return ()
+    if re.fullmatch(r"查一下本机(?:系统|数据)盘总容量按(?:gb|gib)", key):
+        return ("disk",)
     key = local_source(_BUSY.sub("", key).replace("运存", "内存"))
     key = re.sub(r"^我(?=系统盘|启动盘|硬盘|磁盘)", "我的", key)
     key = re.sub(r"^(?:你能|能否|请你?|帮我)?从(" + _HOST + r")读出来?", r"读一下\1", key)
@@ -495,6 +507,8 @@ def reading_clauses(key):
             bound = _one("查一下本机" + prefix + chunk)
             if bound and bound[0] in _HOST_ONLY:
                 field = bound
+                if field[0] in SCALAR_FIELDS:
+                    chunk = "查一下本机" + prefix + chunk
         if not field or field[0] == "all" or field[0] in PROCESS_FIELDS:
             return {}
         name = field[0]
@@ -505,6 +519,8 @@ def reading_clauses(key):
             fields[name] += chunk
         else:
             fields[name] = chunk
+    if len(fields) > 2 and SCALAR_FIELDS.intersection(fields):
+        return {}
     return fields
 
 
@@ -559,18 +575,30 @@ def _mixed_measurement(query):
     return False
 
 
+_LIVE_REMAINDER = re.compile(
+    r"(?:盘|存储|内存卡|sd卡|硬碟)(?:里|上|的|目前|现在){0,3}(?:还剩下?|剩余|还有)多少(?:可用|空闲)?(?:空间|容量|[tg]b?)|"
+    r"(?:手柄|耳机|手表|键盘|鼠标|手机|平板|掌机|电池|相机|音箱|电脑|笔记本|机器|充电宝|这台设备)"
+    r"[一-鿿]{0,6}(?:还剩下?|剩余)多少(?:电量?|容量|空间|格|[tg]b?)?"
+    r"[了嘛吗啊呀呢]?$")
+
+
 def device_context(query):
     """对原请求及每次拟发出的查询分别判定本机指代。未支持的现场读数不能变成网上搜索词。"""
     if not isinstance(query, str):
         return False
     compact = re.sub(r"\s+", "", unicodedata.normalize("NFKC", query)).casefold()
     key = re.sub(r"[，,。？！!?、：:]+", "", compact.replace("、", "和"))
-    if (_PRIVATE.search(key) or private_context(key) or spoken_report(query) or phrase(query)
+    from .phone_current_reading import current_reading
+    # 问实际余量时，即使设备名或“电量”中间有转写错字，也不能把未识别的现场读数送去公网。
+    if (_LIVE_REMAINDER.search(key) or _PRIVATE.search(key) or private_context(key)
+            or spoken_report(query) or phrase(query) or current_reading(query)
             or private_device_reply(query)):
         return True
     # 局部改写不能给本机测量附加公网权限。保留城市时差与通用知识检索。
     if _LEARNING.search(key):
         return False
+    if re.search(_HOST, key) and re.search(r"(?:wi-?fi|无线网(?:络)?|无线局域网|蓝牙)(?:电源)?开关|电池循环次数", key):
+        return True
     bare = re.sub(r"^(?:请你?|帮我|给我|请问|麻烦你?|你能不能|能不能|上网|联网|网上|网页|搜索|搜一下|搜搜|查询|查一下|查下|查查|找一下){0,7}", "", key)
     # 公开搜索会抽掉“查一下”。对拟发关键词复原同一动词，防止本来只查本机的字段列表绕开校验。
     if (read_fields(bare) or read_fields(key) or reading_clauses(query) or _mixed_measurement(compact)
@@ -578,6 +606,7 @@ def device_context(query):
         return True
     if _DEVICE.search(key) and _ACTIVE.search(key) and re.search(
             r"几|多少|多久|多忙|什么|哪些|哪天|谁|多高|多大|多快|到哪|接入|正连|还在|"
+            r"循环次数|充满|构建号|内屏|默认输入|默认输出|"
             r"着|占用|占比|状态|可用|负载|剩余|空闲|用了|用掉|百分之|还剩|是否|吗|是不是|怎么样|如何|名称|设备名", key):
         return True
     return bool(re.search(r"(?:处理器|内存|cpu|gpu|磁盘|硬盘|电池|电量|系统盘)(?:的)?(?:温度|用量|余量|使用率|"

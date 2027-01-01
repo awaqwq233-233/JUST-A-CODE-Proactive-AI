@@ -17,7 +17,7 @@ _APPLICATIONS = {
     b"Music": "音乐", b"QuickTime Player": "QuickTime", b"Google Chrome": "Chrome",
     b"Firefox": "Firefox", b"firefox": "Firefox", b"Microsoft Edge": "Edge",
 }
-_SYSCTL = {"swap": "vm.swapusage", "os_version": "kern.osproductversion",
+_SYSCTL = {"swap": "vm.swapusage", "os_version": "kern.osproductversion", "os_build": "kern.osversion",
            "pressure": "kern.memorystatus_vm_pressure_level", "chip": "machdep.cpu.brand_string",
            "cpu_cores": "hw.physicalcpu", "logical_cpu": "hw.logicalcpu", "model_id": "hw.model",
            "core_types": "hw.nperflevels",
@@ -31,6 +31,11 @@ _MISSING = {
     "battery_health": "没有取得可比较的电池容量，可在系统设置的电池健康中核对。",
     "process_count": "没读到进程总数，可在活动监视器的处理器栏目核对。",
     "os_version": "没读到系统版本，可在关于本机中核对。",
+    "os_build": "没读到系统构建号，可在关于本机中核对。",
+    "screen_pixels": "无法确认唯一活动内建屏的显示模式，可在系统设置的显示器栏目核对。",
+    "builtin_input": "无法确认默认声音输入是否内建，也无法判断应用实际用哪个麦克风。",
+    "builtin_output": "无法确认默认声音输出是否内建，也无法判断应用实际用哪个扬声器。",
+    "battery_full": "没有读到可核对的内置电池充满状态。",
     "battery_cycles": "没读到内置电池循环次数，可在系统信息的电源栏目核对。",
     "swap": "没读到交换空间用量，可在活动监视器的内存栏核对。",
     "pressure": "没读到内存压力等级，可在活动监视器的内存栏核对。",
@@ -168,8 +173,8 @@ def _battery_condition():
     return None
 
 
-def _output(*, volume):
-    """只读默认输出的一项主控制值。输出切换时舍弃读数，不取设备名、输入或音频。"""
+def _audio_number():
+    """绑定只读 CoreAudio 属性接口。对象引用仅限本次函数调用，禁止读取设备名或音频。"""
     audio = c.CDLL("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
     get = _function(audio, "AudioObjectGetPropertyData", c.c_int32, _UINT, _PTR, _UINT, _PTR, _PTR, _PTR)
 
@@ -181,6 +186,30 @@ def _output(*, volume):
             return value.value
         return None
 
+    return number
+
+
+def _builtin_audio(*, input_channel):
+    """只判定系统默认通道的传输类别。聚合、虚拟和未识别的类型不推测实际物理线路。"""
+    number = _audio_number()
+    selector = b"dIn " if input_channel else b"dOut"
+    channel = number(1, selector, b"glob")
+    if not channel:
+        return None
+    transport = number(channel, b"tran", b"glob")
+    if channel != number(1, selector, b"glob"):
+        return None
+    if transport == int.from_bytes(b"bltn", "big"):
+        return True
+    if transport in {int.from_bytes(code, "big") for code in
+                     (b"usb ", b"blue", b"blea", b"hdmi", b"dprt", b"thun", b"airp", b"1394")}:
+        return False
+    return None
+
+
+def _output(*, volume):
+    """只读默认输出的一项主控制值。输出切换时舍弃读数，不取设备名、输入或音频。"""
+    number = _audio_number()
     output = number(1, b"dOut", b"glob")
     if not output:
         return None
@@ -220,7 +249,60 @@ def _external_displays():
     displays, size = (_UINT * 32)(), _UINT()
     if online(len(displays), displays, c.byref(size)) or not 0 < size.value < len(displays):
         return None
-    return sum(not builtin(displays[i]) for i in range(size.value))
+    handles = displays[:size.value]
+    if not all(handles) or len(set(handles)) != len(handles):
+        return None
+    kinds = [builtin(handle) for handle in handles]
+    return kinds.count(0) if all(v in (0, 1) for v in kinds) else None
+
+
+def _screen_pixels():
+    """仅取唯一活动内建屏当前模式的像素尺寸。镜像、切换或无内建屏时不读主屏代替。"""
+    graphics = c.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    active = _function(graphics, "CGGetActiveDisplayList", c.c_int32, _UINT, _PTR, _PTR)
+    builtin = _function(graphics, "CGDisplayIsBuiltin", _UINT, _UINT)
+    mirrored = _function(graphics, "CGDisplayIsInMirrorSet", _UINT, _UINT)
+    copy = _function(graphics, "CGDisplayCopyDisplayMode", _PTR, _UINT)
+    width = _function(graphics, "CGDisplayModeGetPixelWidth", c.c_size_t, _PTR)
+    height = _function(graphics, "CGDisplayModeGetPixelHeight", c.c_size_t, _PTR)
+    release = _function(graphics, "CGDisplayModeRelease", None, _PTR)
+
+    def panel():
+        """只在单一且未镜像的内建屏可用时返回临时引用，不触碰显示器名称或画面。"""
+        displays, size = (_UINT * 32)(), _UINT()
+        if active(len(displays), displays, c.byref(size)) or not 0 < size.value < len(displays):
+            return None
+        handles = displays[:size.value]
+        if not all(handles) or len(set(handles)) != len(handles):
+            return None
+        kinds = [builtin(handle) for handle in handles]
+        if not all(kind in (0, 1) for kind in kinds):
+            return None
+        internal = [handle for handle, kind in zip(handles, kinds) if kind]
+        if not internal:
+            return "inactive", tuple(handles)
+        if len(internal) == 1:
+            state = mirrored(internal[0])
+            if state == 0:
+                return internal[0]
+            if state == 1:
+                return "mirrored", internal[0]
+        return None
+
+    screen = panel()
+    if isinstance(screen, tuple):
+        # 两次枚举一致才说明原因。不能由“没有活动内屏”推断机器型号、是否合盖或外屏分辨率。
+        return screen[0] if panel() == screen else None
+    mode = screen and copy(screen)
+    if not mode:
+        return None
+    try:
+        pixels = width(mode), height(mode)
+        if all(type(v) is int and 0 < v <= 65535 for v in pixels) and screen == panel():
+            return pixels
+    finally:
+        release(mode)
+    return None
 
 
 def _process_count():
@@ -401,6 +483,21 @@ def _core_types():
     return Reading(f"本机共有{total}个物理核心，系统分类为{groups}。", f"物理核心 {total} {groups}", "completed")
 
 
+def _battery_full():
+    """沿用 pmset 一次采样。充满与否只认系统标记，仍在充电时保留同一行的明确状态。"""
+    raw = subprocess.run(["/usr/bin/pmset", "-g", "batt"], capture_output=True, check=True, text=True,
+                         timeout=2, env={"LC_ALL": "C"}, encoding="ascii", errors="replace").stdout
+    from .system_info import internal_battery
+    item = internal_battery(raw)
+    if (not item or not item.confirmed or not item.source or len(raw.splitlines()) != 2
+            or (item.source == "电池") != (item.state == "discharging")):
+        return None
+    if item.state == "charged":
+        return True
+    return {"charging": "充电中", "finishing charge": "充电中", "discharging": "放电中",
+            "not charging": "未充电"}.get(item.state)
+
+
 def _power_source():
     """当前供电来源仅作补充，禁止把剩余使用时间或开机时长当作已拔线时长。"""
     from .system_info import get_system_info
@@ -448,6 +545,32 @@ def _thermal_notice():
 
 def _measure(field, local_process, warnings, logical):
     """只读一项，并从封闭状态、数值或受限简称重建短答，不保留命令回显。"""
+    if field == "os_build":
+        build = _sysctl(field)
+        if re.fullmatch(r"[1-9][0-9][A-Z][0-9]{1,6}[a-z]?", build):
+            return Reading(f"本机 macOS 构建号是 {build}。", "系统构建号 " + build, "completed")
+    if field == "screen_pixels":
+        size = _screen_pixels()
+        if size == "inactive":
+            return Reading("当前没有检测到活动的内建屏。点亮内屏后就能查它的分辨率。", "", "no_answer")
+        if size == "mirrored":
+            return Reading("内建屏正在镜像显示，无法单独核对它的分辨率。", "", "no_answer")
+        if size:
+            return Reading(f"内建屏当前显示模式是{size[0]}乘{size[1]}像素。", f"内建屏模式 {size[0]}×{size[1]}", "completed")
+    if field in {"builtin_input", "builtin_output"}:
+        channel = "输入" if field == "builtin_input" else "输出"
+        result = _builtin_audio(input_channel=field == "builtin_input")
+        if type(result) is bool:
+            state = "是" if result else "不是"
+            return Reading(f"系统默认声音{channel}{state}内建设备。应用实际使用的通道可能不同。",
+                           f"默认声音{channel}内建 " + ("是" if result else "否"), "completed")
+    if field == "battery_full":
+        result = _battery_full()
+        if type(result) is str and result in {"充电中", "放电中", "未充电"}:
+            return Reading(f"电池{result}，系统没有提示已充满。", "内置电池充满标记 否，" + result, "completed")
+        if type(result) is bool:
+            answer = "系统报告内置电池已充满。" if result else "系统当前没有提示内置电池已充满。"
+            return Reading(answer, "内置电池充满标记 " + ("是" if result else "否"), "completed")
     if field == "core_types":
         return _core_types()
     if field in {"model_id", "model_family"}:

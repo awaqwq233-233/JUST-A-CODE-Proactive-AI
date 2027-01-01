@@ -51,6 +51,9 @@ _STATUS = {
     "battery_elapsed": "电脑拔掉电源后用了多久",
     "wifi_power": "查一下本机无线网络电源开关状态", "model_family": "查一下本机通用机型名称",
     "brightness": "本机内建屏幕亮度是多少",
+    "os_build": "查一下本机系统构建号", "screen_pixels": "查一下本机内建屏当前模式像素尺寸",
+    "builtin_input": "查一下本机默认声音输入是否内建", "builtin_output": "查一下本机默认声音输出是否内建",
+    "battery_full": "查一下本机电池是否充满",
 }
 _SUBJECT = {
     "cpu": "cpu", "处理器": "cpu", "内存": "memory", "运行内存": "memory", "ram": "memory",
@@ -141,6 +144,14 @@ def status_context(fields, text, sample, now):
     # 限定口径优先于同类默认项。容量、提示状态与时区偏移都没有可用于比较的连续采样。
     if field == "time" and "时区" in text:
         question, sample = "查一下" + ZONE_CLAUSE, None
+    elif field == "time" and re.search("日期|几号|星期几|周几|礼拜几", text) and not re.search("时间|几点|几秒", text):
+        question, sample = "查一下本机日期", None
+    if field == "boot" and "开机日期" in text:
+        question, sample = "查一下本机开机日期", None
+    if field == "battery_cycles" and (match := re.fullmatch(r"查一下本机电池循环次数是否达到([1-9][0-9]{0,4})次", text)):
+        question, sample = f"查一下本机电池循环次数是否达到{int(match[1])}次", None
+    if field == "disk" and (match := re.fullmatch(r"查一下本机(系统|数据)盘总容量按(GB|GIB)", text)):
+        question, sample = f"查一下本机{match[1]}盘总容量按{match[2]}", None
     if field == "disk" and "内置硬盘总容量" in text:
         question, sample = "查一下本机内置硬盘总容量", None
     if field == "battery_health" and "正常" in text:
@@ -172,11 +183,13 @@ def _system(recent, key, marked):
             return Continuation(recent.question, recent, "compare")
     if recent.question and re.fullmatch(r"(?:再|重新)(?:测|查|读|看)(?:一下|下|一遍|一次)|现在呢|这会儿?呢", key):
         return Continuation(recent.question, recent, "compare" if recent.sample else "")
-    if field == "battery":
+    if field in {"battery", "battery_full"}:
         # 询问时长后改问百分比必须重新读取。保留“插上电源”和“正在充电”的区别。
         power = re.sub(r"^(?:现在|这会儿?|目前|此刻)", "", topic)
-        if re.fullmatch(r"(?:还剩下?|还有|剩下?|有|是|剩余)?(?:百分之(?:几|多少)|几成电?|几格电?|多少个百分点)了?", power):
-            return Continuation(_STATUS[field], recent)
+        if re.fullmatch(r"(?:电池)?(?:已(?:经)?|有没有|是否|是不是)?充满电?了?(?:没(?:有)?|吗|么|嘛)", power):
+            return Continuation(_STATUS["battery_full"], recent)
+        if re.fullmatch(r"(?:还剩下?|还有|剩下?|有|是|剩余)?(?:百分之(?:几|多少)|几成电?|几格电?|多少个百分点|多少电量?)了?", power):
+            return Continuation(_STATUS["battery"], recent)
         charging = re.fullmatch(r"(?:还|已经)?(?:是不是|是否|有没有|有没|有|是)?(?:还|已经)?(?:在|正在|正)?"
                                 r"(?:充电(?:中)?|充着|充上|充)了?(?:没(?:有)?|吗|么|嘛)?", power)
         if ((charging and (marked or re.search(r"没|吗|么|嘛|是否|是不是", power)))

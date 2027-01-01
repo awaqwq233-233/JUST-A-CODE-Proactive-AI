@@ -4,6 +4,7 @@ import re
 import platform
 import subprocess
 import datetime
+from typing import NamedTuple
 
 
 def _get_time():
@@ -12,33 +13,58 @@ def _get_time():
     return f"当前时间：{now.strftime('%Y-%m-%d %H:%M:%S')}（本地时区）"
 
 
+class _BatterySample(NamedTuple):
+    """只保留可验证的内置电池字段。编号、原始行和其他设备信息不能进入语音或任务记录。"""
+
+    percent: int
+    state: str
+    minutes: int | None
+    source: str
+    confirmed: bool
+
+
+def internal_battery(report):
+    """统一解析 pmset 的内部电池。接电、实际充电和已充满分别取证，只认同一行的完整状态。"""
+    rows = report.splitlines() if isinstance(report, str) else []
+    batteries = [row.strip() for row in rows if row.lstrip().startswith("-InternalBattery-")]
+    if len(batteries) != 1:
+        return None
+    match = re.fullmatch(r"-InternalBattery-\d+\s+(?:\(id=\d+\)\s*)?(\d{1,3})%;\s*(.+)", batteries[0])
+    if not match or int(match[1]) > 100 or re.search(r"present:\s*false", match[2]):
+        return None
+    source = ""
+    if sum(row.lstrip().startswith("Now drawing from") for row in rows) == 1:
+        source = {"Now drawing from 'AC Power'": "外接电源",
+                  "Now drawing from 'Battery Power'": "电池"}.get(rows[0].strip(), "")
+    # macOS 在限制充电时会多写一个分号，如 AC attached; not charging present: true。
+    status = re.fullmatch(r"(AC attached;\s*not charging|not charging|finishing charge|discharging|"
+                          r"charging|charged|AC attached)(?:;\s*|\s+(?=present:))(.*)", match[2].strip())
+    if not status:
+        return _BatterySample(int(match[1]), "", None, source, False)
+    state = status[1] if not status[1].startswith("AC attached;") else "not charging"
+    if source == "电池" and state != "discharging":
+        return _BatterySample(int(match[1]), "", None, "", False)
+    tail = status[2].strip()
+    present = bool(re.fullmatch(r"(?:(?:\d{1,2}:[0-5]\d remaining|\(no estimate\))\s+)?present:\s*true", tail))
+    clock = re.fullmatch(r"(\d{1,2}):([0-5]\d)\s+remaining(?:\s+present:\s*true)?", tail)
+    minutes = (int(clock[1]) * 60 + int(clock[2])) if clock else None
+    return _BatterySample(int(match[1]), state, minutes or None, source, present)
+
+
 def _get_battery(*, estimate=False, supply=False):
     """同一次采样只解析内置电池，明确询问时才从固定首行提取供电来源或从电池行读取时间。"""
     if platform.system() == "Darwin":
         try:
             out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=5).stdout
-            match = re.search(r"^[ \t]*-InternalBattery-\d+[ \t]+(?:\(id=\d+\)[ \t]*)?"
-                              r"(\d{1,3})%;[ \t]*([^;\n]+);[ \t]*([^\n]*)$", out, re.M)
-            if match and int(match[1]) <= 100 and not re.search(r"present:\s*false", match[3]):
+            if item := internal_battery(out):
                 state = {"discharging": "放电中", "not charging": "已接入电源，未充电",
-                         "charging": "充电中", "charged": "已接入电源",
-                         "AC attached": "已接入电源"}.get(match[2].strip())
-                line = f"电池电量：{int(match[1])}%" + (f"（{state}）" if state else "")
-                if estimate and state in {"放电中", "充电中"}:
-                    clock = re.fullmatch(r"(\d{1,2}):([0-5]\d)\s+remaining(?:\s+present:\s*true)?", match[3].strip())
-                    if clock and (minutes := int(clock[1]) * 60 + int(clock[2])):
-                        line += f"，预计剩余{minutes}分钟"
-                if supply:
-                    # 放电的机器也可能接着电源。供电和充电各自按系统报告，未知来源不转述。
-                    rows = out.splitlines()
-                    if (sum(row.lstrip().startswith("Now drawing from") for row in rows) == 1
-                            and len(re.findall(r"^[ \t]*-InternalBattery-", out, re.M)) == 1):
-                        source = {"Now drawing from 'AC Power'": "外接电源",
-                                  "Now drawing from 'Battery Power'": "电池"}.get(rows[0].strip())
-                        if source == "电池" and state and state != "放电中":
-                            return f"电池电量：{int(match[1])}%"
-                        if source:
-                            line += "\n供电来源：" + source
+                         "charging": "充电中", "finishing charge": "充电中",
+                         "charged": "已接入电源", "AC attached": "已接入电源"}.get(item.state)
+                line = f"电池电量：{item.percent}%" + (f"（{state}）" if state else "")
+                if estimate and state in {"放电中", "充电中"} and item.minutes:
+                    line += f"，预计剩余{item.minutes}分钟"
+                if supply and item.source:
+                    line += "\n供电来源：" + item.source
                 return line
         except (OSError, ValueError, subprocess.SubprocessError):
             pass

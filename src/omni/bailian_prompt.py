@@ -216,6 +216,7 @@ async def _receive(ws, voice, text, count, cancelled):
                 if not rid or response.get("id") != rid:
                     return None
                 count(responses_done=1, **usage_counts(response.get("usage")))
+                reported = transcript
                 transcript = final_transcript(response, part, transcript)
                 if (invalid or cancelled() or response.get("status") != "completed" or not audio_done
                         or not transcript or not pcm or samples < 4800
@@ -230,6 +231,12 @@ async def _receive(ws, voice, text, count, cancelled):
                     line = observation(transcript)
                     return (line, result) if line else None
                 if matches(text, transcript) or matches(_readout(text), transcript):
+                    if (type(cancelled) is NarrationGuard and valid_cloud_line(text)
+                            and getattr(getattr(cancelled.playback, "report_claim", None), "line", None) is text
+                            and response.get("voice") == voice and transcript in (text, _readout(text))
+                            and (not reported or transcript == reported) and (not fragments or transcript == fragments)):
+                        from .phone_report_audio import seal_report
+                        seal_report(cancelled.playback, result)
                     return result
                 return None
         if cancelled():

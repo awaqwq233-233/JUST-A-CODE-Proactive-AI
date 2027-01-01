@@ -5,8 +5,8 @@ import unicodedata
 
 from . import phone_reading_terms as terms
 from .phone_measures import _DIGITS, _VALUE, _WORDS, _amount, measure_tokens, spoken_integer
-from .phone_readings import read_fields
-from .phone_status_phrase import phrase
+from .phone_readings import PROCESS_FIELDS, read_fields, reading_clauses
+from .phone_status_phrase import phrase, shared_phrase
 
 # 输入必须是同一个已确认的完整语音项。否定别的事只采用有明确宾语、边界和作用范围的形式。
 _HOST_NAME = re.compile(r"本机|电脑|笔记本|计算机|主机|mac(?!os)|机器|机子")
@@ -22,6 +22,7 @@ _NEGATED_STATES = re.compile(
     r"不超过|不高于|不低于|不到|是不是|能不能|够不够|高不高|低不低|多不多|小不小|大不大|忙不忙|"
     r"在不在|可不可以|不太|不一定|看不清|听不清|不方便|不确定|不翻|(?<=下)不$")
 _UNDIRECTED = re.compile(
+    r"^(?:上次|上回|之前|先前|前一次)(?:我(?:们)?|你)?(?:想|要|打算|准备|曾经)?(?:查|看|读|念|问|报|核实|确认)|"
     r"我(?:刚刚?|刚才|上次|之前)?告诉你|^(?:我(?:刚刚?|刚才|上次|之前)想?)?听你说|^(?:为什么|为啥|为何)|"
     r"我没(?:有)?(?:想|打算|说|问|请|叫|让)|(?:跟|对)我?自己说|我在(?:读|学|模仿)|看到|抄录|随口|标题|台词|原话|写下来|抄下|记录下来|"
     r"我(?:(?:想|要)?自己(?:正在?|在)?|(?:才|正|刚刚?|已经?|刚才)在?(?:自己)?|在)(?:读|查|确认|核实|看|念|问)|"
@@ -519,17 +520,14 @@ def _signed(spec):
     return None
 
 
-def current_reading(text, proposal=None) -> tuple[str, tuple[str, ...]] | None:
-    """完整原句优先，模型只可提示原话，指标、顺序、口径和数值均由读数器复核。"""
-    if not isinstance(text, str) or not 4 <= len(text) <= 100:
-        return None
-    if proposal is not None and getattr(proposal, "source", None) != text:
-        return None
+def _single_request(text):
+    """复用已有完整读数和封闭口语问法。明确给出单位、身份或阈值时保留限定。"""
     direct = _signed(_scope(_request(_clean(text)))) or _signed(_spoken(text))
     request = phrase(text)
     # 同一字段的限定不能丢失。内置硬盘与逻辑卷、系统健康状态与最大容量分别取证。
     if direct and not (request and direct[1] == (request[0],) and
-                       request[1] in {"查一下本机内置硬盘总容量", "查一下本机电池健康状态正常吗"}):
+                       (request[1] in {"查一下本机内置硬盘总容量", "查一下本机电池健康状态正常吗"}
+                        or "总容量按" in request[1] or "次数是否达到" in request[1])):
         return direct
     # 口语的现场背景只负责限定同类问题。原有整句验证器须独立认出完全相同的只读字段。
     if request:
@@ -537,3 +535,47 @@ def current_reading(text, proposal=None) -> tuple[str, tuple[str, ...]] | None:
         if read_fields(question) == (field,):
             return question, (field,)
     return None
+
+
+_COORDINATE = re.compile(r"、|和|以?及|与|顺便(?:再)?(?:查|报|说|确认|看|读)?(?:一?下)?|"
+                         r"(?<=[吗没呢呀啊])[?,。](?!顺便|还有)|还有(?=内存|cpu|系统|电池|低电量|蓝牙|wifi|无线|硬盘|磁盘|启动盘)")
+_ATTRIBUTE = re.compile(
+    r"^(?:现在|当前|目前)?(?:本机|内存|物理内存|交换|swap|cpu|芯片|处理器|系统|macos|蓝牙|wi-?fi|无线|"
+    r"低电量|电池|电量|内屏|内置|内建|外接|外置|默认|输出音量|音量|静音|启动盘|数据盘|硬盘|磁盘|"
+    r"时钟|日期|时间|时区|开机|屏幕亮度)")
+
+
+def _coordinated(text):
+    """两个不同指标可共用同一个本机主语，不共享阈值、单位、条件或进程读取许可。"""
+    key = unicodedata.normalize("NFKC", text).casefold()
+    if re.search(r"[\x00-\x1f\x7f]", key) or _SCOPE_RISK.search(key) or _UNDIRECTED.search(key):
+        return None
+    chunks = _COORDINATE.split(key)
+    if len(chunks) != 2 or not all(chunks) or not _HOST_NAME.search(chunks[0]):
+        return None
+    if shared := shared_phrase(key):
+        left, right = shared
+    else:
+        first, second = (part.strip(" ,") for part in chunks)
+        if not _ATTRIBUTE.match(second) or not re.search(r"查|报|看|核实|读|念|确认|告诉我|几|多少|哪|什么|是否|吗|没有", key):
+            return None
+        left = _single_request(first) or _single_request("查一下" + first)
+        right = _single_request(second) or _single_request("查一下本机" + second)
+    if not left or not right or len(left[1]) != 1 or len(right[1]) != 1:
+        return None
+    fields = left[1] + right[1]
+    if fields[0] == fields[1] or PROCESS_FIELDS.intersection(fields):
+        return None
+    question = left[0] + "和" + right[0]
+    if read_fields(question) == fields and tuple(reading_clauses(question)) == fields:
+        return question, fields
+    return None
+
+
+def current_reading(text, proposal=None) -> tuple[str, tuple[str, ...]] | None:
+    """完整原句优先，模型只可提示原话，指标、顺序、口径和数值均由读数器复核。"""
+    if not isinstance(text, str) or not 4 <= len(text) <= 100:
+        return None
+    if proposal is not None and getattr(proposal, "source", None) != text:
+        return None
+    return _single_request(text) or _coordinated(text)

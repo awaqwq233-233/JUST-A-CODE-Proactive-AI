@@ -129,9 +129,9 @@ def corrected_query(text):
             or incomplete_transcript(text) or re.search(r"[“”‘’「」『』\x22\x60<>]", text)):
         return (), ""
     from src.tools.phone_readings import corrected_read_fields
-    from src.tools.phone_weather import spoken_weather_override
+    from src.tools.phone_weather import requested_forecast, spoken_weather_override
     fields = corrected_read_fields(text)
-    forecast = spoken_weather_override(text)
+    forecast = spoken_weather_override(text) or requested_forecast(text)
     if bool(fields) == bool(forecast):
         return (), ""
     return fields, forecast

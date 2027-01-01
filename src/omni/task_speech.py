@@ -2,6 +2,7 @@
 
 from collections import Counter, deque
 from dataclasses import dataclass, field, replace
+from hashlib import sha256
 import re
 import threading
 import time
@@ -94,6 +95,7 @@ class SpeechJob:
     pcm: list = field(default_factory=list)
     remaining_lines: tuple[str, ...] = ()
     phone_receipt: bool = False
+    report_literal: bool = False
     sample_limit: int = 26 * 24000
     buffered: int = 0
     group_start: int = 0
@@ -211,7 +213,7 @@ class TaskSpeechQueue:
                 return False
             purpose = "greeting" if identifier.startswith("greet:") else "visual"
             remaining_lines = ()
-            receipt = long_count = conversation = False
+            receipt = long_count = conversation = report_literal = False
             if isinstance(guard, PhoneGuard):
                 guard.protect(seconds=12, visual=purpose == "visual")
                 if guard.topic == "count":
@@ -245,13 +247,17 @@ class TaskSpeechQueue:
                 elif (re.fullmatch(r"visual:[0-9]+:(?:task|report)", identifier)
                       or guard.product_speech and guard.product_speech == caption and handoff):
                     # 仅处理本机工具的朗读副本。保留原会话、原打断标记和一次整句交付。
-                    from .phone_spoken import local_parts
+                    from .phone_spoken import _literal, local_parts
                     groups = local_parts(caption)
+                    claim = guard.report_claim
+                    # 任务原文必须相同，数字、日期等读法也须等于逐段核验的全部字面，长句占位提示不可复用。
+                    if claim and sha256(caption.encode("utf-8")).digest() == claim.local_digest:
+                        report_literal = "".join(groups) == _literal(caption)
                     caption, remaining_lines = groups[0], groups[1:]
                     receipt = True
             job = SpeechJob(identifier, self.pipeline.generation, caption, self.clock() + 12,
                             purpose=purpose, cancellation=guard, remaining_lines=remaining_lines, phone_receipt=receipt,
-                            conversation=conversation)
+                            conversation=conversation, report_literal=report_literal)
             if long_count:
                 # 每组必须在九秒的复听窗口内通过。重试仍复用当前组的预算。
                 job.long_count = True

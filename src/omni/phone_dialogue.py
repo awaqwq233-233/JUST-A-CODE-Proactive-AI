@@ -891,6 +891,7 @@ class PhoneGuard(threading.Event):
         self.work_plan = None
         self.receipt_only = self.manual = False
         self.report_claim = self.report_authorized = None
+        self.report_proof = self.preceding_report = self.report_repeat = self.report_session = self.report_check = None
         self.view_question = self.verified_view = False
         self.visual_parts = ()
         self.review_layout = ""

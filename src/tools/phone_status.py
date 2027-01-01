@@ -10,7 +10,8 @@ import subprocess
 
 from .phone_measures import CPU_PAIR_CLAUSE, ZONE_CLAUSE, clock_rule, scoped_reading, uptime_wording
 from .phone_readings import (
-    DEVICE_FIELDS, PROCESS_FIELDS, disk_amount, disk_rate, disk_requirement, percentage_limit, read_fields, reading_clauses,
+    DEVICE_FIELDS, PROCESS_FIELDS, SCALAR_FIELDS, disk_amount, disk_rate, disk_requirement, percentage_limit, read_fields,
+    reading_clauses,
 )
 from .system_info import get_system_info
 
@@ -23,6 +24,8 @@ _TOTAL_DISK = re.compile(r"总容量|总空间|总量|总共|一共|合计|(?:�
 _BATTERY = re.compile(r"电池电量：(\d{1,3})%(?:（(放电中|已接入电源，未充电|已接入电源|充电中)）)?")
 _SUPPLY = re.compile(r"电源|充电器|供电")
 _DURATION = re.compile(r"多久|多长时间|几个?小时|多少(?:个?小时|分钟)")
+_UNITS = re.compile(r"查一下本机(?:系统|数据)盘总容量按(gb|gib)", re.I)
+_CYCLES = re.compile(r"电池循环次数是否达到([1-9][0-9]{0,4})次$")
 _PAGES = re.compile(
     r"^内存：(?:活跃与有线页合计约 \d{1,6}\.\d GiB / )?共 (\d{1,6}\.\d) GiB(?:（不含压缩等类别，macOS）)?"
     r"，估算可用约 (\d{1,6}\.\d{1,3}) ([GM])iB，其中空闲约 (\d{1,6}\.\d{1,3}) ([GM])iB$", re.M)
@@ -392,6 +395,11 @@ def _disk_answer(question, bound=None):
     if reading.status != "completed" or not values:
         return reading
     total, used, free = values
+    if units := _UNITS.fullmatch(question):
+        label = "GB" if units[1].lower() == "gb" else "GiB"
+        scale = 1000 ** 3 if label == "GB" else 1024 ** 3
+        amount = f"约{total / scale:.2f}" if total >= scale / 100 else "不到0.01"
+        return Reading(f"{title}总容量{amount}{label}。", f"磁盘总字节数 {total}", "completed")
     if internal:
         return Reading(f"系统数据卷总容量{_spoken_size(total / 1024**3)}，无法据此核实全部内置硬盘的物理容量。",
                        f"磁盘总字节数 {total}", "partial")
@@ -475,6 +483,16 @@ def _evidence(field, raw, answer, supply):
     return answer
 
 
+def _checked_cycles(reading, limit):
+    """仅对同一次完整循环计数与用户原定阈值作整数比较，不从电池容量推算次数。"""
+    match = re.fullmatch(r"电池循环次数 ([0-9]{1,5})", reading.evidence)
+    if reading.status != "completed" or not match:
+        return Reading("无法核对电池循环次数和指定次数的关系。", "", "no_answer")
+    count = int(match[1])
+    relation = "已超过" if count > limit else "刚好达到" if count == limit else "还不到"
+    return Reading(f"内置电池已循环{count}次，{relation}{limit}次。", reading.evidence, "completed")
+
+
 def read_status(field, question="", *, local_process=False):
     """按字段读取当前主机，仅缺项时说明缺了哪项，不把局部失败扩大为整句失败。"""
     request = scoped_reading((field,), question, require_match=True)
@@ -482,6 +500,12 @@ def read_status(field, question="", *, local_process=False):
         question = request.clause(field)
     if field in DEVICE_FIELDS:
         from .phone_device import read_device
+        if field in SCALAR_FIELDS and platform.system() == "Darwin" and read_fields(question) != (field,):
+            return Reading("请单独确认要查的本机状态。", "", "no_answer")
+        if field == "battery_cycles" and (match := _CYCLES.search(question)):
+            if read_fields(question) != (field,):
+                return Reading("请单独确认电池循环次数。", "", "no_answer")
+            return _checked_cycles(read_device(field), int(match[1]))
         # 整句签出的原始问法也可能直接到这里。明确问健康状态时读枚举，容量和百分比仍读原数值。
         if (field == "battery_health" and re.search(r"正常|健康(?:状态|状况|情况|度?好(?:吗|不好))", question)
                 and not re.search(r"最大容量|几成|多少|百分之", question)):
@@ -571,12 +595,102 @@ def _pair_answer(request, values):
     return "，".join(parts) + "。"
 
 
+_SIZE_UNIT = re.compile(r"(?<![a-z])([mgt](?:ib|b)?|吉|兆)(?![a-z])", re.I)
+_KEEP_DETAILS = re.compile(r"完整|详细|明细|全部|分别列|额外|同时|一并|变化|相比|差多少")
+_TOTAL_AND_FREE = re.compile(
+    r"(?:总容量|总量|总空间|一共|总共).{0,8}(?:可用|剩余|还剩|空闲)|"
+    r"(?:可用|剩余|还剩|空闲).{0,8}(?:总容量|总量|总空间|一共|总共)")
+_MEMORY_SIZE = re.compile(
+    r"内存(?:条)?(?:的|是|有|配了|装了|大概|一共|总共|共有|实际|物理)*"
+    r"(?:总量|总容量|容量|多大|多少|几[吉gG])|(?:总共|一共|多少|几)(?:有|装了|配了)?(?:[吉gG][bB]?)?内存")
+
+
+def _brief_size(gib, unit, *, volume=False):
+    """沿用 G 的二进制口径。明确指定单位时按其基数换算，极小正值不能报零。"""
+    if unit and (unit.lower() not in {"g", "吉"} or gib < 1):
+        scale, label = disk_amount(1, unit.lower())
+        amount = gib * 1024**3 / scale
+        value = "不到0.01" if 0 < amount < .01 else f"约{amount:.2f}"
+        return value + label[1:]
+    value = _spoken_size(gib)
+    return value.replace(".0G", "G") if volume else value
+
+
+def _brief_memory(clause, pages, unit, fields):
+    """内存的空闲、可用、含缓存占用分别取证。跨项比较时保留用量和占比两种口径。"""
+    total, available, free = pages
+    if _RATE.search(clause) or "占用情况" in clause:
+        rate = _checked_percent((total - free) * 100 / total, None, 1)
+        if "占用情况" in clause and (unit or len(fields) == 1 or "cpu" in fields):
+            amount = _brief_size(total - free, unit)
+            return f"内存已占用{amount}，约占{rate}，含缓存。"
+        return f"内存占用约{rate}，含缓存。"
+    if _USED.search(clause):
+        return "内存已占用" + _brief_size(total - free, unit) + "，含缓存。"
+    if "空闲" in clause:
+        return "内存空闲" + _brief_size(free, unit) + "。"
+    if _AVAILABLE.search(clause):
+        return "内存估算可用" + _brief_size(available, unit) + "。"
+    if clause == "本机内存总量":
+        amount = _brief_size(total, unit) if unit and unit.lower() not in {"g", "吉"} else f"{total:g}G"
+        return f"物理内存共{amount}。"
+    return ""
+
+
+def _brief_answer(field, question, reading, fields, original):
+    """只精简已核对、无阈值的独立字段，原证据、缺项和指定条件均按原读数保留。"""
+    if (not question or reading.status != "completed" or field not in {"battery", "memory", "disk"}
+            or _KEEP_DETAILS.search(original)):
+        return reading.answer
+    spec = scoped_reading((field,), question)
+    if spec and (spec.bound or spec.unit):
+        return reading.answer
+    clause = spec.clause(field) if spec else question
+    if percentage_limit(clause)[1] is not None or re.search(r"是否|够不够|比较|至少|超过|低于|小于|大于|达到|不够", clause):
+        return reading.answer
+    if field == "battery":
+        # 只问百分比时不朗读接电状态。用户另外问了供电、充电或续航时仍保留所有限定。
+        match = _BATTERY.fullmatch(reading.evidence)
+        if (match and int(match[1]) <= 100 and re.search("电量|多少电|几成电", clause)
+                and not re.search(r"供电|电源|插电|接电|充电|充满|续航|(?:电量|电池)的?(?:状态|情况)", original)):
+            return f"电量百分之{int(match[1])}。"
+        return reading.answer
+    if _TOTAL_AND_FREE.search(original):
+        return reading.answer
+    # 规范问法有时已去除单位。只有一项容量时才能从整句恢复，不能把磁盘单位套在内存上。
+    units = _SIZE_UNIT.findall(question)
+    if not units and _SIZE_UNIT.search(original):
+        if {"disk", "memory"} <= set(fields):
+            return reading.answer
+        units = _SIZE_UNIT.findall(original)
+    if len(units) > 1:
+        return reading.answer
+    unit = units[0] if units else ""
+    if field == "memory" and (pages := _memory_estimate(reading.evidence)):
+        # 泛问也会被规范成总量。这时保留当前可用量，不能用另一项的容量词省掉它。
+        if clause == "本机内存总量" and not _MEMORY_SIZE.search(original):
+            return reading.answer
+        return _brief_memory(clause, pages, unit, fields) or reading.answer
+    if field == "disk" and (sizes := _disk_values(reading.evidence)):
+        if (disk_requirement(clause) or disk_rate(clause) or _TOTAL_DISK.search(clause)
+                or "内置" in clause or "物理" in clause):
+            return reading.answer
+        used, available = bool(_USED.search(clause)), bool(_AVAILABLE.search(clause))
+        if used != available:
+            amount = _brief_size(sizes[1 if used else 2] / 1024**3, unit, volume=True)
+            title = "系统数据卷" if _STARTUP.search(clause) else "本机数据盘"
+            return title + ("已用" if used else "可用") + amount + "。"
+    return reading.answer
+
+
 def read_requested(fields, question="", *, local_process=False):
     """按提问次序汇总最多三项独立读数，局部失败不吞掉其他答复，拒绝未知或重复字段。"""
     if len(fields) == 1:
         if fields[0] in PROCESS_FIELDS:
             return read_status(fields[0], question, local_process=local_process)
-        return read_status(fields[0], question)
+        value = read_status(fields[0], question)
+        answer = _brief_answer(fields[0], question, value, fields, question)
+        return Reading(answer, value.evidence, value.status)
     choices = {"cpu", "memory", "time", "battery", "disk", "boot"} | (DEVICE_FIELDS - PROCESS_FIELDS)
     if not 2 <= len(fields) <= 3 or len(set(fields)) != len(fields) or not set(fields) <= choices:
         raise ValueError("无法识别所需的系统读数")
@@ -589,4 +703,6 @@ def read_requested(fields, question="", *, local_process=False):
     states = {v.status for v in values}
     status = values[0].status if len(states) == 1 else "partial"
     paired = _pair_answer(request, values) if status == "completed" else ""
-    return Reading(paired or "".join(v.answer for v in values), "\n".join(v.evidence for v in values), status)
+    answer = paired or "".join(_brief_answer(name, parts.get(name, ""), value, fields, question)
+                               for name, value in zip(fields, values))
+    return Reading(answer, "\n".join(v.evidence for v in values), status)

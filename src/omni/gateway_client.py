@@ -145,6 +145,21 @@ class GatewayClient(VoiceClient):
         if (self._stop.is_set() or guard.is_set() or self._pipeline.response_guard is not guard
                 or guard.submitted):
             return False
+        if getattr(getattr(guard, "report_claim", None), "predecessor", None) is not None:
+            pcm = self._pipeline.take_unheard_report(guard, text)
+            if pcm is not None:
+                self._deliver_output("audio", pcm, devices, guard, complete=True)
+                guard.generating = False
+                self.count(phone_work_query_reused=1)
+                return True
+        if getattr(guard, "report_repeat", None) is not None:
+            from .phone_report_audio import replay_report
+            pcm = replay_report(devices, guard, text, cloud=False)
+            if pcm is not None:
+                self._deliver_output("audio", pcm, devices, guard, complete=True)
+                guard.generating = False
+                self.count(phone_work_repeat_reused=1)
+                return True
         if text in WORK_NOTICES and self._native is not None:
             pcm = self._native.lookup(text)
             if pcm is not None:
@@ -1103,6 +1118,10 @@ class GatewayClient(VoiceClient):
                     if job:
                         samples = np.concatenate(job.pcm) if job.pcm else None
                         if samples is not None:
+                            if (getattr(job, "report_literal", False) and job.phone_receipt and not job.streamed
+                                    and not job.remaining_lines and job.buffered == len(samples)):
+                                from .phone_report_audio import seal_report
+                                seal_report(job.cancellation, samples)
                             self._deliver_output("audio", samples, devices, job.cancellation, complete=True)
                         if self.phone_usb:
                             if (getattr(job, "streamed", 0) and not job.remaining_lines

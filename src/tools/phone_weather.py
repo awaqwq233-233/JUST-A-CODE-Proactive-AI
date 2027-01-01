@@ -639,6 +639,43 @@ def weather_request(text: str) -> tuple[str, ...] | None:
     return ("weather_city",) if request.place in _NEAR else ("web", request.query)
 
 
+_ASK_AGAIN = re.compile(
+    r"^\s*(?:我(?:妈妈?|爸爸?|姐姐?|妹妹?|哥哥?|弟弟?|家人|同事|朋友)|家里人|同事|朋友)"
+    r"(?:刚才|刚刚)?(?:问我?|想知道)\s*[,，]?\s*"
+    r"(?P<question>[\u4e00-\u9fff0-9A-Za-z .:：-]{4,45}?)\s*[,，?？。]?\s*"
+    r"(?:现在)?(?:麻烦|请)?你(?:帮我|替我|给我)(?:查一?下|看一?下|查一?查|看一?看)(?:预报|天气预报)?(?:吧|好吗|吗|呀|啊)?[?？。!]?\s*$"
+)
+
+
+def requested_forecast(text: str) -> str:
+    """转述须另有明确指向助手的代查请求，只签出一个已知地点的规范天气问句。"""
+    if not isinstance(text, str) or not 12 <= len(text) <= 88 or "你" not in text:
+        return ""
+    match = _ASK_AGAIN.fullmatch(text)
+    if not match:
+        return ""
+    raw = match["question"].strip()
+    if re.search(r"你|我|[他她它]|别|不要|不用|不想|取消|撤[回销]|算了|再说|传|发给|搜|查|帮|念|问|说|写|记录|报告|提醒|手机|电脑", raw):
+        return ""
+    candidate = _parse(raw)
+    if (not candidate or candidate.place in _NEAR or len(_names(candidate.place)) != 1
+            or weather_request(candidate.query) != ("web", candidate.query)
+            or weather_place(candidate.query) != candidate.place):
+        return ""
+    return candidate.query
+
+
+def weather_purpose_query(text: str) -> str:
+    """只分开天气疑问尾词“不”和第一人称目的“想”。原句、独立问句、签发串必须各自签出同一范围。"""
+    if not isinstance(text, str) or not 8 <= len(text) <= 88:
+        return ""
+    raw = phone_weather_current._literal(text).strip(" ,。!?")
+    if not (question := phone_weather_current.flexible.purpose_question(raw)):
+        return ""
+    query = current_weather(text)
+    return query if query and current_weather(question) == query and weather_request(question) == ("web", query) else ""
+
+
 def clarify_weather_conditions(text: str) -> str:
     """未签发天气请求时，在普通搜索和看图前检查能否本地澄清。不会推测地点或启动查询。"""
     prompt = phone_weather_current.local_prompt(text)

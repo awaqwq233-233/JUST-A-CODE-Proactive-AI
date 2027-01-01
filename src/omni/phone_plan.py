@@ -504,6 +504,11 @@ def plan_turn(text, prior=""):
         if (query := spoken_weather_suggestion(original, hint)) and query != text:
             return plan_turn(query)
     if _NEGATIVE.search(intent_key):
+        # “出太阳不，想晒会儿背”在无标点转写中会连成“不想”。只重放完整语法签出的同一条预报。
+        if "不想" in intent_key:
+            from src.tools.phone_weather import weather_purpose_query
+            if (forecast := weather_purpose_query(text)) and forecast != text:
+                return plan_turn(forecast)
         if (narrow := re.fullmatch(r"(?:手机|手表|平板)(?:先)?不管((?:我的|我这台|这台)?(?:电脑|笔记本|mac|本机).+)", key)):
             if fields := read_fields(narrow[1]):
                 return Plan("system", text, fields)
