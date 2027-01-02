@@ -19,8 +19,8 @@ class Term:
 
 # 只对应单一语义。先识别最长术语，避免把“外接电源”拆成设备或把“机子”当成另一个主语。
 _EQUIVALENT = {
-    "单位用": "换算成 都换算成 统一换成", "从": "自打 打从 自从", "到现在": "到今天 到此刻 到目前为止 至今",
-    "开机": "开起来 运行起来 开始运行", "上次": "上回 最近一次 那会儿", "小时": "钟头",
+    "单位用": "换算成 都换算成 统一换成 换成 折算成", "从": "自打 打从 自从", "到现在": "到今天 到此刻 到目前为止 至今",
+    "开机": "开起来 运行起来 开始运行 连续跑了 运行时间", "上次": "上回 最近一次 那会儿", "小时": "钟头",
     "已用": "吃 吃了 存满 吃掉 用去 耗掉 用出去 花掉 花了 消耗掉", "使用率": "繁忙程度 忙碌程度 已用百分数",
     "空闲": "闲着 空闲的", "可用": "还能用 还能匀出 还能拨出 还可以用 能用的 可以用 余下的 能存 还能存 还能放",
     "总量": "整块 总共装了 总共装", "占": "占到 能占", "超过": "超", "达到": "用到 够到 达到了",
@@ -31,13 +31,13 @@ _EQUIVALENT = {
     "物理核心": "物理核 物理内核", "循环次数": "循环数 累计循环 电池循环", "连接着": "连着网 联着 已经连上 连好了",
     "开着没": "开的 开着的 关着的 关的", "还是": "或者", "在": "调在",
     "和": "同 以及 顺带 接着说说 另外再", "哪个": "哪项 哪一个", "几个": "能数出几个 几颗 几回",
-    "多少": "多少个 多大个 多高了", "多久": "多少时间 多久了 多久啦", "高": "高点 更高些",
+    "多少": "多少个 多大个 多高了", "多久": "多少时间 多久了 多久啦", "高": "高点 更高些 更大 比较大 大一些",
     "怎么样": "啥状态 啥颜色", "显示": "设的 识别出 检测到", "外接显示器": "外接屏幕 外接屏",
 }
 _ALIASES = {alias: name for name, aliases in _EQUIVALENT.items() for alias in aliases.split()}
 # 这些词没有提问、许可、指标或数值语义。不得忽略未列明文字。
 _FILL = set((
-    "这边 这儿 我这儿 这里 我这里 我这边 现在就是 就是 那个 哎 嗯 你替我 您 您好 劳烦 按照 照 来着 "
+    "这一刻 此时此刻 这边 这儿 我这儿 这里 我这里 我这边 现在就是 就是 那个 哎 嗯 你替我 您 您好 劳烦 按照 照 来着 "
     "快 差 那部分 这部分 的地方 相比 同时 记录的 数据 所装 指的是 它 它的 跟你对话的 真 "
     "我就 我只 就想 我得 我指的是 眼下 现下 这么 那么 大概的量 实际数 "
     "点儿 来 折合 加起来 算起来 算起 手上 手里 手边 分开念 各自 两个数字 一声 "
@@ -70,10 +70,20 @@ def words(lexicon):
 
 def surface(text):
     """去停顿前先查数字边界。手表快慢仅作对表缘由，不准把别的设备作为查询对象。"""
-    key = unicodedata.normalize("NFKC", text).lower()
+    key = unicodedata.normalize("NFKC", text).lower().replace("苹果本", "苹果电脑")
     if not _SOURCE.search(key) or re.search(r"[\d零一二两三四五六七八九十百][\s,。;、!?]+[\d零一二两三四五六七八九十百]", key):
         return "", False
     key = _MARKS.sub("", key).replace("机子", "机器")
+    key = re.sub(r"(?<=mac)电脑", "", key)
+    key = re.sub(r"(电脑|本机|mac)那(?=内存|硬盘|磁盘|数据盘)", r"\1的", key)
+    key = re.sub(r"(?<=开机)那天(?=几月|几号|是几)", "的", key)
+    key = re.sub(r"(?<=还剩)几格(?!电)", "几格电", key)
+    key = re.sub(r"(?<=日期)还有(?=(?:当前|现在|系统)?时间)", "和", key)
+    key = re.sub(r"(?<=几点了)按它的(?:系统)?时间(?:说|报|念)$", "", key)
+    # 一整小时与一小时同义。只去掉紧邻单位的“整”，不把间断数字拼接成数量。
+    key = re.sub(r"(?<=[零一二两三四五六七八九十0-9个])整(?=小时|分钟|天)", "", key)
+    key = re.sub(r"半夜(?:(?:十二|12|零|0)点(?:整|钟)?)?(?=还|有|差|[吗没呢]|$)", "午夜", key)
+    key = re.sub(r"(?<=过了)整点(?=(?:几|多少)分钟)", "本小时", key)
     clock = False
     for reason in (_WATCH, _SITUATION):
         for m in reason.finditer(key):
@@ -161,6 +171,7 @@ def bind(key, terms, ask):
     """同一指标的别名依原文先后组合，只有明确共用谓词时才允许两项读数共用一个条件。"""
     pairs = list(_condition(key, terms))
     if not pairs or not (ask.search(key) or ("ask", "看看") in pairs
+                         or any(k == "value" for k, _ in pairs) and ("yes", "没") in pairs
                          or key.endswith("不") and any(k == "value" for k, w in pairs)):
         return ()
     roles, labels = zip(*pairs)
@@ -186,6 +197,9 @@ def bind(key, terms, ask):
         pos = [i for i, (k, w) in enumerate(pairs) if k in {"cpu", "memory"}]
         if len(pos) == 2 and pos[1] == pos[0] + 1:
             pairs.insert(pos[1], ("join", "和"))
+    # “现在几成了，我这台电脑的”可后置唯一所属主机；不消费其他词尾。
+    if roles[-2:] == ("host", "soft") and labels[-1] == "的" and roles.count("host") == 1:
+        pairs.pop()
     if labels[-1] == "说" and len(pairs) > 2 and labels[-2] == "跟我":
         pairs[-1] = ("ask", "说一下")
     if "units" in tags:

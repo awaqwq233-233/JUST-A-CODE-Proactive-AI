@@ -120,7 +120,7 @@ def _uv_level(value):
                 if rounded < limit)
 
 
-def _metric(field, samples):
+def _metric(field, samples, *, destination=False):
     """体感与气温分开；百分数取范围，紫外线取峰值，风向按来向划分八个方位。"""
     from .phone_weather import _temperature
 
@@ -145,8 +145,10 @@ def _metric(field, samples):
         direction, count = Counter(directions).most_common(1)[0]
         if count * 2 <= len(directions):
             return "预报风向多变"
-        name = ("北", "东北", "东", "东南", "南", "西南", "西", "西北")[direction]
-        return ("主要刮" if len(directions) > 1 else "刮") + name + "风"
+        # 预报报的是风的来向。说“往哪边吹”时也报出对面的去向，不把东风说成吹向东。
+        compass = ("北", "东北", "东", "东南", "南", "西南", "西", "西北")
+        label = ("主要刮" if len(directions) > 1 else "刮") + compass[direction] + "风"
+        return label + ("，往" + compass[(direction + 4) % 8] + "吹" if destination else "")
     amount = f"{round(low)}%" if round(low) == round(high) else f"{round(low)}%到{round(high)}%"
     return ("云量约" if field == "cloud_cover" else "相对湿度约") + amount
 
@@ -329,7 +331,7 @@ def detail_answer(request, reports):
     parts = []
     for report in reports:
         if field:
-            detail = _metric(field, report.samples)
+            detail = _metric(field, report.samples, destination=True)
             if not detail:
                 label = {"apparent_temperature": "体感温度", "uv_index": "紫外线指数", "visibility": "能见度",
                          "relative_humidity_2m": "湿度", "wind_direction_10m": "风向", "cloud_cover": "云量"}[field]

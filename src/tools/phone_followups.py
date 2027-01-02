@@ -156,6 +156,10 @@ def status_context(fields, text, sample, now):
         question, sample = "查一下本机内置硬盘总容量", None
     if field == "battery_health" and "正常" in text:
         question, sample = "查一下本机电池健康状态正常吗", None
+    from .phone_quantity import detail_field
+    if text.startswith("查一下本机") and detail_field(text.removeprefix("查一下本机")) == field:
+        # 只保留复核过的封闭口径，下次“现在呢”不能把一项换成另一项或改变单位。
+        question = text
     return Recent(now + 45, question, field=field, sample=sample) if question else None
 
 

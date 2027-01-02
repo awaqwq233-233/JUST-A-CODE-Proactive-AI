@@ -268,6 +268,9 @@ def _limit(keys, words, field):
         op = "低于" if words[at + 1] in {"小不小", "少吗", "低吗"} else "超过"
     elif at and words[at - 1] in {"有", "还有", "有没有", "还有没有"} and set(keys) & {"yes", "end"}:
         op = "达到"
+    elif (at and field == "battery" and words[at - 1] in {"剩", "还剩", "剩下", "还剩下"}
+          and unit == "%" and set(keys) & {"yes", "end"}):
+        op = "达到"
     elif field == "boot" and "boot" in keys[:at] and set(words) & {"已经", "已"} and set(keys) & {"yes", "end"}:
         op = "达到"
     else:
@@ -525,9 +528,11 @@ def _single_request(text):
     direct = _signed(_scope(_request(_clean(text)))) or _signed(_spoken(text))
     request = phrase(text)
     # 同一字段的限定不能丢失。内置硬盘与逻辑卷、系统健康状态与最大容量分别取证。
+    from .phone_quantity import detail_field
     if direct and not (request and direct[1] == (request[0],) and
                        (request[1] in {"查一下本机内置硬盘总容量", "查一下本机电池健康状态正常吗"}
-                        or "总容量按" in request[1] or "次数是否达到" in request[1])):
+                        or detail_field(request[1].removeprefix("查一下本机")) or "总容量按" in request[1]
+                        or "次数是否达到" in request[1])):
         return direct
     # 口语的现场背景只负责限定同类问题。原有整句验证器须独立认出完全相同的只读字段。
     if request:

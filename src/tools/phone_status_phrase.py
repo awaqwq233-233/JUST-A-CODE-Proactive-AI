@@ -14,14 +14,14 @@ _HOST_FIRST = re.compile(rf"{_HOST}(?:这边|上面?|里面?)?的?")
 _HOST_LAST = re.compile(rf"(?:我?(?:说的是|指的是)|就看|就查|用的是|按){_HOST}(?:的(?:状态|信息|读数|数据))?$")
 _NOW = r"(?:现在|目前|眼下|此刻|当前|这会儿?|这时候|当下|此时|今天)"
 _ASK = (r"看看|查查|瞧瞧|瞅瞅|瞄瞄|读读|说说|我?想(?:知道|确认|核实|了解|听听|看|查|问)(?:一?下)?|"
-        r"(?:查看|检查|播报|告诉我|确认|核对|核实|核|说|查|看|瞅|瞧|瞄|念|报|读)(?:出来|一?下|一眼|一声|给我听听?)?")
+        r"(?:查看|检查|播报|告诉我|确认|核对|核实|核|说|查|看|瞅|瞧|瞄|念|报|读)(?:出来|一?下|一?眼|一声|给我听听?|个(?=这|我|本机|电脑|mac))?")
 _PREFIX = re.compile(rf"(?P<ask>{_ASK})|"
                      rf"(?P<polite>请问|请你?|你?(?:能不能|可不可以|能否|可以|能(?!用))|你?帮我|帮忙|替我|给我|麻烦你?|"
                      rf"劳驾|直接|先|还是(?=查|看|报|核实)|你给(?=报|说|查|读)|你|嗯|哎|诶|按|从|{_NOW}的?)")
 _TAIL = re.compile(r"(?:哈|呢|啊|呀|吧|啦|呗|嘛|谢谢|就行|就好|即可|来着)$")
 _REPORT = re.compile(r"(?:你|请你?|麻烦你?)?(?:能不能|能否|可以|能)?(?:帮我|替我|给我)?(?:确认|核对|核实|查|看|报|说|念|读|告诉我)"
                      r"(?:一?下|出来|一声|到)?(?:给我听听?|给我)?(?:吗|么)?$")
-_INQUIRY = re.compile(r"哪|谁|什么|啥|几|多少|多大|多高|如何|怎么样|是否|是不是|有没|开没开|够不够|是开是关|正常不正常|"
+_INQUIRY = re.compile(r"哪|谁|什么|啥|几|多少|多大|多久|多长时间|多高|如何|怎么样|是否|是不是|有没|开没开|够不够|是开是关|正常不正常|"
                        r"还是|[吗么没呢]$|了没有$")
 _SCOPE = re.compile(r"^[a-z0-9\u4e00-\u9fff\s，,。？！?!；;\-]+$")
 _SCHEDULE = re.compile(r"设定|定时|提醒|每隔|下次|回头|以后|下周|明天|明早|昨天|昨晚|再帮我|然后")
@@ -305,15 +305,25 @@ def _quantity(body):
 
 def phrase(text):
     """产生一项固定字段和规范问法；调用方还须使用 read_fields 重新验证整句。"""
-    if not (key := _clean(text)):
+    if not isinstance(text, str) or not 4 <= len(text) <= 100 or re.search(r"[\s，,？?。！!]不[。\s？?！!]*$", text):
+        return None
+    # 日期选项必须紧跟启动事件，不能忽略其他“昨天”“明天”条件。
+    surface = re.sub(r"((?:上次|上回|最近一次)(?:开机|重启|启动))是?在?今天还是昨天(?:还是更早)?(?=[吗呢啊呀？?。]*$)",
+                     r"\1距今天数", text)
+    if not (key := _clean(surface)):
         return None
     if _HEALTH.fullmatch(key):
         return "battery_health", "查一下本机电池最大容量"
     if not (parsed := _framed(key)):
         return None
     body, allowed = parsed
+    from .phone_quantity import qualified
+    if re.fullmatch(r"(?:系统)?(?:上次|上回|最近一次)(?:开机|重启|启动)距今天数", body) and allowed is None:
+        return "boot", "查一下本机开机日期距今天数"
     if ((number := _quantity(body)) and (allowed is None or number[0] in allowed)):
         return number[0], "查一下本机" + number[1]
+    if (detail := qualified(body)) and (allowed is None or detail[0] in allowed):
+        return detail[0], "查一下本机" + detail[1]
     for field, clause, pattern in _RULES:
         if (allowed is None or field in allowed) and pattern.fullmatch(body):
             return field, "查一下本机" + clause

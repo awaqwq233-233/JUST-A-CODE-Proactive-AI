@@ -75,24 +75,27 @@ def _compare(slots, readings):
     from .phone_weather import slot_bounds
 
     names = slots.slot.split("和")
-    chance = "概率" in slots.topic
+    chance, wind = "概率" in slots.topic, "风速" in slots.topic
     values, spoken = [], []
     for name in names:
         hours = range(*slot_bounds(name))
         rows = [readings[h] for h in hours if h in readings]
-        if len(rows) != len(hours) or chance and any(r.chance is None for r in rows):
+        if (len(rows) != len(hours) or chance and any(r.chance is None for r in rows)
+                or wind and any(type(r.wind) not in {int, float} or not 0 <= r.wind <= 500 for r in rows)):
             spoken.append(name + "预报不完整")
             continue
-        value = round(max(r.chance for r in rows) if chance else rows[0].temp, 1)
+        value = round(max(r.chance for r in rows) if chance else rows[0].wind if wind else rows[0].temp, 1)
         values.append(value)
-        spoken.append(name + (f"{value:g}%" if chance else _precise_temperature(value)))
-    result = ("逐小时最高降水概率，" if chance else "预报气温，") + "，".join(spoken)
+        spoken.append(name + (f"{value:g}%" if chance else f"每小时{value:g}公里" if wind else _precise_temperature(value)))
+    result = ("逐小时最高降水概率，" if chance else "预报风速，" if wind else "预报气温，") + "，".join(spoken)
     if len(values) != 2 or not slots.topic.endswith(("高", "低")):
         return result
     a, b = values
     if a == b:
         return result + "，两者相同"
     index = int(b > a if slots.topic.endswith("高") else b < a)
+    if wind:
+        return result + "，" + names[index] + ("风小一些" if slots.topic.endswith("低") else "风大一些")
     gap = f"{abs(b - a):g}个百分点" if chance else _precise_temperature(abs(b - a))
     return result + "，" + names[index] + slots.topic[-1] + gap
 
@@ -151,6 +154,8 @@ def _combined(topic, report):
         tail = _wind(report.wind, report.period == "当前预估")
     elif detail == "降水概率":
         tail = f"逐时最高降水概率{report.chance}%" if report.chance is not None else "缺少完整的降水概率"
+    elif detail == "湿度":
+        tail = _metric(extra_field(topic), report.samples) or "缺少完整的相对湿度预报"
     else:
         tail = _metric(extra_field(topic), report.samples) or "缺少完整的体感温度预报"
     return head + "，" + tail
@@ -457,6 +462,9 @@ def measured_answer(slots, reports):
     if slots.calculation == "window":
         from .phone_weather_windows import window_answer
         return window_answer(slots, reports[0])
+    if slots.calculation == "day_average":
+        from .phone_weather_windows import daily_answer
+        return daily_answer(slots, reports)
     if slots.calculation in {"samples", "aggregate"}:
         return _sampled(slots, reports[0])
     if slots.calculation == "difference":

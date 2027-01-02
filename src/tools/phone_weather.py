@@ -160,7 +160,8 @@ _DAY = re.compile(
     rf"{_TWO_DAYS.pattern}|{_ROLLING.pattern}|今明两天|今明天|今天明天|明天后天|大后天|今天|明天|后天|今日|明日|后日|"
     r"此时|现在|当前|此刻|今晚|明晚|今早|明早|"
     r"(?:这|下|本)?(?:周|星期|礼拜)[一二三四五六日天末]|(?:本周|这周|下周)|"
-    r"(?:未来|接下来)(?:\d{1,2}|[一二三四五六七两])天|(?:\d{4}年)?\d{1,2}月\d{1,2}[日号]"
+    r"(?:未来|接下来)(?:\d{1,2}|[一二三四五六七两])天|(?:\d{4}年)?\d{1,2}月\d{1,2}[日号]|"
+    r"(?<![\d月])(?:[12]\d|3[01]|[1-9])号(?!码)"
 )
 _DATE_SPAN = re.compile(rf"({_DAY.pattern})(?:至|到)({_DAY.pattern})")
 _HOURS = {
@@ -440,7 +441,8 @@ def _spoken_forecast(query):
     query = _COMPARE_DAYS.sub(_paired_hours, query)
     query = re.sub(r"有(雨|雪|雾|雷雨|大风)没(?:有)?([呀啊呢]?)$", r"有没有\1\2", query)
     query = re.sub(r"(?:天气|气象)?预报(?:说|显示)?(?=会不会|有没有|是否|会有|会下|下不下|有雨|有雪|有雾)", "", query)
-    query = re.sub(r"(?<![一二三四五六七八九十])(早上|早晨|上午|下午|傍晚|晚上|夜里)?([一二三四五六七八])([二三四五六七八九])点",
+    # “周五六点”中五是星期，六才是时刻。连续时刻必须完整地落在日期之后。
+    query = re.sub(r"(?<!周)(?<!星期)(?<!礼拜)(?<![一二三四五六七八九十])(早上|早晨|上午|下午|傍晚|晚上|夜里)?([一二三四五六七八两])([二三四五六七八九])点",
                    _nearby_hours, query)
     query = re.sub(r"(?:户外|室外)的?(?=(?:气温|温度|体感|相对湿度|湿度|能见度))", "", query)
     query = re.sub(r"(?:户外|室外)(?=有?(?:多少度|几度))", "气温", query)
@@ -838,8 +840,14 @@ def _cities(place):
 
 def _days(when, today):
     """按目标城市的当地日历计算日期，保留跨年、周末和明确指定的年月日。"""
+    if re.fullmatch(r"\d{1,2}号", when):
+        # 语音只给日号时就在已支持的当地十四天内找。不会把二月三十日挪成三月二日。
+        return tuple(d for i in range(14) if (d := today + timedelta(days=i)).day == int(when[:-1]))
     if _TWO_DAYS.fullmatch(when):
-        dates = tuple(_days(day, today)[0] for day in when.split("和"))
+        parts = tuple(_days(day, today) for day in when.split("和"))
+        if len(parts) != 2 or any(len(part) != 1 for part in parts):
+            return ()
+        dates = tuple(part[0] for part in parts)
         return tuple(sorted(dates)) if dates[0] != dates[1] else ()
     if interval := _DATE_SPAN.fullmatch(when):
         starts, ends = _days(interval[1], today), _days(interval[2], today)
@@ -1245,10 +1253,11 @@ def forecast(query: str, should_stop=lambda: False) -> WeatherReply | None:
         # 只读同一城市和当地日期的这一份回执。不能从不同来源拼出两次采样。
         if len(reports) != 1 or jobs != [(reports[0].city, (reports[0].day,))]:
             return forecast_failure()
-    if request.calculation and request.calculation.calculation == "difference":
+    if request.calculation and request.calculation.calculation in {"difference", "day_average"}:
         # 只有同一次查询、同一来源的两个完整预报日才可比较高低温差。
         if (len(reports) != 2 or jobs != [(reports[0].city, tuple(r.day for r in reports))]
-                or any(r.city != reports[0].city or r.period or r.provider != reports[0].provider for r in reports)):
+                or any(r.city != reports[0].city or r.period != request.calculation.window
+                       or r.provider != reports[0].provider for r in reports)):
             return forecast_failure()
     missing = [city.name for city in cities if all(r.city != city for r in reports)]
     answer = _voice(request, reports)

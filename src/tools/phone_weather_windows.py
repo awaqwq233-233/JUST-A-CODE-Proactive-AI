@@ -22,7 +22,9 @@ _TREND = re.compile(r"风(?:力|速)?(?:会不会|会|是不是|是否)?(?:越�
 _FROST = re.compile(
     rf"(?:气温|温度)?{_WHEN}(?:气温|温度)?(?:会|能|开始)?(?:(?:掉到|跌到|降到|降至)(?:零下|零度以下|冰点以下)|(?:跌破|低于)(?:零度|冰点))"
     r"(?:有没有可能一直在零上|还是一直在零上)?吗?")
-_DIFF = re.compile(r"(?:平均)?(?:气温|温度)?(?:会|能|相)?差(?:几度|多少度?)")
+_DIFF = re.compile(r"(?:平均)?(?:气温|温度|温)?(?:会|能|相)?差(?:几度|多少度?|有?多大)")
+_PERIOD_CHANGE = re.compile(r"(?:气温|温度)?(?:会|能)?(?:回暖|降温|变冷|变暖|暖和|冷)(?:一?点)?吗|"
+                            r"(?:气温|温度)?(?:会|能)?(?:低|高)几度|平均气温相差几度")
 _GUST = re.compile(r"(?:最大|最强)?阵风(?:风速|风力)?(?:最高|最大|最强)?(?:有|是|能有|能到|会有|可达|能达到)?(?:几级|多少级|多大|多强|多少)吗?"
                    r"|(?:会有|有|能有)?(?:几级|多大|多少级)阵风吗?")
 _COLD = re.compile(r"(?:户外|体感)?(?:会|会不会|是否)?冻手吗?")
@@ -30,16 +32,32 @@ _TEE = re.compile(r"(?:热不热|冷不冷|多热)?(?:能|适合|可不可以|�
 _RULES = (
     (_SUN, "阴天还是会放晴"), (_PEAK, "几点降水概率最高"), (_FROST, "几点气温降到零下"),
     (_GUST, "阵风几级"), (_COLD, "体感会冻手吗"), (_TEE, "能穿短袖吗"),
+    (re.compile("要戴围巾吗"), "要戴围巾吗"), (re.compile("紫外线需要遮阳吗"), "紫外线需要遮阳吗"),
 )
+
+
+def daily_request(field, dates, parts, place):
+    """两天同一时段比较平均气温。不拼接不同早晚、多个地点、全年或日界不清的样本。"""
+    from . import phone_weather as w
+
+    if (len(parts) == 1 and parts[0] in w._HOURS and len(dates) == 2
+            and all(re.fullmatch(w._ONE_DAY, day) for day in dates) and _PERIOD_CHANGE.fullmatch(field)):
+        return Slots(place, "和".join(dates), parts[0], "平均气温相差几度", "day_average", window=parts[0])
+    return None
 
 
 def window_request(field, day, parts, place):
     """只接收已有日历可重放的单日问题。太阳事件与早晚约束必须同向，跨夜差值保留次日边界。"""
     from . import phone_weather as w
 
-    if not re.fullmatch(w._ONE_DAY, day):
+    if not re.fullmatch(w._ONE_DAY + r"|(?:\d{4}年)?\d{1,2}月\d{1,2}[日号]|\d{1,2}号", day):
         return None
     if len(parts) == 2:
+        if _PERIOD_CHANGE.fullmatch(field) and all(part in w._HOURS for part in parts):
+            left, right = sorted(parts, key=w.slot_bounds)
+            if w.slot_bounds(left)[1] <= w.slot_bounds(right)[0]:
+                span = f"{w.slot_bounds(left)[0]}点到{w.slot_bounds(right)[1]}点"
+                return Slots(place, day, left + "和" + right, "平均气温相差几度", "window", window=span)
         if not _DIFF.fullmatch(field) or set(parts) not in ({"白天", "18点到次日6点"}, {"白天", "晚上"}):
             return None
         night = "夜里" if "18点到次日6点" in parts else "晚上"
@@ -155,6 +173,16 @@ def _answer(slots, report, readings):
 
     topic = slots.topic
     temps = [r.temp for r in readings.values()]
+    if topic == "平均气温相差几度":
+        from .phone_weather import slot_bounds
+        groups = []
+        for part in slots.slot.split("和"):
+            start, end = slot_bounds(part)
+            values = [r.temp for (m, _), r in readings.items() if start * 60 <= m < end * 60]
+            if not values or report.period != slots.window:
+                return "缺少完整预报，无法比较平均气温"
+            groups.append((part, fmean(values)))
+        return _mean_change(groups)
     if topic == "平均气温差几度":
         light = [r.temp for (m, _), r in readings.items() if m < 18 * 60]
         if report.period != slots.window or not 0 < len(light) < len(temps):
@@ -192,6 +220,14 @@ def _answer(slots, report, readings):
         tip = ("气温偏低，只穿短袖可能会冷" if min(temps) < 10 else
                "穿短袖可以备件外套" if min(temps) < 20 else "单看气温可以考虑短袖")
         return "气温" + _temperature(min(temps), max(temps)) + "，" + tip
+    if topic == "要戴围巾吗":
+        suggestion = "偏冷，可备条围巾" if min(temps) < 10 else "单看气温，按个人怕冷程度决定是否戴围巾"
+        return "气温" + _temperature(min(temps), max(temps)) + "，" + suggestion
+    if topic == "紫外线需要遮阳吗":
+        uv = _metric("uv_index", report.samples)
+        if not uv:
+            return report.sky + "，缺少完整的紫外线指数"
+        return uv + ("，出门可带遮阳伞" if max(r.extra for r in readings.values()) >= 2.5 else "，可按需要带遮阳伞")
     if topic.startswith("云量适合看"):
         cloud = _metric("cloud_cover", report.samples)
         if not cloud:
@@ -204,9 +240,9 @@ def _answer(slots, report, readings):
     return ""
 
 
-def window_answer(slots, report):
+def _readings(slots, report):
     """按当地时段重建 UTC 小时网格，核对回执时间、时区及缺行。夏令时切换日可能是 23 或 25 小时。"""
-    from .phone_weather import _label, _now, slot_bounds
+    from .phone_weather import _now, slot_bounds
 
     label = report.period.removesuffix("接下来")
     period = actual_window(slots.window, label)
@@ -231,5 +267,33 @@ def window_answer(slots, report):
             return ""
         minutes = (local.date() - report.day).days * 1440 + local.hour * 60 + local.minute
         readings[(minutes, local.fold)] = row
+    return readings
+
+
+def _mean_change(groups):
+    """由两个相同单位的均值给出实际升降，不预设第二段更暖或更冷。"""
+    (left, before), (right, after) = groups
+    first, last = round(before, 1), round(after, 1)
+    delta = last - first
+    change = ("升高" if delta > 0 else "降低") + _precise_temperature(abs(delta)) if delta else "持平"
+    return f"{left}平均{_precise_temperature(first)}，{right}平均{_precise_temperature(last)}，{change}"
+
+
+def daily_answer(slots, reports):
+    """两天完整、同一地点及同源的逐时数据才能作差，部分预报不可替代全天段。"""
+    means = []
+    for report in reports:
+        if report.period != slots.window or not (rows := _readings(slots, report)):
+            return ""
+        means.append((f"{report.day.month}月{report.day.day}日", fmean(r.temp for r in rows.values())))
+    return f"{reports[0].city.name}两天{slots.slot}，{_mean_change(means)}。"
+
+
+def window_answer(slots, report):
+    """从已按当地时刻验证的小时序列生成当前问题的口述。"""
+    from .phone_weather import _label
+
+    if not (readings := _readings(slots, report)):
+        return ""
     detail = _answer(slots, report, readings)
     return _label(report) + "，" + detail + "。" if detail else ""

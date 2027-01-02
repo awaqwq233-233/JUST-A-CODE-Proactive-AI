@@ -358,6 +358,9 @@ def _current_clause(text):
     if text.lower() == "查一下" + CPU_PAIR_CLAUSE.lower():
         return SpokenReading(("cpu",), (CPU_PAIR_CLAUSE,))
     clause = text.removeprefix("查一下")
+    from .phone_quantity import detail_field
+    if field := detail_field(clause.removeprefix("本机")):
+        return SpokenReading((field,), (clause.replace("cpu", "CPU"),))
     if clock_rule(clause):
         return SpokenReading(("time",), (clause,))
     if match := _CAPACITY_LIMIT.fullmatch(text.lower()):

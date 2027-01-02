@@ -82,6 +82,8 @@ def sample(field, question, reading):
         return None
     if request := scoped_reading((field,), question):
         question = request.clause(field)
+        if re.search("与空闲率比较|已用与可用比较|总量及|供电和充电状态|差几个百分点", question):
+            return None
     raw = reading.evidence
     if field == "cpu" and (idle := _cpu_idle(raw)) is not None:
         if question == CPU_PAIR_CLAUSE:
@@ -317,6 +319,12 @@ def _summary(field, raw, question):
                 clock = datetime.strptime(match[1], "%Y-%m-%d %H:%M:%S")
             except ValueError:
                 return ""
+            if question == "本机时间用十二小时制":
+                phase = "上午" if clock.hour < 12 else "下午"
+                minute = f"{clock.minute}分" if clock.minute else "整"
+                return f"现在是{phase}{clock.hour % 12 or 12}点{minute}"
+            if question == "本机时间用二十四小时制":
+                return f"现在是{clock.hour}点{clock.minute}分"
             if rule := clock_rule(question):
                 return _clock_answer(clock, rule)
             date = f"{clock.month}月{clock.day}日"
@@ -332,10 +340,18 @@ def _summary(field, raw, question):
     if field == "battery":
         match = _BATTERY.search(raw)
         if match and 0 <= int(match[1]) <= 100:
+            if question == "本机电量离满电差几个百分点":
+                charge = int(match[1])
+                return "电量已显示百分之百" if charge == 100 else f"电量百分之{charge}，离百分之百还差{100 - charge}个百分点"
             amount = _checked_percent(int(match[1]), percentage_limit(question)[1])
             return "电量还剩" + amount + ("，" + match[2] if match[2] else "")
     if field == "cpu":
         if (idle := _cpu_idle(raw)) is not None:
+            if question == "本机CPU占用率与空闲率比较":
+                usage = round(100 - idle, 1)
+                room = round(idle, 1)
+                conclusion = "两者接近" if usage == room else "占用率更高" if usage > room else "空闲率更高"
+                return f"最近一秒CPU{conclusion}，占用约百分之{usage:g}，空闲约百分之{room:g}"
             if question == CPU_PAIR_CLAUSE:
                 idle = round(idle, 1)
                 return f"最近一秒CPU占用约百分之{100 - idle:g}，空闲约百分之{idle:g}"
@@ -395,6 +411,12 @@ def _disk_answer(question, bound=None):
     if reading.status != "completed" or not values:
         return reading
     total, used, free = values
+    if question.endswith("已用与可用比较"):
+        conclusion = "已用和可用一样多" if used == free else "已用更多" if used > free else "可用更多"
+        used_size = _brief_size(used / 1024**3, "", volume=True)
+        free_size = _brief_size(free / 1024**3, "", volume=True)
+        message = f"{title}{conclusion}，已用{used_size}，可用{free_size}。"
+        return Reading(message, reading.evidence, "completed")
     if units := _UNITS.fullmatch(question):
         label = "GB" if units[1].lower() == "gb" else "GiB"
         scale = 1000 ** 3 if label == "GB" else 1024 ** 3
@@ -465,6 +487,11 @@ def _boot(request=None):
     except (ValueError, OSError, OverflowError, subprocess.SubprocessError):
         return Reading("我没读到这台电脑的开机时间。", "", "no_answer")
     calendar = (f"{boot.year}年" if datetime.fromtimestamp(now).year != boot.year else "") + f"{boot.month}月{boot.day}日"
+    if request and request.clause("boot") == "本机开机日期距今天数":
+        # 跨本地午夜即进入下一日，不把经过的整 24 小时当作跨过的日历天数。
+        days = (datetime.fromtimestamp(now).date() - boot.date()).days
+        relative = ("今天", "昨天", "前天")[days] if 0 <= days < 3 else f"{days}天前"
+        return Reading(f"上次开机是{relative}，{calendar}。", f"开机时间 {boot.isoformat()}", "completed")
     time = f"{boot.hour}点" + (f"{boot.minute}分" if boot.minute else "整")
     return Reading(f"本机在{calendar}{time}开机，到现在{elapsed}。", f"开机时间 {boot.isoformat()}", "completed")
 
@@ -520,7 +547,7 @@ def read_status(field, question="", *, local_process=False):
     if field == "time" and question == ZONE_CLAUSE:
         return _utc_offset()
     if field == "boot":
-        return _boot(request) if request and (request.unit or request.bound) else _boot()
+        return _boot(request) if request and (request.unit or request.bound or question == "本机开机日期距今天数") else _boot()
     if field == "battery" and _DURATION.search(question):
         return _runtime(get_system_info({"info_type": field, "estimate": True}), question)
     if field == "all" and re.search(r"卡|慢", question):
@@ -590,8 +617,7 @@ def _pair_answer(request, values):
         if not value or value.percent:
             return ""
         amount = value.value * 1024**3 / scale
-        spoken = "不到0.01" if 0 < amount < 0.01 else f"约{amount:.2f}"
-        parts.append(value.label + spoken + label[1:])
+        parts.append(value.label + _unit_value(amount) + label[1:])
     return "，".join(parts) + "。"
 
 
@@ -605,13 +631,21 @@ _MEMORY_SIZE = re.compile(
     r"(?:总量|总容量|容量|多大|多少|几[吉gG])|(?:总共|一共|多少|几)(?:有|装了|配了)?(?:[吉gG][bB]?)?内存")
 
 
+def _unit_value(amount):
+    """只为已核实的读数保留适当位数，不让大容量的换算结果变成八位以上的号码串。"""
+    if amount >= 9999999.5:
+        return f"约{amount / 10000:.1f}万" if amount < 1e10 else f"约{amount / 1e8:.1f}亿"
+    if amount >= 99999.995:
+        return f"约{amount:.0f}"
+    return "不到0.01" if 0 < amount < .01 else f"约{amount:.2f}"
+
+
 def _brief_size(gib, unit, *, volume=False):
     """沿用 G 的二进制口径。明确指定单位时按其基数换算，极小正值不能报零。"""
     if unit and (unit.lower() not in {"g", "吉"} or gib < 1):
         scale, label = disk_amount(1, unit.lower())
         amount = gib * 1024**3 / scale
-        value = "不到0.01" if 0 < amount < .01 else f"约{amount:.2f}"
-        return value + label[1:]
+        return _unit_value(amount) + label[1:]
     value = _spoken_size(gib)
     return value.replace(".0G", "G") if volume else value
 
@@ -649,11 +683,27 @@ def _brief_answer(field, question, reading, fields, original):
     if percentage_limit(clause)[1] is not None or re.search(r"是否|够不够|比较|至少|超过|低于|小于|大于|达到|不够", clause):
         return reading.answer
     if field == "battery":
+        if clause == "本机电量离满电差几个百分点":
+            return reading.answer
         # 只问百分比时不朗读接电状态。用户另外问了供电、充电或续航时仍保留所有限定。
         match = _BATTERY.fullmatch(reading.evidence)
         if (match and int(match[1]) <= 100 and re.search("电量|多少电|几成电", clause)
                 and not re.search(r"供电|电源|插电|接电|充电|充满|续航|(?:电量|电池)的?(?:状态|情况)", original)):
             return f"电量百分之{int(match[1])}。"
+        return reading.answer
+    if "已用与可用比较" in clause:
+        return reading.answer
+    if "总量及" in clause:
+        if field == "disk" and (sizes := _disk_values(reading.evidence)):
+            title = "系统数据卷" if _STARTUP.search(clause) else "本机数据盘"
+            total = _brief_size(sizes[0] / 1024**3, "", volume=True)
+            used = "已用" in clause
+            amount = _brief_size(sizes[1 if used else 2] / 1024**3, "", volume=True)
+            return f"{title}共{total}，" + ("已用" if used else "可用") + amount + "。"
+        if field == "memory" and (pages := _memory_estimate(reading.evidence)):
+            part = _brief_memory(clause.partition("总量及")[2], pages, "", fields)
+            if part:
+                return f"物理内存共{pages[0]:g}G。" + part
         return reading.answer
     if _TOTAL_AND_FREE.search(original):
         return reading.answer
@@ -668,9 +718,15 @@ def _brief_answer(field, question, reading, fields, original):
     unit = units[0] if units else ""
     if field == "memory" and (pages := _memory_estimate(reading.evidence)):
         # 泛问也会被规范成总量。这时保留当前可用量，不能用另一项的容量词省掉它。
+        if clause.startswith("本机内存总量按") and unit:
+            return "物理内存共" + _brief_size(pages[0], unit) + "。"
         if clause == "本机内存总量" and not _MEMORY_SIZE.search(original):
             return reading.answer
         return _brief_memory(clause, pages, unit, fields) or reading.answer
+    if field == "disk" and unit and "总量按" in clause:
+        if size := re.fullmatch(r"磁盘总字节数 ([1-9]\d{0,19})", reading.evidence):
+            title = "系统数据卷" if _STARTUP.search(clause) else "本机数据盘"
+            return title + "总容量" + _brief_size(int(size[1]) / 1024**3, unit, volume=True) + "。"
     if field == "disk" and (sizes := _disk_values(reading.evidence)):
         if (disk_requirement(clause) or disk_rate(clause) or _TOTAL_DISK.search(clause)
                 or "内置" in clause or "物理" in clause):
