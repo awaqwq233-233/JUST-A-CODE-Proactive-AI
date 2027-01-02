@@ -34,6 +34,8 @@ _SENSITIVE = re.compile(
 _EXPLICIT = re.compile(
     r"画面|眼前|面前|摄像头|镜头[前里下]|图[片像]?[上里中]|照片里|这[张幅]图|屏幕上|看图|实物|"
     r"我指的|[纸牌表板签袋卡]上(?:面)?[这那]|[这那][张幅块页]纸|手[里上]的?[这那]|"
+    r"我(?:正?在|刚才?|现在)?[举拿捏拎握戴穿]着?的[这那][件个张条只双台把支]|"
+    r"(?:挂|贴|竖|立|画|印|刻)着?的[这那][个块张副枚].{0,14}(?:标[志记识]|符号|图标|路牌|指示牌)|"
     r"(?:前头|前面|门口|路边|墙上|地上|脚下|旁边|左边|右边)的?这[个块枚张处]"
 )
 _CONCEPT = re.compile(
@@ -138,6 +140,23 @@ _NONVISUAL_ASK = re.compile(
     rf".{{0,6}}{_NUMBER}个?人?.{{0,8}}(?:一共|总共|加起来)(?:有)?(?:几|多少)")
 
 
+# 教人解释或推演变化只涉及一般知识。即使提到“墙上、手上、后面”，也没有让助手检查这个位置。
+_EXPLANATION = re.compile(
+    r"(?:教我|分享|来)(?:一?[个句段首]|点).{1,22}(?:秘诀|口诀|顺口溜|绕口令|儿歌)|"
+    r"(?:本质上|本质的|到底|主要|根本)(?:有啥?|有什么|有)?(?:区别|不同)|(?:和|跟|与).{1,12}有什么关系|"
+    r"(?:听说|有种说法|据说).{1,25}(?:是真的|对不对|靠谱吗)|"
+    r"(?:和|或是?|还是).{2,14}(?:哪个|哪种)(?:会|能)?更(?:省|费|耐|环保|有效)|"
+    r"^你说.{2,15}(?:长在|种在|生活在|住在).{1,8}(?:时|时候|也).{1,12}[吗么]$|"
+    r"^(?:(?:请你?|你|能不能|能|可以|给我|帮我|想听|麻烦你?){0,5}(?:说一?说|讲一?讲|聊一?聊|介绍|解释)"
+    r".{1,22}(?:为什么|怎么|如何|成因|由来|故事|原理|道理)|"
+    r"(?:怎么|如何|怎样)(?:跟|给|向).{1,8}(?:解释|讲清|介绍|说明))|"
+    r"(?:拿什么|用什么|什么办法)(?:才|能|可以){0,2}(?:去[掉除]|清除|消除|缓解|改善|避免|去味|洗掉)|"
+    r"(?:啥|什么)意思.{0,7}举(?:一?个|一?例|点|些)|"
+    r"(?:用|写|选|挑|填)哪.{1,6}(?:字|词|名字|说法).{0,6}(?:比较|更)(?:好|贴切|合适|有意思|自然)|"
+    r"(?:如果|要是|把|往).{2,20}(?:之后|以后|过后).{0,12}(?:会|能)(?:不会|不能)?(?:变|升|降|增|减|消失|影响)"
+)
+
+
 def _discussion(key):
     """分开识别拍摄方法、用词、一般选购和当前物体。拒绝具体识别的末句不能造成取景指代。"""
     topic = _NO_INSPECTION.sub("", key)
@@ -152,7 +171,8 @@ def _discussion(key):
                  or re.search(r"(?:讲讲|解释|告诉我|想知道|想问).{1,16}(?:为什么|为啥|为何)", topic)
                  or re.search(r"拍到的.{1,20}这是什么现象$", topic))):
         return topic
-    if not _EXPLICIT.search(topic) and (_WRITING.match(topic) or _WORDING.search(topic)):
+    if not _EXPLICIT.search(topic) and (_WRITING.match(topic) or _WORDING.search(topic)
+                                        or _EXPLANATION.search(topic) and not re.search(r"你[看瞅瞧]|[这那][双支件把张台只]", topic)):
         return topic
     if not _HERE.search(topic) and (
             not _EXPLICIT.search(topic) and _NONVISUAL_ASK.search(topic) or
@@ -170,7 +190,7 @@ def conversation_question(key):
     if (not topic or _NOT_ASKING.search(topic) or _SENSITIVE.search(topic)
             or re.search(r"算了|撤回|别答|不答|取消|不问|不是问|不要理|不用回答|记住|改天|再说吧|删除|保存|上传|搜图|联网", key)):
         return False
-    if _GENERAL_MEMORY.search(topic) and re.search(r"咋|什么|啥|哪[里儿]|怎么|如何", topic):
+    if (_GENERAL_MEMORY.search(topic) or _EXPLANATION.search(topic)) and re.search(r"咋|什么|啥|哪|怎么|如何", topic):
         return True
     return bool(re.search(r"为什么|为啥|怎么办|怎么|如何|怎样|干嘛|有哪些|要看哪些|看哪[里几些]|哪种更|有什么区别|还是指|(?:一共|总共|加起来)有?(?:多少|几)|还是.{1,14}更好|"
                           r"(?:吗|么|呢|好不好|行不行|会怎样|更好)$", topic))
@@ -188,6 +208,10 @@ def ordinary_topic(key):
 def conversational_subject(text, key):
     """只在最后的弱指代分支区分泛问和现场问题。“这两个词”和“门口”本身不足以证明在看图。"""
     from .phone_semantic import suggestion
+    hint = suggestion(text)
+    if (hint and hint.topic == "ordinary" and not _EXPLICIT.search(key) and not _HERE.search(key)
+            and re.search(r"好奇|道理|故事|习惯|经验|窍门|有意思|怎么解释|啥意思|为什么|看法|建议|表达", key)):
+        return True
     if (_EXPLICIT.search(key) or _HERE.search(key) or _IMAGING.search(key)
             or re.search(r"眼下这|我(?:正|正在)?(?:指|举|拿|穿|戴|按|背|拍)|朝着|手边|这个|这儿|这里|"
                          r"(?:帮我|麻烦你?|给我|你)(?:看|数|找|读|指|瞧|认|瞅)|"
@@ -195,7 +219,6 @@ def conversational_subject(text, key):
         return False
     if re.search(r"(?:怎么|为什么|为啥)(?:总是?|老是?|会|总觉得)?(?:感觉|觉得|看起来|看上去).{3,}", key):
         return True
-    hint = suggestion(text)
     return bool(hint and hint.topic == "ordinary" and re.search(
         r"为啥|为什么|怎么|有什么办法|如何|疑问|请教|什么意思|要是|如果|假如|帮我想|给.{1,12}起名", key))
 
@@ -397,7 +420,25 @@ _ON_VIEW = re.compile(
 )
 
 
+# 只允许问话当前的读数、部件和可见变化。没有现场指代的一般知识不能凭“上”“没有”取得画面。
+_CURRENT_DETAIL = re.compile(
+    r"(?:(?:请你?|麻烦你?|你|帮我|给我){0,2}(?:看看?|瞧瞧?|看一?下)?)"
+    r"(?:"
+    r"(?:我?[这那](?:个|只|条|盏|件|顶|双|块|副|把|根|张|锅|台|杯|瓶)?|我(?:摊开|铺开|对着|手里|拿着)的)"
+    r"[一-鿿]{1,13}(?:有(?:标|标识|破口|污点|裂纹|缺口)吗|"
+    r"(?:[拉推插拧]到[底头]|断|裂|松|歪|开|合拢|冒[大小]?泡|沸腾|装反|扣好|插好|关好|盖紧)了?没(?:有)?|"
+    r"哪一?[块片处格]儿?还?(?:缺|空|漏|少)着?了?|(?:标题|小字|字迹|文字)能(?:念|读|认|看)得?出来[吗么]|"
+    r"(?:期限|时长|时间|日期|有效期)(?:印|写|标)了(?:多久|多少|几天|几号))|"
+    r"(?:[前后]头|前面|上面)?[这那](?:个|块|边|面)?(?:屏幕?|大屏|计分板|记分牌)上[一-鿿]{0,14}各(?:是|有)?几分|"
+    r"(?:[这那][个台]?)?[一-鿿]{0,7}(?:面板|控制器|遥控器|仪表|温度计|仪表盘)上(?:显示|写着|标着)"
+    r"(?:了|的|是)?(?:多少|几)[度档格](?:什么模式|哪[个种]模式|什么档位)?|"
+    r"[这那][端边头侧](?:有|刻|装|印|留)了?[一-鿿]{1,10}(?:是干[吗嘛啥]的|有啥用|有什么用)"
+    r")[啊呢呀嘛]?"
+)
+
+
 def object_detail(key):
     """依赖眼前部件或同一张图示才能回答的问法。纯常识、文件和动作仍按原流程处理。"""
-    return bool((_OBSERVABLE_USE.search(key) or _ON_VIEW.search(key)) and not _SENSITIVE.search(key)
+    return bool((_OBSERVABLE_USE.search(key) or _ON_VIEW.search(key) or _CURRENT_DETAIL.fullmatch(key))
+                and not _SENSITIVE.search(key)
                 and not re.search(r"为什么|一般|通常|原理|教程|上次|昨天|这句话|例子|网络|游戏里|软件|怎么说|假设", key))

@@ -8,7 +8,7 @@ import re
 import subprocess
 import unicodedata
 
-from .phone_fallback import line_brand_hint, valid_brand_hint, valid_hint
+from .phone_fallback import line_brand_hint, valid_brand_hint, valid_category_choices, valid_hint
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE_DIR = Path(__file__).with_name("vision_reader")
@@ -386,7 +386,7 @@ def valid_evidence(text):
         return False
     if text in (CUE, TARGET_CUE, NO_FRAME_CUE, SEARCH_CUE, SEARCH_MISS, SEARCH_FAILED, WEB_FAILED):
         return True
-    if valid_hint(text) or valid_brand_hint(text):
+    if valid_hint(text) or valid_brand_hint(text) or valid_category_choices(text):
         return True
     if not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 .，。-]+。", text) or _UNSAFE_EVIDENCE.search(text):
         return False

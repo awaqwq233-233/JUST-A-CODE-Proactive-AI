@@ -1079,7 +1079,7 @@ class CloudReply:
                 or getattr(answer.labels, "status", None) in ("conflict", "sensitive", "invalid")):
             return ""
         return product_fallback(answer.labels, self._product_caption(), kind=self.guard.product_kind,
-                                ambiguous=answer.search == "ambiguous")
+                                ambiguous=answer.search == "ambiguous", search=answer.search)
 
     def _product_caption(self):
         """只读本题完整且有原声的视觉回答。手动测试和指定局部不能借用全景主声。"""
@@ -1181,13 +1181,16 @@ class CloudReply:
                     and not (reading.brand or getattr(reading.product, "brand", "") or reading.get("model"))
                     and await self._may_start() and self._brand_allowed() and self.guard.preparing()):
                 from .phone_brand import lookup_brand
+                from .phone_partial import brand_view
                 try:
+                    # 只用本轮已完整交付的同图字幕。局部选区不借用全景，不增加一次模型请求。
+                    view = brand_view(self._product_caption(), prior=primary if self.audible else line)
                     found = await lookup_brand(
                         frame, reading, enabled=self.client.consent_brand_search, count=self.client.count,
                         cancelled=self._brand_cancelled, web=self.client.consent_web_search,
                         reverse=self.client.consent_reverse_search,
                         settings=self.client.search_settings if self.client.consent_image_search else None,
-                        kind=self.guard.product_kind, visual_hint=self._product_terms)
+                        kind=self.guard.product_kind, visual_hint=self._product_terms, view=view)
                 except Exception:
                     self.client.count(phone_brand_search_errors=1)
             if web_brand_hint(found) and self._brand_allowed():

@@ -208,7 +208,7 @@ def _with_category(initial, hint):
 
 
 async def identify_local(fields, jpeg, enabled, count, cancelled, progress, *, describe=None, reader=None, client=None,
-                         kind_hint="", reverse=False, visual_hint=None, reference_hint=None):
+                         kind_hint="", reverse=False, visual_hint=None, reference_hint=None, on_brand_support=None):
     """隐私筛查通过后，无字照片直接做视觉检索。已确认的机身代号保留原网页核对能力。"""
     if reader is None:
         reader = phone_labels.read_labels
@@ -251,7 +251,8 @@ async def identify_local(fields, jpeg, enabled, count, cancelled, progress, *, d
 
             value, kind = await lookup_photo(jpeg, kind_hint or printed.kind, labels.category, count, cancelled,
                                              client=client, reverse=reverse is True, on_hint=hints.append,
-                                             visual_hint=callback, reference_hint=checked_reference if reference_hint else None)
+                                             visual_hint=callback, reference_hint=checked_reference if reference_hint else None,
+                                             on_brand_support=on_brand_support)
     finally:
         handle.cancel()
     if cancelled() or kind == "cancelled":

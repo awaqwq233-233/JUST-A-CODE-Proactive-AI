@@ -8,7 +8,7 @@ from .phone_context import reported_speech
 from .phone_dialogue import _item_subject, label_fields
 from .phone_item_request import incomplete_item, item_request
 from .phone_equipment_titles import equipment_family
-from .phone_fallback import competing_brand_hint, line_brand_hint, similar_brand
+from .phone_fallback import competing_brand_hint, competing_category, line_brand_hint, similar_brand, web_brand_hint
 from .phone_evidence import searchable
 from .phone_labels import LabelReading, valid_evidence
 from .phone_products import BRANDS, TYPES, product_code
@@ -146,7 +146,7 @@ def _subject(evidence, kind, *, visual_hint_only=False):
 
 
 async def lookup_brand(jpeg, reading, *, enabled, count, cancelled, web=False, reverse=False,
-                       settings=None, kind="", progress=None, visual_hint=None):
+                       settings=None, kind="", progress=None, visual_hint=None, view=None):
     """只在品牌专属授权和恰好一项可用检索方式下补查。复用同一张裁图、原筛查和所有原有查询限制。"""
     if (enabled is not True or type(web) is not bool or type(reverse) is not bool
             or sum((web, reverse, settings is not None)) != 1 or cancelled()
@@ -173,12 +173,17 @@ async def lookup_brand(jpeg, reading, *, enabled, count, cancelled, web=False, r
     try:
         if cancelled():
             return ""
+        from .phone_partial import BrandView, brand_detail
+        # 不把首答、已读标签或复核内容传给图库投票。只在原有单问品牌权限下取回本轮受限结论。
+        votes = []
+        support = votes.append if type(view) is BrandView and not kind and not printed_kind else None
         count(phone_brand_searches=1)
         async with asyncio.timeout(20):
             if settings is None:
                 from .phone_web import identify_local
                 result = await identify_local(("model",), jpeg, True, count, cancelled, notify, reader=checked_frame,
-                                              kind_hint=kind, reverse=reverse, visual_hint=visual_hint)
+                                              kind_hint=kind, reverse=reverse, visual_hint=visual_hint,
+                                              on_brand_support=support)
             else:
                 from .phone_search import identify
                 result = await identify(("model",), jpeg, settings, count, cancelled, notify, reader=checked_frame)
@@ -189,6 +194,14 @@ async def lookup_brand(jpeg, reading, *, enabled, count, cancelled, web=False, r
         if answer := _subject(result, next(iter(observed), ""), visual_hint_only=visual_only):
             count(phone_brand_matches=1)
             return answer
+        if len(votes) == 1 and not cancelled():
+            detail = brand_detail(result.labels, view, votes[0], result.search)
+            if web_brand_hint(detail) and not cancelled():
+                if detail == competing_category(votes[0].kind):
+                    count(phone_brand_disputes=1)
+                else:
+                    count(phone_brand_matches=1)
+                return detail
         if not cancelled() and result.search in {"ambiguous", "conflict", "photo_options"}:
             # 没有搜到与搜到互斥的结果必须区分，否则第一轮随口猜的厂商可能覆盖后续反证。
             count(phone_brand_disputes=1)

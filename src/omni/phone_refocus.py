@@ -229,11 +229,19 @@ _OFFERED_DETAIL = re.compile(
     r"(?:了没(?:有)?|有没(?:有)?|了?吗)(?:你|请你?|帮我|给我|麻烦你?){1,3}(?:看|瞧|瞅)(?:一?眼|一?下)$")
 
 
+_PHYSICAL = re.compile(
+    r"我(?:手[里上中背心腕]|[脚身]上|眼前|面前|(?:正?在|现在|刚才?)?[拿抓握拎捏举提穿戴搭]着?的?[这那])|"
+    r"镜子里|镜头[中里前]|画面[中里上]|[上面](?:绣|印|画|刻|贴|沾|挂)(?:着|的|了)")
+_APPEARANCE_TEST = re.compile(
+    r"(?:了没(?:有)?|(整齐|明显|平整|干净|[平亮脏松紧齐歪搭])不\1)(?:[啊呀呢嘛吗]|你[看瞧瞅].{1,10})?$|"
+    r"(?:你[看瞧瞅]|[看瞧瞅]一?[看瞧瞅]).{1,26}(?:还是|[吗没][啊呀呢]?$)")
+
+
 def inferred_observation(text, key):
     """经整句问法确认后，让本地话题弥补不熟悉的实物名称。只允许读图，不写入任务或查图。"""
     from .phone_semantic import suggestion
     from .phone_scene_scope import _SENSITIVE, _NOT_ASKING
-    from .phone_view_only import _WRONG_SOURCE
+    from .phone_view_only import _LIMITED, _WRONG_SOURCE, local_view_required
     proposal = suggestion(text)
     if not proposal or not 7 <= len(key) <= 56 or proposal.abstain >= .52:
         return False
@@ -248,6 +256,8 @@ def inferred_observation(text, key):
     choice = (re.match(r"^(?:我)?(?:看着|看到|看见|看起来)(?:有|还剩)[一两二三四五六七八九几0-9](?:个|台|只|处|辆|组|格|排)", key)
               and re.search(r"(?:能|该|要|可以|应该)(?:往|去|到|用|放|选)?(?:哪[儿里边个一档种]|几号)", key))
     relation = (location or choice or surface or _ORIENTED.search(key) or _FOCUS_AFTER.search(key)
+                or (_PHYSICAL.search(key) and _APPEARANCE_TEST.search(key)
+                    and not _LIMITED.search(key) and not local_view_required(text))
                 or (anchor or key.startswith(("那边的", "这边的", "前方的", "前面的"))) and _OFFERED_DETAIL.search(key))
     # “挪到旁边”只说明摆放位置，“旁边有人说”仍是第三方叙述。
     guard = re.sub(r"(?<=[挪移放推])(?:到|往)旁边|往旁边(?=[挪移放推])", "到一侧", key)

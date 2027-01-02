@@ -68,9 +68,9 @@
     "examples_sha256": "777c00a7292c316c15c6714911e8dc5145f51143167fae495aefd0a1b41f968f",
     "synthetic_sha256": "2f51962c57ed8b090b1f32c45ad940af1e813926f599030e52ad2f48a8e08b5f",
     "roles": {
-      "synthetic_sha256": "861703234ab680956629f5bedce3b3f05202d975d513ecb93e6efda513536db0",
+      "synthetic_sha256": "8a1d43e40b2c0f18af1be8269999db83d948fe4bc1149e4a3b35c24fc8df18bd",
       "bytes": 9234,
-      "sha256": "7fb675b3e5f623a5b7e6868b036e5027fd31e5074468b4d7b553caed45faa74b"
+      "sha256": "02046c3b9e94a998152e1c3ae99c27c96d4cefbc9d371cd573b9a7b8a0644350"
     },
     "files": {
       "model_int8.onnx": {

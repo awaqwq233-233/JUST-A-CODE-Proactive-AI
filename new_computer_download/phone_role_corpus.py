@@ -134,3 +134,77 @@ def phrases():
         if text not in seen and len(text) <= 64 and "{" not in text:
             seen.add(text)
             yield row
+    yield from _spoken_variants()
+
+
+_ASK_COPY = ("同款 原款 原来那一款 完全一样的 那个同样的款 一模一样的 同一个款式 和它一样的 原款同型 "
+             "完全相同的一款 同型号 一模一样的那种 同牌同款 一样的款 跟它相同的那款 完全一样的款").split()
+_ASK_ID = ("型号 机型 详细型号 具体货号 原厂的编号 具体的型号 款式名 完整款号 准确的产品型号 型号全称 正式型号 "
+           "具体属于哪款 到底是哪个型号 哪个机型 哪一款 具体的款名 正确型号 哪个系列的哪一款 真正的款号").split()
+_AIM = ("找一找 找个 搜一搜 查查 能找到 查得到 找得着 对得上 麻烦搜个 帮忙找回 给我找 能不能找到 你给我配个 "
+        "能对上 帮我找出来 有没有 劳驾给我搜 照外观查 你能帮我查出 我希望找到 就想找到 请你查下 能帮我寻个").split()
+_INTRO = ("我想问一下 麻烦 你能不能 帮忙 给我 劳驾 你能 咱们来 赶紧 你先 我想 拜托 我就想 你看能不能 请你 你再帮我").split()
+_END = ("能看出来吗 能分清吗 你能看准嘛 确认一下 到底叫啥 能查到不 能对得上吗 你能念准不 别弄错 帮我对一下 "
+        "是不是能查到呢 能核实么 好不好 好么 告诉我吧 核一遍 能具体点吗 你知道不 知道不 有办法认出来吗").split()
+_ASIDE = ("东西刚寄到 我打算换一台 磕了个缺口 我在商场里 准备用几个月 家里人送的 朋友想买一个 用着挺顺 "
+          "这颜色挺好 牌子有点糊 拆开才发现的 质感可以 我准备收起来 就想知道 不记得哪年买的 这个东西有意思 "
+          "哎呀 这个嘛 你先听我说 我一时想不起来了 嗯 那个 这上面是细纹的 旁边有个小小的圆圈 近了一些了啊").split()
+_MOVING = ("我已经把 我刚把 我正把 我把 现在我把 我给你把").split()
+_TURN = ("翻过来了 翻了个面 搁在你眼前了 拿出来了 摆到中间 摊开了 对准了 举高点 移近一些了 反过来了 拿稳了 转到另一边了").split()
+_FOREIGN = ("我的同学常会说 先把这句话抄到纸上 我在练下一句 我的同桌正要问别人 台词里有句话 他喊 你听别人怎么说 "
+            "图片中出现的原话是 他在书店说过 来念一遍这个标题 刚才是店员在说 老师在电话那头问 教室里说的那句是").split()
+_LATER = ("咱们明年再说 先停 这是示范别当真 说错啦 到时候再说 等会才要做 先别弄 等有空再说 这句话能不能说得自然一点 "
+          "助手先不要答 好了先别查了 前面当我没提 这次不要联网 就说说怎么问 刚才是对同事说的 请先等我同意 先别管这件事").split()
+
+
+
+def _spoken_variants():
+    """保留动作与身份前后次序的变化。同一目标也用于转述、撤回、额外条件和禁止联网的语境。"""
+    rng = Random(573096)
+    pick = rng.choice
+    seen = set()
+
+    def segment(tag, words):
+        """一个角色取一个连续片段，空白只作为分词。"""
+        return tag, pick(words)
+
+    while len(seen) < 15500:
+        thing = pick(_OBJECTS)
+        place = pick(_THERE + ["那件", "我面前的", "这里的", "我身旁的", "现在手里拿的", "左边那件", "顶上这个", "靠边的"])
+        obj = ("target", place + thing)
+        title = segment("identity", _ASK_ID)
+        ask = segment("direct", _INTRO)
+        tail = segment("direct", _END)
+        aim = segment("direct", _AIM)
+        copy = segment("identity", _ASK_COPY)
+        act = segment("direct", _ASK)
+        spoken = segment("story", _ASIDE)
+        turn = [segment("story", _MOVING), ("target", thing), segment("story", _TURN)]
+        row = pick([
+            [obj, aim, copy, segment("direct", ["不", "吗", "么", "呀", ""])], [obj, ask, aim, copy],
+            [aim, copy, ("target", "就是" + obj[1])], [obj, title, tail], [obj, title, act, tail],
+            [obj, ask, act, title], [ask, act, obj, title, tail], [ask, act, title, obj],
+            [ask, obj, ("identity", "的" + title[1]), tail], turn + [ask, act, title], turn + [aim, copy],
+            [obj, ("story", "的"), title, tail], [ask, aim, copy, obj, tail], [obj, aim, copy, tail],
+        ])
+        if rng.random() < .66:
+            row.insert(pick([0, len(row), 1]), spoken)
+        case = rng.randrange(16)
+        if case < 3:
+            row.insert(0, segment("elsewhere", _FOREIGN + _REPORT))
+        elif case < 6:
+            row.append(segment("elsewhere", _LATER + _VETO))
+        elif case < 8:
+            row.insert(pick([0, len(row)]), segment("private", _LOCAL + _REMOTE))
+        elif case < 10:
+            row.append(segment("additional", _MORE + _SECOND))
+        elif case == 10:
+            row = [obj, segment("visible", ["颜色显眼吗", "形状一样吗", "表面有痕迹不", "是什么东西", "看上去有多长"])]
+        elif case == 11:
+            row = [segment("chat", ["平常买到的", "一般怎么了解", "听说过", "我想讨论"]),
+                   ("target", thing), title, ("chat", "的区别")]
+        row = [(tag, word) for tag, word in row if word]
+        key = "".join(word for _, word in row)
+        if key not in seen:
+            seen.add(key)
+            yield row

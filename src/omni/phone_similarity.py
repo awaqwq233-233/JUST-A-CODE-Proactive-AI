@@ -371,7 +371,7 @@ async def _local_seed(callback, kind, cancelled, *, alternate=""):
 
 
 async def lookup_photo(jpeg, kind_hint, category, count, cancelled, *, client=None, reverse=False, on_hint=None,
-                       visual_hint=None, reference_hint=None):
+                       visual_hint=None, reference_hint=None, on_brand_support=None):
     """同一张隐私筛查过的开口图并行核对。仅必应模式不创建浏览器、也不上传图片。"""
     try:
         image = await asyncio.to_thread(cloud_crop, jpeg)
@@ -434,6 +434,15 @@ async def lookup_photo(jpeg, kind_hint, category, count, cancelled, *, client=No
         if not value and on_hint is not None and not cancelled():
             if hint := _hint(photo, pairs, sources):
                 on_hint(hint)
+                if (callable(on_brand_support) and status in {"ambiguous", "miss"}
+                        and hint[2] in {"siglip+search", "siglip+vision"} and not cancelled()):
+                    from .phone_gallery_support import brand_support
+                    # 单问品牌仅核对已经得到的近图。模型回退、检索词和已成功结果均不使用该回调。
+                    support = await asyncio.to_thread(brand_support, photo, pairs, sources, status)
+                    if cancelled():
+                        return "", "cancelled"
+                    if support is not None:
+                        on_brand_support(support)
         return value, status
     except (TimeoutError, OSError, ValueError, subprocess.SubprocessError, RuntimeError):
         return "", "error"

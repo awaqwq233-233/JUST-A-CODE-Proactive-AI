@@ -3,6 +3,7 @@
 import re
 
 from .dialogue import defer_playback, incomplete_transcript, spoken_clauses, visual_key
+from .phone_audience import indirect_request
 
 # 未来可能再请助手做事、转述、朝别人说话均不等于现在发令。不能按“明天”判定，
 # “明天的天气”“做好我明天看”仍是当前请求。明确的定时请求由 scheduling 解释能力。
@@ -232,7 +233,7 @@ def other_audience(text, key):
         return False
     if _cancelled_question(key) or re.search(r"(?:现在|这次|刚才)没(?:有)?让你(?:看|查|搜|找|做|执行)啊?$", key):
         return True
-    if _OTHERWISE.search(key):
+    if _OTHERWISE.search(key) or indirect_request(key, text):
         return True
     if ((source := _QUOTED_SOURCE.match(key)) and not _NEW_ADDRESSEE.search(key, source.end())):
         from .phone_refocus import discussing_words, independent_question

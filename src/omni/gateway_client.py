@@ -672,7 +672,7 @@ class GatewayClient(VoiceClient):
                         and compare and self._local_review(guard)):
                     await asyncio.gather(check_shape(), describe())
                 rough = product_fallback(answer.labels, await describe(), kind=guard.product_kind,
-                                         ambiguous=answer.search == "ambiguous", review=checked_brand)
+                                         ambiguous=answer.search == "ambiguous", review=checked_brand, search=answer.search)
                 if rough:
                     self.count(phone_model_visual_hints=1)
                     answer = Evidence(rough, answer.labels, answer.search)
@@ -858,7 +858,7 @@ class GatewayClient(VoiceClient):
         """独立于普通查图的授权。只有使用了网络的品牌结果受该开关约束。"""
         return self.consent_brand_search is True and self._brand_method is not None and self._search_current()
 
-    async def _brand_evidence(self, jpeg, reading, devices, guard, hint):
+    async def _brand_evidence(self, jpeg, reading, devices, guard, hint, view):
         """在同一开口帧上补查，等待期间可插话。已查询的结果只暂存到该轮恢复或撤销。"""
         from .phone_brand import lookup_brand
         from .phone_labels import SEARCH_CUE
@@ -893,7 +893,8 @@ class GatewayClient(VoiceClient):
             return ""
         result = await lookup_brand(jpeg, reading, enabled=self.consent_brand_search, web=self.consent_web_search,
                                     reverse=self.consent_reverse_search, count=self.count, cancelled=cancelled,
-                                    progress=notice, kind=guard.product_kind, visual_hint=opinion if hint else None)
+                                    progress=notice, kind=guard.product_kind, visual_hint=opinion if hint else None,
+                                    view=view)
         return result if await active() else ""
 
     async def _check_brand(self, identifier, caption, jpeg, devices, guard):
@@ -935,6 +936,7 @@ class GatewayClient(VoiceClient):
             expected = guard.product_kind or getattr(reading, "category", "")
             hint = brand_from_shape(shape, kind=expected)
             clue = product_terms(shape, kind=expected)
+            agreed = None
             trademark = ""
             if (searchable(reading) and (not matches(BRANDS, hint) or guard.brand_inflight)
                     and (reviewer := self._local_review(guard))):
@@ -951,7 +953,8 @@ class GatewayClient(VoiceClient):
                     review = product_hint(answer, kind)
                     if review and not cancelled() and self._local_review(guard) and self._bind_review(guard):
                         clue = review
-                        agreed = product_hint(answer, kind, require_single_brand=True)
+                        # 已有复核却没取得单一厂牌时，不能退回只凭首答和图库提升品牌。
+                        agreed = product_hint(answer, kind, require_single_brand=True) or {}
                         if agreed and not (matches(BRANDS, hint) - {agreed["brand"]}):
                             hint = "从外形看更像" + agreed["brand"] + "的" + agreed["kind"] + "。"
                             self.count(phone_brand_local_review=1)
@@ -960,7 +963,9 @@ class GatewayClient(VoiceClient):
                             hint = brand_from_shape(review["kind"])
             if not trademark and self._brand_active(devices, guard):
                 # 结构推测只能用作检索线索。不同提示下的同一模型不能冒充多个独立图源。
-                found = await self._brand_evidence(jpeg, reading, devices, guard, clue)
+                from .phone_partial import brand_view
+                view = brand_view(shape, agreed, prior=hint or detail or caption)
+                found = await self._brand_evidence(jpeg, reading, devices, guard, clue, view)
                 if found and guard.bind_validity(self._brand_current):
                     hint = found
             if hint or detail:

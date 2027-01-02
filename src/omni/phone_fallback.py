@@ -171,7 +171,22 @@ def _gallery_brand(labels, category):
     return maker if type(maker) is str and maker in _BRANDS else ""
 
 
-def product_fallback(labels, caption, *, kind="", ambiguous=False, review=None):
+def product_fallback(labels, caption, *, kind="", ambiguous=False, review=None, search=None):
+    """先保留原有受限结论。未限定品类时，再看能否从同帧证据补回品类或双方都看见的结构。"""
+    prior = _appearance(labels, caption, kind, ambiguous, review)
+    if kind != "" or search not in (None, "ambiguous", "miss"):
+        return prior
+    source = getattr(labels, "category_hint_source", "")
+    if source == "siglip+search":
+        from .phone_partial import model_detail
+        return model_detail(labels, caption, review, ambiguous, prior) or prior
+    if not source and ambiguous and prior and review:
+        from .phone_partial import disputed_kinds
+        return disputed_kinds(labels, caption, review, prior) or prior
+    return prior
+
+
+def _appearance(labels, caption, kind, ambiguous, review):
     """型号查找结束后，在本轮的标记、图库和限词观察之间取最有用的安全答复。"""
     if getattr(labels, "status", None) not in {None, "matched", "unclear", "printed"} or labels.get("model"):
         return ""
@@ -249,6 +264,23 @@ _APPEARANCE_BRAND = "品牌看起来是"
 _SIMILAR = "相似图更像"
 _RIVALS = "相似图里有几款"
 _CLOSE = "外形很接近" + _NO_MARK
+_CHOICE = "外形像"
+
+
+def category_choices(first, second):
+    """两种外观判断无法区分时仅并列两个不同的规范品类，不输出厂商、代号或自由文本。"""
+    if (type(first) is not str or type(second) is not str or first == second
+            or first not in _KINDS or second not in _KINDS):
+        return ""
+    return _CHOICE + first + "或者" + second + _SUFFIX
+
+
+def valid_category_choices(text):
+    """仅核对完整争议话术。并列品类不能签作单件产品名或后续的检索线索。"""
+    if type(text) is not str or not text.startswith(_CHOICE) or not text.endswith(_SUFFIX):
+        return False
+    first, sep, second = text[len(_CHOICE):-len(_SUFFIX)].partition("或者")
+    return bool(sep and category_choices(first, second) == text)
 
 
 def competing_brand_hint(reading, *, kind=""):
@@ -259,7 +291,12 @@ def competing_brand_hint(reading, *, kind=""):
     category = next(iter(candidates)) if len(candidates) == 1 and candidates <= _KINDS else ""
     if kind and category != kind:
         category = ""
-    return _RIVALS + category + _CLOSE
+    return competing_category(category)
+
+
+def competing_category(category):
+    """仅允许填入已核对的规范品类，未知品类仍用原来的争议提示。"""
+    return _RIVALS + (category if type(category) is str and category in _KINDS else "") + _CLOSE
 
 
 def web_brand_hint(text):

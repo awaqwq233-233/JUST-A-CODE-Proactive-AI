@@ -20,8 +20,8 @@ def test_frozen_segments_are_synthetic_complete_and_reproducible():
     entry = phone_models.model_spec("phone_intent")["roles"]
     assert entry["bytes"] == (semantic.WIDTH + 1) * len(roles.ROLES) * 2
     examples = recipe.role_samples(entry)
-    assert len(examples) == 22000
-    assert len({"".join(value for _, value in row) for row in examples}) == 22000
+    assert len(examples) == 37500
+    assert len({"".join(value for _, value in row) for row in examples}) == len(examples)
     assert {tag for row in examples for tag, _ in row} == set(roles.ROLES)
     with pytest.raises(ValueError, match="语料"):
         recipe.role_samples(dict(entry, synthetic_sha256="0" * 64))

@@ -2,7 +2,8 @@
 
 import re
 
-from .dialogue import incomplete_transcript, request_body
+from .dialogue import incomplete_transcript, request_body, visual_key
+from .phone_audience import separate_refusal
 
 
 _NAME = r"(?:牌子|品牌|商标|厂牌|牌儿?|logo)"
@@ -56,7 +57,13 @@ _UNFINISHED = re.compile(r"(?:[,，、;；:：]|和|跟|与|及|或者?|还有|�
 
 def incomplete_item(text):
     """保留正常问号、句号和无标点的完整转写。并列连词或未闭合的停顿不能单独批准查图。"""
-    return incomplete_transcript(text) or bool(_UNFINISHED.search(text.rstrip()))
+    if incomplete_transcript(text) or separate_refusal(text) or _UNFINISHED.search(text.rstrip()):
+        return True
+    # 人物自身不能作为商品。人物所持、穿戴的明确物件仍由原有单件语法判断。
+    return bool(re.search(
+        r"(?:[这那]个?|[里中上旁边]的?|哪[位个]|眼前的?)(?:位?(?:人|男生|女生|男人|女人|小孩|小朋友|路人)|人脸)"
+        r"(?:本人|自己)?的?(?:到底|具体)?(?:是|叫|属于|能查到)?(?:什么|啥|哪一?个?)?(?:型号|款|机型|牌子|品牌)",
+        visual_key(text)))
 
 
 def holding_item(key):
